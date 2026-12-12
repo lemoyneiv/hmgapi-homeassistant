@@ -610,7 +610,7 @@ public final class HaService extends Service {
         if (now - lastTempPushWallMs < 10_000L) return;
         try {
             if (api == null || !api.available()) return;
-            java.util.Map<String, String> vals = api.read("hv.battery_temp_min", "outside_temp");
+            java.util.Map<String, String> vals = api.vehicle("hv.battery_temp_min", "outside_temp");
             if (vals == null || vals.isEmpty()) return;
             JSONObject req = new JSONObject().put("op", "update_temps");
             boolean any = false;
