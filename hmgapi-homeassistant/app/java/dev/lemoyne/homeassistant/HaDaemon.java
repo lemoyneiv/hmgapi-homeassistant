@@ -47,7 +47,7 @@ import java.util.TimeZone;
 public final class HaDaemon {
 
     public static final String TAG = "HmgHa";
-    public static final String VERSION = "0.1.4";
+    public static final String VERSION = "0.1.5";
     public static final int LOOPBACK_PORT = 45821;
 
     public static final File DATA_DIR = new File("/data/hmgapi/mods-data/hmgapi-homeassistant");
@@ -89,6 +89,7 @@ public final class HaDaemon {
     private static volatile int liveDoorsLocked = -1;
     private static volatile int liveDoorsClosed = -1;
     private static volatile int liveHvacOn = -1;
+    private static volatile int liveWheelHeat = -1;
     private static volatile int liveCabinSetTemp = -1;
     private static volatile int liveAcTargetSoc = -1;
     private static volatile int liveDcTargetSoc = -1;
@@ -446,6 +447,10 @@ public final class HaDaemon {
             // Gen5W TMU getFrontDrLock / BCM UnlockState polarity: 0 = locked, 1 = unlocked
             liveDoorsLocked = (frontLock == 0) ? 1 : 0;
         }
+        int tmuWheel = invokeExactIntBinder("com.hkmc.micom.tmu", "getHeatStrWheelStatus", -1);
+        if (tmuWheel == 0 || tmuWheel == 1) {
+            liveWheelHeat = tmuWheel;
+        }
     }
 
     private static TelemetryRecorder.StateSample sampleState(int pwrSt, int ign) {
@@ -669,6 +674,11 @@ public final class HaDaemon {
                 String res = actuateClimatePrivileged(on, tempC, defrost);
                 return new JSONObject().put("ok", res.startsWith("OK")).put("detail", res).toString();
             }
+            if ("actuate_wheel_heat".equals(op)) {
+                boolean on = req.optBoolean("on", true);
+                String res = actuateWheelHeatPrivileged(on);
+                return new JSONObject().put("ok", res.startsWith("OK")).put("detail", res).toString();
+            }
             if ("inspect_hscan".equals(op)) {
                 return inspectHscanServiceJson().toString();
             }
@@ -706,6 +716,7 @@ public final class HaDaemon {
         if (liveRemainChgMin >= 0) o.put("remain_charge_min", liveRemainChgMin);
         if (liveDoorsLocked >= 0) o.put("doors_locked", liveDoorsLocked == 1);
         if (liveHvacOn >= 0) o.put("hvac_on", liveHvacOn > 0);
+        if (liveWheelHeat >= 0) o.put("tmu_wheel_heat", liveWheelHeat > 0);
         if (liveCabinSetTemp >= 0) o.put("cabin_set_temp_raw", liveCabinSetTemp);
         if (liveAcTargetSoc >= 50) o.put("ac_target_soc", liveAcTargetSoc);
         if (liveDcTargetSoc >= 50) o.put("dc_target_soc", liveDcTargetSoc);
@@ -758,9 +769,21 @@ public final class HaDaemon {
         }
         String tmu = invokeVoidBooleanBinder("com.hkmc.micom.tmu", "requestAirConOnOff", on);
         steps.add("tmuAirCon=" + tmu);
+        if (!on || defrost) {
+            String htr = invokeVoidBooleanBinder("com.hkmc.micom.tmu", "requestHTROnOff", on && defrost);
+            steps.add("tmuHTR=" + htr);
+        }
         boolean ok = "OK".equals(tmu) || steps.toString().contains("hscan");
         liveHvacOn = on ? 1 : 0;
         return (ok ? "OK " : "ERR ") + steps.toString();
+    }
+
+    private static String actuateWheelHeatPrivileged(boolean on) {
+        String tmu = invokeVoidBooleanBinder("com.hkmc.micom.tmu", "requestHTRStrOnOff", on);
+        int st = invokeExactIntBinder("com.hkmc.micom.tmu", "getHeatStrWheelStatus", -1);
+        if (st == 0 || st == 1) liveWheelHeat = st;
+        boolean ok = "OK".equals(tmu);
+        return (ok ? "OK " : "ERR ") + "tmuHTRStr=" + tmu + "(on=" + on + ",status=" + st + ")";
     }
 
     private static int celsiusToHscanCode(double c) {

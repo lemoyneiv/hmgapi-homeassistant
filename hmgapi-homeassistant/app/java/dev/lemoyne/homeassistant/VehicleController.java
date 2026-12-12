@@ -165,6 +165,7 @@ public final class VehicleController {
             if (daemonSnap.has("charging")) v.put("charging", daemonSnap.optBoolean("charging"));
             if (daemonSnap.has("doors_locked")) v.put("doors_locked", daemonSnap.optBoolean("doors_locked"));
             if (daemonSnap.has("hvac_on")) v.put("hvac_on", daemonSnap.optBoolean("hvac_on"));
+            if (daemonSnap.optBoolean("tmu_wheel_heat", false)) v.put("wheel_heat", "1");
             if (daemonSnap.has("cabin_set_temp_raw")) v.put("cabin_set_temp_raw", daemonSnap.optInt("cabin_set_temp_raw"));
             if (daemonSnap.has("ac_target_soc")) v.put("ac_target_soc", daemonSnap.optInt("ac_target_soc"));
             if (daemonSnap.has("dc_target_soc")) v.put("dc_target_soc", daemonSnap.optInt("dc_target_soc"));
@@ -242,9 +243,21 @@ public final class VehicleController {
                 if (policy != null && !policy.allowClimate) {
                     return ack(cmdId, action, false, "POLICY_DENIED", "Climate control disabled");
                 }
-                String mode = params.optBoolean("on", false) ? "on" : "off";
-                api.command("wheel_heat", mode);
-                return ack(cmdId, action, true, "OK", "wheel_heat=" + mode);
+                boolean on = params.optBoolean("on", false);
+                String mode = on ? "on" : "off";
+                String usmRes = "skipped";
+                try {
+                    api.command("wheel_heat", mode);
+                    usmRes = "OK";
+                } catch (Throwable t) {
+                    usmRes = String.valueOf(t.getMessage());
+                }
+                JSONObject r = HaDaemon.callLoopback(
+                        new JSONObject().put("op", "actuate_wheel_heat").put("on", on), 5000);
+                boolean tmuOk = r != null && r.optBoolean("ok", false);
+                String detail = "wheel_heat=" + mode + " [usm=" + usmRes + ", " + (r != null ? r.optString("detail") : "tmu=unreachable") + "]";
+                boolean ok = "OK".equals(usmRes) || tmuOk;
+                return ack(cmdId, action, ok, ok ? "OK" : "ERR", detail);
             }
 
             if ("seat_heat".equals(action) || "seat_vent".equals(action)) {
