@@ -37,6 +37,7 @@ class Gen5wSensorSpec:
     device_class: SensorDeviceClass | None
     state_class: SensorStateClass | None
     value_fn: Callable[[Gen5wVehicleCoordinator], Any]
+    precision: int | None = None
 
 
 SENSOR_SPECS: tuple[Gen5wSensorSpec, ...] = (
@@ -48,6 +49,7 @@ SENSOR_SPECS: tuple[Gen5wSensorSpec, ...] = (
         SensorDeviceClass.BATTERY,
         SensorStateClass.MEASUREMENT,
         lambda c: (c.state.get("vehicle") or {}).get("hv_soc"),
+        precision=1,
     ),
     Gen5wSensorSpec(
         "hv_energy_kwh",
@@ -57,6 +59,7 @@ SENSOR_SPECS: tuple[Gen5wSensorSpec, ...] = (
         SensorDeviceClass.ENERGY_STORAGE,
         SensorStateClass.MEASUREMENT,
         lambda c: (c.state.get("vehicle") or {}).get("hv_energy_kwh"),
+        precision=2,
     ),
     Gen5wSensorSpec(
         "hv_soh",
@@ -66,6 +69,7 @@ SENSOR_SPECS: tuple[Gen5wSensorSpec, ...] = (
         None,
         SensorStateClass.MEASUREMENT,
         lambda c: (c.state.get("vehicle") or {}).get("hv_soh"),
+        precision=0,
     ),
     Gen5wSensorSpec(
         "hv_pack_temp_min_c",
@@ -75,6 +79,7 @@ SENSOR_SPECS: tuple[Gen5wSensorSpec, ...] = (
         SensorDeviceClass.TEMPERATURE,
         SensorStateClass.MEASUREMENT,
         lambda c: (c.state.get("vehicle") or {}).get("hv_pack_temp_min_c"),
+        precision=1,
     ),
     Gen5wSensorSpec(
         "dte_km",
@@ -84,6 +89,7 @@ SENSOR_SPECS: tuple[Gen5wSensorSpec, ...] = (
         SensorDeviceClass.DISTANCE,
         SensorStateClass.MEASUREMENT,
         lambda c: (c.state.get("vehicle") or {}).get("dte_km"),
+        precision=0,
     ),
     Gen5wSensorSpec(
         "remain_charge_min",
@@ -93,6 +99,7 @@ SENSOR_SPECS: tuple[Gen5wSensorSpec, ...] = (
         SensorDeviceClass.DURATION,
         SensorStateClass.MEASUREMENT,
         lambda c: (c.state.get("vehicle") or {}).get("remain_charge_min"),
+        precision=0,
     ),
     Gen5wSensorSpec(
         "soc_12v",
@@ -102,6 +109,7 @@ SENSOR_SPECS: tuple[Gen5wSensorSpec, ...] = (
         SensorDeviceClass.BATTERY,
         SensorStateClass.MEASUREMENT,
         lambda c: (c.state.get("vehicle") or {}).get("soc_12v"),
+        precision=0,
     ),
     Gen5wSensorSpec(
         "odometer",
@@ -111,6 +119,7 @@ SENSOR_SPECS: tuple[Gen5wSensorSpec, ...] = (
         SensorDeviceClass.DISTANCE,
         SensorStateClass.TOTAL_INCREASING,
         lambda c: (c.state.get("vehicle") or {}).get("odometer"),
+        precision=1,
     ),
     Gen5wSensorSpec(
         "outside_temp_c",
@@ -120,6 +129,7 @@ SENSOR_SPECS: tuple[Gen5wSensorSpec, ...] = (
         SensorDeviceClass.TEMPERATURE,
         SensorStateClass.MEASUREMENT,
         lambda c: (c.state.get("vehicle") or {}).get("outside_temp_c"),
+        precision=1,
     ),
     Gen5wSensorSpec(
         "speed_kmh",
@@ -129,6 +139,7 @@ SENSOR_SPECS: tuple[Gen5wSensorSpec, ...] = (
         SensorDeviceClass.SPEED,
         SensorStateClass.MEASUREMENT,
         lambda c: (c.state.get("vehicle") or {}).get("speed_kmh", 0.0 if not c.online else None),
+        precision=1,
     ),
     Gen5wSensorSpec(
         "power_mode",
@@ -215,6 +226,8 @@ class Gen5wSensorEntity(Gen5wBaseEntity, SensorEntity):
         self._attr_native_unit_of_measurement = spec.unit
         self._attr_device_class = spec.device_class
         self._attr_state_class = spec.state_class
+        if spec.precision is not None:
+            self._attr_suggested_display_precision = spec.precision
 
     @property
     def native_value(self) -> Any:
@@ -222,6 +235,9 @@ class Gen5wSensorEntity(Gen5wBaseEntity, SensorEntity):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
+        if self._key == "hv_energy_kwh":
+            cap = (self.coordinator.state.get("vehicle") or {}).get("hv_capacity_kwh")
+            return {"hv_capacity_kwh": cap} if isinstance(cap, (int, float)) else None
         if self._key == "power_mode":
             mods = ((self.coordinator.state.get("installed_mods") or {}).get("mods") or {})
             return {

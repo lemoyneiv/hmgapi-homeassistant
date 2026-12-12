@@ -431,6 +431,16 @@ public final class HaUnitTest {
             checkEq("Target SoC decodes HEV 0.5% steps (180 -> 90%)",
                     Integer.valueOf(90),
                     Integer.valueOf(BinderClassResolver.decodeTargetSocPercent(-1, 180)));
+
+            checkEq("DTE prefers realTimeAbleDriveDistance when >0",
+                    Integer.valueOf(312),
+                    Integer.valueOf(BinderClassResolver.decodeEstimatedRangeKm(312, 300, 320.4f)));
+            checkEq("DTE falls back to ableDistanceCaseAirConOff when real-time is 0",
+                    Integer.valueOf(215),
+                    Integer.valueOf(BinderClassResolver.decodeEstimatedRangeKm(0, -1, 214.6f)));
+            checkEq("DTE returns -1 when all sources unavailable",
+                    Integer.valueOf(-1),
+                    Integer.valueOf(BinderClassResolver.decodeEstimatedRangeKm(0, 0, 0.0f)));
         } finally {
             deleteRec(tmp);
         }

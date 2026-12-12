@@ -538,6 +538,18 @@ class Gen5wIntegrationTest(unittest.TestCase):
         climate_src = (REPO_ROOT / "custom_components" / "gen5w" / "climate.py").read_text(encoding="utf-8")
         self.assertIn('"cabin_temp_c"', climate_src)
         self.assertIn("extra_state_attributes", climate_src)
+        self.assertIn("_attr_native_temperature_unit", climate_src)
+        self.assertIn("def native_current_temperature", climate_src)
+        self.assertIn("def native_target_temperature", climate_src)
+        self.assertNotIn("_attr_temperature_unit", climate_src)
+
+        tracker_src = (REPO_ROOT / "custom_components" / "gen5w" / "device_tracker.py").read_text(encoding="utf-8")
+        self.assertIn("from homeassistant.components.device_tracker import SourceType, TrackerEntity", tracker_src)
+        self.assertNotIn("device_tracker.config_entry", tracker_src)
+
+        sensor_src = (REPO_ROOT / "custom_components" / "gen5w" / "sensor.py").read_text(encoding="utf-8")
+        self.assertIn("_attr_suggested_display_precision", sensor_src)
+        self.assertIn('"hv_capacity_kwh"', sensor_src)
 
         panel_js = (REPO_ROOT / "custom_components" / "gen5w" / "panel" / "gen5w-panel.js").read_text(
             encoding="utf-8"

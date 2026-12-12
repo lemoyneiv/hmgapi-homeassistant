@@ -161,4 +161,21 @@ public final class BinderClassResolver {
         }
         return -1;
     }
+
+    /**
+     * Resolves estimated EV driving range (km) across real-time DTE, AVN eco DTE,
+     * and climate-off DTE fallback (used while parked/charging when real-time DTE is 0).
+     */
+    public static int decodeEstimatedRangeKm(int realTimeKm, int ecoAvnKm, float airConOffKm) {
+        if (realTimeKm > 0 && realTimeKm < 2000) {
+            return realTimeKm;
+        }
+        if (ecoAvnKm > 0 && ecoAvnKm < 2000) {
+            return ecoAvnKm;
+        }
+        if (!Float.isNaN(airConOffKm) && airConOffKm > 0f && airConOffKm < 2000f) {
+            return Math.round(airConOffKm);
+        }
+        return -1;
+    }
 }

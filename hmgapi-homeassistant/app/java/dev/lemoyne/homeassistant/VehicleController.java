@@ -154,6 +154,7 @@ public final class VehicleController {
             if (!v.has("hv_soc") && daemonSnap.has("hv_soc")) v.put("hv_soc", daemonSnap.optDouble("hv_soc"));
             if (daemonSnap.has("hv_soh")) v.put("hv_soh", daemonSnap.optInt("hv_soh"));
             if (daemonSnap.has("hv_energy_kwh")) v.put("hv_energy_kwh", daemonSnap.optDouble("hv_energy_kwh"));
+            if (daemonSnap.has("hv_capacity_kwh")) v.put("hv_capacity_kwh", daemonSnap.optDouble("hv_capacity_kwh"));
             if (daemonSnap.has("dte_km")) v.put("dte_km", daemonSnap.optInt("dte_km"));
             if (!v.has("odometer") && daemonSnap.has("odometer")) v.put("odometer", daemonSnap.optDouble("odometer"));
             if (daemonSnap.has("remain_charge_min")) v.put("remain_charge_min", daemonSnap.optLong("remain_charge_min"));

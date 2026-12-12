@@ -35,7 +35,7 @@ class Gen5wCabinClimateEntity(Gen5wBaseEntity, ClimateEntity):
     """Gen5W cabin HVAC control via tm_hscan_service & Micom TMU."""
 
     _attr_icon = "mdi:car-seat-heater"
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_hvac_modes = [HVACMode.OFF, HVACMode.HEAT_COOL]
     _attr_preset_modes = [PRESET_COMFORT, PRESET_DEFROST]
     _attr_min_temp = 17.0
@@ -54,7 +54,7 @@ class Gen5wCabinClimateEntity(Gen5wBaseEntity, ClimateEntity):
         self._preset: str = PRESET_COMFORT
 
     @property
-    def current_temperature(self) -> float | None:
+    def native_current_temperature(self) -> float | None:
         val = self.vehicle_data.get("cabin_temp_c")
         return float(val) if isinstance(val, (int, float)) else None
 
@@ -64,7 +64,7 @@ class Gen5wCabinClimateEntity(Gen5wBaseEntity, ClimateEntity):
         return {"outside_temp_c": out_c} if isinstance(out_c, (int, float)) else None
 
     @property
-    def target_temperature(self) -> float:
+    def native_target_temperature(self) -> float:
         raw = self.vehicle_data.get("cabin_set_temp_raw")
         if isinstance(raw, int) and 6 <= raw <= 30:
             return round(14.0 + (raw * 0.5), 1)

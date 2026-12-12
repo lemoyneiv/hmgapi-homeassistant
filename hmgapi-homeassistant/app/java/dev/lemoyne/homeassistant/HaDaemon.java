@@ -47,7 +47,7 @@ import java.util.TimeZone;
 public final class HaDaemon {
 
     public static final String TAG = "HmgHa";
-    public static final String VERSION = "0.1.2";
+    public static final String VERSION = "0.1.3";
     public static final int LOOPBACK_PORT = 45821;
 
     public static final File DATA_DIR = new File("/data/hmgapi/mods-data/hmgapi-homeassistant");
@@ -80,6 +80,7 @@ public final class HaDaemon {
     private static volatile float liveHvSoc = Float.NaN;
     private static volatile int liveHvSoh = -1;
     private static volatile float liveBatKwh = Float.NaN;
+    private static volatile float liveBatCapaKwh = Float.NaN;
     private static volatile int liveDteKm = -1;
     private static volatile float liveOdometerKm = Float.NaN;
     private static volatile long liveRemainChgMin = -1L;
@@ -342,9 +343,11 @@ public final class HaDaemon {
             hscanSoc = invokeFloat(hs, "remainBatteryPercentage", Float.NaN);
             int soh = invokeInt(hs, "getXEV_Bms_GDS_SOH", -1);
             if (soh > 0 && soh <= 100) liveHvSoh = soh;
-            int dte = invokeInt(hs, "realTimeAbleDriveDistance", -1);
-            if (dte <= 0) dte = invokeInt(hs, "getEcoEVDistEmptyAvnKm", -1);
-            if (dte > 0 && dte < 2000) liveDteKm = dte;
+            int dte = BinderClassResolver.decodeEstimatedRangeKm(
+                    invokeInt(hs, "realTimeAbleDriveDistance", -1),
+                    invokeInt(hs, "getEcoEVDistEmptyAvnKm", -1),
+                    invokeFloat(hs, "ableDistanceCaseAirConOff", Float.NaN));
+            if (dte > 0) liveDteKm = dte;
             hscanRemMin = invokeLong(hs, "remainChargeTime", -1L);
             int s12 = invokeInt(hs, "getBatSoc", -1);
             if (s12 > 0 && s12 <= 100) liveSoc12v = s12;
@@ -387,6 +390,12 @@ public final class HaDaemon {
         } else if (hs != null) {
             float tripKwh = invokeFloat(hs, "getXEV_BatPwrSum_Kwh", Float.NaN);
             if (!Float.isNaN(tripKwh) && tripKwh > 0f) liveBatKwh = tripKwh;
+        }
+
+        float resolvedCapaKwh = BinderClassResolver.decodeHevRemainingEnergyKwh(
+                readHevStatus("BMS_EVENERGYCAPA", 0x35));
+        if (!Float.isNaN(resolvedCapaKwh)) {
+            liveBatCapaKwh = resolvedCapaKwh;
         }
 
         int acPct = BinderClassResolver.decodeTargetSocPercent(
@@ -672,6 +681,7 @@ public final class HaDaemon {
         if (!Float.isNaN(liveHvSoc)) o.put("hv_soc", Math.round(liveHvSoc * 10.0) / 10.0);
         if (liveHvSoh > 0) o.put("hv_soh", liveHvSoh);
         if (!Float.isNaN(liveBatKwh)) o.put("hv_energy_kwh", Math.round(liveBatKwh * 100.0) / 100.0);
+        if (!Float.isNaN(liveBatCapaKwh)) o.put("hv_capacity_kwh", Math.round(liveBatCapaKwh * 100.0) / 100.0);
         if (liveDteKm >= 0) o.put("dte_km", liveDteKm);
         if (!Float.isNaN(liveOdometerKm) && liveOdometerKm > 0f) {
             o.put("odometer", Math.round(liveOdometerKm * 10.0) / 10.0);
@@ -790,7 +800,9 @@ public final class HaDaemon {
         for (int i = 0; i < methods.length; i++) {
             Method m = methods[i];
             String n = m.getName().toLowerCase(Locale.US);
-            if (n.contains("aircon") || n.contains("charge") || n.contains("reserv") || n.contains("temp") || n.contains("soc")) {
+            if (n.contains("aircon") || n.contains("charge") || n.contains("reserv")
+                    || n.contains("temp") || n.contains("soc") || n.contains("dist")
+                    || n.contains("dte") || n.contains("range") || n.contains("able")) {
                 StringBuilder sb = new StringBuilder();
                 sb.append(m.getReturnType().getSimpleName()).append(' ').append(m.getName()).append('(');
                 Class<?>[] pts = m.getParameterTypes();
@@ -810,6 +822,9 @@ public final class HaDaemon {
         vals.put("getConnectStatus", invokeInt(hs, "getConnectStatus", -99));
         vals.put("getCF_OBC_PD_Stat", invokeInt(hs, "getCF_OBC_PD_Stat", -99));
         vals.put("realTimeAbleDriveDistance_km", invokeInt(hs, "realTimeAbleDriveDistance", -99));
+        vals.put("getEcoEVDistEmptyAvnKm", invokeInt(hs, "getEcoEVDistEmptyAvnKm", -99));
+        float acOffDte = invokeFloat(hs, "ableDistanceCaseAirConOff", -99f);
+        vals.put("ableDistanceCaseAirConOff", Float.isNaN(acOffDte) ? -99 : Math.round(acOffDte * 10.0) / 10.0);
         float remPct = invokeFloat(hs, "remainBatteryPercentage", -99f);
         vals.put("remainBatteryPercentage", Float.isNaN(remPct) ? -99 : Math.round(remPct * 10.0) / 10.0);
         float pwrSum = invokeFloat(hs, "getXEV_BatPwrSum_Kwh", -99f);
@@ -821,6 +836,10 @@ public final class HaDaemon {
         vals.put("getStandardModeCharge", invokeInt(hs, "getStandardModeCharge", -99));
         vals.put("getFastModeCharge", invokeInt(hs, "getFastModeCharge", -99));
         vals.put("remainChargeTime", invokeLong(hs, "remainChargeTime", -99L));
+        vals.put("remainChargeTime240V", invokeLong(hs, "remainChargeTime240V", -99L));
+        vals.put("remainChargeTime120V", invokeLong(hs, "remainChargeTime120V", -99L));
+        vals.put("quickRemainChargeTime", invokeLong(hs, "quickRemainChargeTime", -99L));
+        vals.put("getChargeMode", invokeInt(hs, "getChargeMode", -99));
         try {
             Object vcu8 = hs.getClass().getMethod("getAirconVCU8Info", int.class).invoke(hs, Integer.valueOf(0));
             if (vcu8 != null) {
@@ -851,6 +870,31 @@ public final class HaDaemon {
         hevVals.put("INTEGRATED_REMAIN_MIN_0x15", readHevStatus(null, 0x15));
         hevVals.put("ODOMETER_raw_0_1km", readHevStatus("ODOMETER", 0x1f));
         out.put("hev_readings", hevVals);
+
+        JSONObject hevExtra = new JSONObject();
+        try {
+            Class<?> flagCls = BinderClassResolver.resolveFrameworkClass("com.hkmc.hev.HEVManager$HEVFlag");
+            Object hev = getBinderProxy("com.hkmc.micom.hev");
+            if (hev != null) {
+                java.lang.reflect.Field[] ff = flagCls.getFields();
+                for (int i = 0; i < ff.length; i++) {
+                    String fn = ff[i].getName();
+                    String up = fn.toUpperCase(Locale.US);
+                    if (up.contains("DTE") || up.contains("DIST") || up.contains("RANGE")
+                            || up.contains("TEMP") || up.contains("CABIN") || up.contains("AIRCON")
+                            || up.contains("CLIM")) {
+                        Object rawFlag = ff[i].get(null);
+                        if (rawFlag instanceof Integer) {
+                            int fv = ((Integer) rawFlag).intValue();
+                            Object val = hev.getClass().getMethod("getHEVStatus", int.class)
+                                    .invoke(hev, Integer.valueOf(fv));
+                            hevExtra.put(fn + "_0x" + Integer.toHexString(fv), val != null ? val : JSONObject.NULL);
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        out.put("hev_extra_flags", hevExtra);
         return out;
     }
 
