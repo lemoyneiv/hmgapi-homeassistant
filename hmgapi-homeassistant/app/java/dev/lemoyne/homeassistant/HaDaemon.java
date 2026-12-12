@@ -47,7 +47,7 @@ import java.util.TimeZone;
 public final class HaDaemon {
 
     public static final String TAG = "HmgHa";
-    public static final String VERSION = "0.1.6";
+    public static final String VERSION = "0.1.7";
     public static final int LOOPBACK_PORT = 45821;
 
     public static final File DATA_DIR = new File("/data/hmgapi/mods-data/hmgapi-homeassistant");
@@ -105,6 +105,8 @@ public final class HaDaemon {
     private static volatile boolean syncCompletedThisPark = false;
     private static volatile long syncCompletedAtElapsedMs = 0L;
     private static volatile boolean pwrKeepHeld = false;
+    private static volatile long lastPwrKeepRefreshMs = 0L;
+    private static volatile long lastTickElapsedMs = 0L;
     private static volatile boolean lcdBlanked = false;
     private static final Map<File, Integer> savedBacklights = new LinkedHashMap<File, Integer>();
 
@@ -169,9 +171,19 @@ public final class HaDaemon {
                 readModsSignature(),
                 "");
 
-        int pwrSt = invokeExactIntBinder("com.hkmc.micom.power", "getCurrentPowerStatus", -1);
-        int ign = invokeExactIntBinder("com.hkmc.micom.bcm", "getIgnitionStatus", -1);
-        boolean carIgnOn = (ign == 1) || (pwrSt == 0 || pwrSt == 1);
+        int pwrSt = invokeExactIntBinder("com.hkmc.micom.power", "getPowerStatus", -1);
+        boolean bcmIgn = invokeExactBooleanBinder("com.hkmc.micom.bcm", "getIGNStatus", false);
+        boolean carIgnOn = bcmIgn || (pwrSt == 0 || pwrSt == 1);
+        if (lastTickElapsedMs > 0L && (now - lastTickElapsedMs) > 15_000L) {
+            // Resumed from Suspend-to-RAM: reset parked arrival timer and re-arm PwrKeep latch
+            parkedSinceElapsedMs = carIgnOn ? 0L : now;
+            manualSleepRequested = false;
+            syncCompletedThisPark = false;
+            syncCompletedAtElapsedMs = 0L;
+            pwrKeepHeld = false;
+            lastPwrKeepRefreshMs = 0L;
+        }
+        lastTickElapsedMs = now;
         boolean wasIgnOn = liveIgnOn;
         livePwrSt = pwrSt;
         liveIgnOn = carIgnOn;
@@ -264,15 +276,23 @@ public final class HaDaemon {
         }
 
         if (wantHold) {
-            if (!pwrKeepHeld) {
+            if (!pwrKeepHeld || (now - lastPwrKeepRefreshMs) >= 45_000L) {
                 invokeVoidIntBinder("com.hkmc.micom.power", "requestPwrKeepStart", 1);
+                if (!pwrKeepHeld) {
+                    Log.i(TAG, "[hmgapi-homeassistant] latched Dark Standby PwrKeep (" + reason + ", pwrSt=" + pwrSt + ")");
+                }
                 pwrKeepHeld = true;
-                Log.i(TAG, "[hmgapi-homeassistant] latched Dark Standby PwrKeep (" + reason + ")");
+                lastPwrKeepRefreshMs = now;
             }
             if (pwrSt == 6 && liveDoorsLocked == 1) {
                 blankSysfsBacklight();
             }
-            writeKeepAwakeLease(now, true, reason, windowMs - parkedElapsed);
+            long remMs = "ha_stay_awake".equals(reason)
+                    ? Math.max(0L, manualStayAwakeUntilElapsedMs - now)
+                    : ("actively_charging".equals(reason)
+                            ? 0L
+                            : Math.max(0L, windowMs - parkedElapsed));
+            writeKeepAwakeLease(now, true, reason, remMs);
         } else if (pwrKeepHeld) {
             releasePwrKeepPrivileged();
             restoreSysfsBacklight();
@@ -284,6 +304,7 @@ public final class HaDaemon {
     private static void releasePwrKeepPrivileged() {
         invokeVoidIntBinder("com.hkmc.micom.power", "requestPwrKeepStop", 1);
         pwrKeepHeld = false;
+        lastPwrKeepRefreshMs = 0L;
     }
 
     public static long parseKeepAwakeChoiceMs(String choice) {
@@ -1028,6 +1049,17 @@ public final class HaDaemon {
     private static int invokeExactIntBinder(String svc, String method, int fallback) {
         Object p = getBinderProxy(svc);
         return p == null ? fallback : invokeInt(p, method, fallback);
+    }
+
+    private static boolean invokeExactBooleanBinder(String svc, String method, boolean fallback) {
+        try {
+            Object p = getBinderProxy(svc);
+            if (p == null) return fallback;
+            Object v = p.getClass().getMethod(method).invoke(p);
+            if (v instanceof Boolean) return ((Boolean) v).booleanValue();
+            if (v instanceof Number) return ((Number) v).intValue() != 0;
+        } catch (Throwable ignored) {}
+        return fallback;
     }
 
     private static String invokeStringBinder(String svc, String method) {
