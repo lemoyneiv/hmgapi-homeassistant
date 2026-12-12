@@ -1,0 +1,42 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Add Hyundai / Kia / Genesis Gen5W Vehicle",
+        "description": "Mints a scoped per-car token (cannot control the rest of your smart home) and optionally installs & pairs hmgapi-homeassistant wirelessly over Home Wi-Fi ADB (:5555).",
+        "data": {
+          "vehicle_name": "Vehicle Name",
+          "ha_url": "Home Assistant URL Reachable from Home Wi-Fi (http:// or Caddy split-DNS https://)",
+          "car_ip": "Car Home Wi-Fi IP Address (optional — used for Wireless ADB bootstrap & OTA)",
+          "adb_port": "Wireless ADB TCP Port",
+          "unlock_pin": "Door Unlock PIN (optional — required in HA before unlocking doors)",
+          "bootstrap_now": "Bootstrap & pair wirelessly over ADB (:5555) right now",
+          "disable_openlink": "Automatically disable legacy hmgapi-openlink during bootstrap"
+        }
+      },
+      "finish": {
+        "title": "Gen5W Pairing Details",
+        "description": "{summary}\n\nFallback USB `HomeAssistant/config.json`:\n```\n{usb_config}\n```"
+      }
+    },
+    "abort": {
+      "already_configured": "This vehicle is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Gen5W Integration Options",
+        "description": "For In-Car Quick Actions, list up to 4 lines formatted as `entity_id|Label|Subtitle` (for example `cover.garage_door|Garage Door|Toggle`).",
+        "data": {
+          "ha_url": "Home Assistant URL",
+          "car_ip": "Car Home Wi-Fi IP Address",
+          "adb_port": "Wireless ADB TCP Port",
+          "unlock_pin": "Door Unlock PIN (leave empty for no PIN)",
+          "quick_actions": "In-Car Quick Actions (entity_id|Label|Subtitle, one per line)",
+          "enable_dev_adb": "Enable Developer ADB Shell command service"
+        }
+      }
+    }
+  }
+}

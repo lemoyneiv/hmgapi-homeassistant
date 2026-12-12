@@ -1,0 +1,103 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  MOD: hmgapi-homeassistant
+  HMGAPI_REPO: lemoyneiv/HMG-API
+
+jobs:
+  check-secrets:
+    runs-on: ubuntu-24.04
+    outputs:
+      has_key: ${{ steps.k.outputs.has_key }}
+    steps:
+      - id: k
+        env:
+          MOD_KEY: ${{ secrets.MOD_KEY }}
+          MOD_KEY_PUB: ${{ secrets.MOD_KEY_PUB }}
+        run: |
+          if [ -n "$MOD_KEY" ] && [ -n "$MOD_KEY_PUB" ]; then
+            echo "has_key=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_key=false" >> "$GITHUB_OUTPUT"
+            echo "No MOD_KEY secret configured; skipping CI signing (release assets uploaded directly)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  release:
+    needs: check-secrets
+    if: needs.check-secrets.outputs.has_key == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify tag matches mod.json & manifest.json version
+        run: |
+          v=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$MOD/mod.json")
+          mv=$(python3 -c 'import json; print(json.load(open("custom_components/gen5w/manifest.json"))["version"])')
+          test "$v" = "$mv" || { echo "mod.json ($v) != manifest.json ($mv)"; exit 1; }
+          test "v$v" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME != v$v"; exit 1; }
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq clang lld zip unzip mksh
+
+      - name: Build HMG-API SDK
+        run: |
+          ref=$(python3 -c 'import json; print(json.load(open("hmgapi-sdk.json"))["ref"])')
+          git clone "https://github.com/$HMGAPI_REPO.git" .hmgapi-src
+          (cd .hmgapi-src && git checkout "$ref" && ./build.sh sdk)
+          S="$RUNNER_TEMP/hmgapi-sdk"
+          mkdir -p "$S" && unzip -q .hmgapi-src/out/dist/hmgapi-mod-sdk-*.zip -d "$S"
+          rm -rf .hmgapi-src
+          echo "HMGAPI_SDK=$S" >> "$GITHUB_ENV"
+          pip install --require-hashes -r "$S/requirements.txt"
+
+      - name: Build and sign installable packages
+        env:
+          MOD_KEY: ${{ secrets.MOD_KEY }}
+          MOD_KEY_PUB: ${{ secrets.MOD_KEY_PUB }}
+          APP_KEY_P12: ${{ secrets.APP_KEY_P12 }}
+        run: |
+          umask 077
+          k="$RUNNER_TEMP/keys"
+          mkdir -p "$k"
+          echo "$MOD_KEY" | base64 -d > "$k/author.key"
+          echo "$MOD_KEY_PUB" | base64 -d > "$k/author.key.pub"
+          if [ -n "$APP_KEY_P12" ]; then
+            echo "$APP_KEY_P12" | base64 -d > "$k/app.p12"
+            export HMGAPI_APP_KEY="$k/app.p12"
+          fi
+          UUID=$(java -cp "$HMGAPI_SDK/lib/hmgapi-engine.jar" hmgapi.engine.Signing uuid "$k/author.key.pub")
+          echo "AUTHOR_UUID=$UUID" >> "$GITHUB_ENV"
+          umask 022
+          HMGAPI_KEY="$k/author.key" sh ./build.sh
+          rm -rf "$k"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/*.zip dist/SHA256SUMS --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" --title "Home Assistant Bridge $VERSION" --generate-notes dist/*.zip dist/SHA256SUMS
+          fi

@@ -1,0 +1,328 @@
+"""HTTP & WebSocket views for car-to-HA push telemetry and the built-in Gen5W Sidebar Panel."""
+
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import time
+from typing import Any
+
+from aiohttp import WSMsgType, web
+from homeassistant.components.http import HomeAssistantView
+from homeassistant.core import HomeAssistant
+
+from .adb_manager import (
+    AsyncGen5wAdbClient,
+    Gen5wAdbError,
+    bootstrap_vehicle_over_adb,
+    download_url_bytes_sync,
+    fetch_latest_github_release_sync,
+    install_mod_zip_over_adb,
+    pull_car_report_over_adb,
+    pull_live_logcat_over_adb,
+)
+from .const import DOMAIN
+from .coordinator import Gen5wVehicleCoordinator
+from .scrub import build_scrubbed_diagnostic_bundle
+
+_LOGGER = logging.getLogger(__name__)
+
+
+def _resolve_car_coordinator(hass: HomeAssistant, request: web.Request) -> Gen5wVehicleCoordinator | None:
+    """Authenticate a car request strictly against its per-vehicle scoped bearer token."""
+    auth_hdr = request.headers.get("Authorization", "")
+    if not auth_hdr.startswith("Bearer "):
+        return None
+    token = auth_hdr[7:].strip()
+    hint_vid = request.headers.get("X-Gen5W-Vehicle", "").strip()
+    coordinators: dict[str, Gen5wVehicleCoordinator] = hass.data.get(DOMAIN, {}).get("coordinators", {})
+
+    if hint_vid:
+        for coord in coordinators.values():
+            if coord.vehicle_id == hint_vid and coord.verify_token(token):
+                return coord
+    for coord in coordinators.values():
+        if coord.verify_token(token):
+            return coord
+    return None
+
+
+def _get_coordinator_by_vid(hass: HomeAssistant, vehicle_id: str) -> Gen5wVehicleCoordinator | None:
+    coordinators: dict[str, Gen5wVehicleCoordinator] = hass.data.get(DOMAIN, {}).get("coordinators", {})
+    for coord in coordinators.values():
+        if coord.vehicle_id == vehicle_id:
+            return coord
+    return None
+
+
+class Gen5wCarWebSocketView(HomeAssistantView):
+    """Scoped-token WebSocket endpoint (/api/gen5w/ws) for real-time car state & command push."""
+
+    url = "/api/gen5w/ws"
+    name = "api:gen5w:ws"
+    requires_auth = False
+
+    async def get(self, request: web.Request) -> web.StreamResponse:
+        hass: HomeAssistant = request.app["hass"]
+        coord = _resolve_car_coordinator(hass, request)
+        if coord is None:
+            return web.json_response({"ok": False, "error": "invalid_scoped_token"}, status=401)
+
+        ws = web.WebSocketResponse(heartbeat=25.0, max_msg_size=2 * 1024 * 1024)
+        await ws.prepare(request)
+        await coord.attach_websocket(ws)
+        try:
+            async for msg in ws:
+                if msg.type == WSMsgType.TEXT:
+                    try:
+                        payload = json.loads(msg.data)
+                        if isinstance(payload, dict):
+                            await coord.handle_ws_message(payload)
+                    except ValueError:
+                        pass
+                elif msg.type in (WSMsgType.ERROR, WSMsgType.CLOSE):
+                    break
+        finally:
+            coord.detach_websocket(ws)
+        return ws
+
+
+class Gen5wCarUploadView(HomeAssistantView):
+    """Scoped-token HTTP POST endpoint (/api/gen5w/upload) for binary .tar.gz telemetry archives."""
+
+    url = "/api/gen5w/upload"
+    name = "api:gen5w:upload"
+    requires_auth = False
+
+    async def post(self, request: web.Request) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        coord = _resolve_car_coordinator(hass, request)
+        if coord is None:
+            return web.json_response({"ok": False, "error": "invalid_scoped_token"}, status=401)
+
+        body = await request.read()
+        if not body or len(body) > 16 * 1024 * 1024:
+            return web.json_response({"ok": False, "error": "invalid_archive_size"}, status=400)
+
+        filename = request.headers.get("X-Gen5W-Filename", f"gen5w-{int(time.time())}.tar.gz")
+        kind = request.headers.get("X-Gen5W-Kind", "telemetry")
+        try:
+            record = await coord.handle_uploaded_archive(filename, kind, body)
+            return web.json_response({"ok": True, "record": record})
+        except Exception as err:
+            _LOGGER.warning("Gen5W archive upload parse error (%s): %s", filename, err)
+            return web.json_response({"ok": False, "error": str(err)}, status=400)
+
+
+class Gen5wCarEventView(HomeAssistantView):
+    """Scoped-token HTTP fallback (/api/gen5w/event) for CONNECT button & quick-action presses."""
+
+    url = "/api/gen5w/event"
+    name = "api:gen5w:event"
+    requires_auth = False
+
+    async def post(self, request: web.Request) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        coord = _resolve_car_coordinator(hass, request)
+        if coord is None:
+            return web.json_response({"ok": False, "error": "invalid_scoped_token"}, status=401)
+        try:
+            payload = await request.json()
+        except ValueError:
+            return web.json_response({"ok": False, "error": "invalid_json"}, status=400)
+        await coord.handle_car_button_event(payload)
+        return web.json_response({"ok": True})
+
+
+class Gen5wAdminVehiclesView(HomeAssistantView):
+    """HA-authenticated endpoint returning all configured Gen5W vehicles & live state for the sidebar panel."""
+
+    url = "/api/gen5w/admin/vehicles"
+    name = "api:gen5w:admin_vehicles"
+    requires_auth = True
+
+    async def get(self, request: web.Request) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        coordinators: dict[str, Gen5wVehicleCoordinator] = hass.data.get(DOMAIN, {}).get("coordinators", {})
+        vehicles: list[dict[str, Any]] = []
+        for coord in coordinators.values():
+            vehicles.append(
+                {
+                    "vehicle_id": coord.vehicle_id,
+                    "vehicle_name": coord.vehicle_name,
+                    "online": coord.online,
+                    "last_seen_ts": coord.last_seen_ts,
+                    "car_ip": coord.car_ip,
+                    "adb_port": coord.adb_port,
+                    "dev_adb_enabled": coord.dev_adb_enabled,
+                    "state": coord.state,
+                    "queued_commands": coord.queued_commands,
+                    "last_command_result": coord.last_command_result,
+                    "sessions": coord.store.list_sessions(limit=40),
+                }
+            )
+        return web.json_response({"ok": True, "vehicles": vehicles})
+
+
+class Gen5wAdminSessionDetailView(HomeAssistantView):
+    """HA-authenticated endpoint returning 1 Hz curves, GPS track, logcat, & crashes for one session."""
+
+    url = "/api/gen5w/admin/session/{vehicle_id}/{session_id}"
+    name = "api:gen5w:admin_session"
+    requires_auth = True
+
+    async def get(self, request: web.Request, vehicle_id: str, session_id: str) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        coord = _get_coordinator_by_vid(hass, vehicle_id)
+        if coord is None:
+            return web.json_response({"ok": False, "error": "unknown_vehicle"}, status=404)
+        detail = await hass.async_add_executor_job(coord.store.get_session_detail, session_id)
+        if detail is None:
+            return web.json_response({"ok": False, "error": "session_not_found"}, status=404)
+        return web.json_response({"ok": True, "detail": detail})
+
+
+class Gen5wAdminCommandView(HomeAssistantView):
+    """HA-authenticated endpoint allowing the sidebar panel to send or queue vehicle commands."""
+
+    url = "/api/gen5w/admin/command/{vehicle_id}"
+    name = "api:gen5w:admin_command"
+    requires_auth = True
+
+    async def post(self, request: web.Request, vehicle_id: str) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        coord = _get_coordinator_by_vid(hass, vehicle_id)
+        if coord is None:
+            return web.json_response({"ok": False, "error": "unknown_vehicle"}, status=404)
+        body = await request.json()
+        cmd = str(body.get("command") or "").strip()
+        params = body.get("params") if isinstance(body.get("params"), dict) else {}
+        if cmd == "unlock" and coord.unlock_pin:
+            if str(body.get("pin") or "") != coord.unlock_pin:
+                return web.json_response({"ok": False, "error": "Invalid unlock PIN"}, status=403)
+        res = await coord.async_send_or_queue_command(cmd, params=params)
+        return web.json_response({"ok": True, **res})
+
+
+class Gen5wAdminScrubbedExportView(HomeAssistantView):
+    """HA-authenticated endpoint generating a PII/GPS-scrubbed .tar.gz bundle for external sharing."""
+
+    url = "/api/gen5w/admin/export_scrubbed/{vehicle_id}"
+    name = "api:gen5w:admin_export_scrubbed"
+    requires_auth = True
+
+    async def get(self, request: web.Request, vehicle_id: str) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        coord = _get_coordinator_by_vid(hass, vehicle_id)
+        if coord is None:
+            return web.json_response({"ok": False, "error": "unknown_vehicle"}, status=404)
+
+        paths = coord.store.list_archive_paths()
+        bundle = await hass.async_add_executor_job(
+            build_scrubbed_diagnostic_bundle, paths, coord.state, 10
+        )
+        fname = f"gen5w-scrubbed-{vehicle_id}-{int(time.time())}.tar.gz"
+        return web.Response(
+            body=bundle,
+            content_type="application/gzip",
+            headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+        )
+
+
+class Gen5wAdminAdbView(HomeAssistantView):
+    """HA-authenticated Wireless ADB (:5555) toolkit endpoint (bootstrap, mod OTA .zip, Car Report, logcat)."""
+
+    url = "/api/gen5w/admin/adb/{vehicle_id}"
+    name = "api:gen5w:admin_adb"
+    requires_auth = True
+
+    async def post(self, request: web.Request, vehicle_id: str) -> web.Response:
+        user = request.get("hass_user")
+        if user is not None and not user.is_admin:
+            return web.json_response({"ok": False, "error": "Admin privileges required for Wireless ADB"}, status=403)
+
+        hass: HomeAssistant = request.app["hass"]
+        coord = _get_coordinator_by_vid(hass, vehicle_id)
+        if coord is None:
+            return web.json_response({"ok": False, "error": "unknown_vehicle"}, status=404)
+
+        body = await request.json()
+        action = str(body.get("action") or "").strip()
+        host = str(body.get("car_ip") or coord.car_ip).strip()
+        port = int(body.get("adb_port") or coord.adb_port)
+        if not host:
+            return web.json_response({"ok": False, "error": "No Car Home Wi-Fi IP known yet"}, status=400)
+
+        try:
+            if action == "bootstrap":
+                zip_bytes: bytes | None = None
+                if body.get("zip_b64"):
+                    zip_bytes = base64.b64decode(body["zip_b64"])
+                elif body.get("fetch_github_latest", True):
+                    rel = await hass.async_add_executor_job(fetch_latest_github_release_sync)
+                    if rel and rel.get("asset_url"):
+                        zip_bytes = await hass.async_add_executor_job(download_url_bytes_sync, rel["asset_url"])
+                res = await bootstrap_vehicle_over_adb(
+                    host,
+                    port,
+                    coord.build_car_config_payload(),
+                    mod_zip_bytes=zip_bytes,
+                    disable_openlink=bool(body.get("disable_openlink", True)),
+                )
+                return web.json_response(res)
+
+            if action == "install_zip":
+                zip_b64 = str(body.get("zip_b64") or "")
+                filename = str(body.get("filename") or "mod-update.zip")
+                if not zip_b64:
+                    return web.json_response({"ok": False, "error": "Missing zip_b64 payload"}, status=400)
+                res = await install_mod_zip_over_adb(host, port, filename, base64.b64decode(zip_b64))
+                return web.json_response(res)
+
+            if action == "car_report":
+                res = await pull_car_report_over_adb(host, port)
+                return web.json_response(res)
+
+            if action == "logcat":
+                text = await pull_live_logcat_over_adb(host, port, int(body.get("lines") or 500))
+                return web.json_response({"ok": True, "logcat": text})
+
+            if action == "shell":
+                if not coord.dev_adb_enabled:
+                    return web.json_response(
+                        {"ok": False, "error": "Developer ADB shell is disabled in Gen5W integration options"},
+                        status=403,
+                    )
+                cmd = str(body.get("command") or "").strip()
+                if not cmd:
+                    return web.json_response({"ok": False, "error": "Empty command"}, status=400)
+                async with AsyncGen5wAdbClient(host, port, timeout=30.0) as adb:
+                    out = await adb.shell(cmd, timeout=30.0)
+                return web.json_response({"ok": True, "output": out})
+
+            return web.json_response({"ok": False, "error": f"Unknown ADB action: {action}"}, status=400)
+        except Gen5wAdbError as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=502)
+        except Exception as err:
+            _LOGGER.exception("Gen5W Wireless ADB action '%s' failed", action)
+            return web.json_response({"ok": False, "error": str(err)}, status=500)
+
+
+def async_register_http_views(hass: HomeAssistant) -> None:
+    """Register all Gen5W HTTP & WebSocket endpoints once per Home Assistant process."""
+    domain_data = hass.data.setdefault(DOMAIN, {})
+    if domain_data.get("views_registered"):
+        return
+    for view in (
+        Gen5wCarWebSocketView(),
+        Gen5wCarUploadView(),
+        Gen5wCarEventView(),
+        Gen5wAdminVehiclesView(),
+        Gen5wAdminSessionDetailView(),
+        Gen5wAdminCommandView(),
+        Gen5wAdminScrubbedExportView(),
+        Gen5wAdminAdbView(),
+    ):
+        hass.http.register_view(view)
+    domain_data["views_registered"] = True

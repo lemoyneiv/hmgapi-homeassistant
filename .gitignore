@@ -1,0 +1,11 @@
+out/
+dist/
+.cache/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.keystore
+*.p12
+*.key
+*.key.pub
+.DS_Store

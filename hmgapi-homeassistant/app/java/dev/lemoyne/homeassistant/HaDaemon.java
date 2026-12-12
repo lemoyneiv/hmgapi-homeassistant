@@ -1,0 +1,1021 @@
+package dev.lemoyne.homeassistant;
+
+import android.os.IBinder;
+import android.os.SystemClock;
+import android.util.Log;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
+import java.lang.reflect.Method;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Calendar;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.TimeZone;
+
+/**
+ * Privileged root daemon ({@code uid=0}) for {@code hmgapi-homeassistant}.
+ *
+ * <p>Responsibilities:</p>
+ * <ul>
+ *   <li>Maintains the {@code 0600} config vault at {@code /data/hmgapi/mods-data/hmgapi-homeassistant/config.json}
+ *       so Wireless ADB bootstrap from Home Assistant and USB imports persist across APK updates.</li>
+ *   <li>Runs {@link TelemetryRecorder} continuously across {@code drive} and {@code park} segments
+ *       with full local GPS coordinates and unscrubbed diagnostic logs for private HA storage.</li>
+ *   <li>Enforces the 12V-safe Dark Standby keep-awake policy (continuous while actively charging,
+ *       bounded arrival/post-charge window otherwise, LCD backlight blanking, and coexistence yield
+ *       if {@code hmgapi-openlink} is still enabled during initial migration).</li>
+ *   <li>Executes privileged Micom &amp; {@code tm_hscan_service} Binder calls (locks, HVAC, wake timer,
+ *       and HSCAN Binder signature inspection).</li>
+ * </ul>
+ */
+public final class HaDaemon {
+
+    public static final String TAG = "HmgHa";
+    public static final String VERSION = "0.1.0";
+    public static final int LOOPBACK_PORT = 45821;
+
+    public static final File DATA_DIR = new File("/data/hmgapi/mods-data/hmgapi-homeassistant");
+    public static final File CONFIG_VAULT_FILE = new File(DATA_DIR, "config.json");
+    public static final File TELEMETRY_DIR = new File(DATA_DIR, "telemetry");
+    public static final File STATE_JSON_FILE = new File("/data/hmgapi/public/state.json");
+    public static final File HMG_KEEPAWAKE_FILE = new File("/data/hmgapi/public/keepawake.json");
+    public static final File PEER_KEEPAWAKE_FILE = new File("/data/hmgapi/public/openlink-keepawake.json");
+    public static final File HMG_WIFI_LOG_FILE = new File("/data/hmgapi/public/wifi-session.log");
+    public static final File BOOT_ID_FILE = new File("/proc/sys/kernel/random/boot_id");
+    public static final File DROPBOX_DIR = new File("/data/system/dropbox");
+
+    private static final Object LOCK = new Object();
+    private static final Map<String, Object> cachedProxies = new HashMap<String, Object>();
+
+    private static TelemetryRecorder recorder;
+
+    // Live vehicle & GPS cache updated by Binder + HaService LocationManager
+    private static volatile double latestGpsLat = Double.NaN;
+    private static volatile double latestGpsLon = Double.NaN;
+    private static volatile float latestGpsAccM = Float.NaN;
+    private static volatile double latestGpsHeading = Double.NaN;
+    private static volatile long latestGpsWallMs = 0L;
+
+    private static volatile boolean livePluggedIn = false;
+    private static volatile boolean liveCharging = false;
+    private static volatile int liveSoc12v = -1;
+    private static volatile float liveHvSoc = Float.NaN;
+    private static volatile int liveHvSoh = -1;
+    private static volatile float liveBatKwh = Float.NaN;
+    private static volatile int liveDteKm = -1;
+    private static volatile long liveRemainChgMin = -1L;
+    private static volatile int liveDoorsLocked = -1;
+    private static volatile int liveDoorsClosed = -1;
+    private static volatile int liveHvacOn = -1;
+    private static volatile int liveCabinSetTemp = -1;
+    private static volatile int liveAcTargetSoc = -1;
+    private static volatile int liveDcTargetSoc = -1;
+    private static volatile int livePwrSt = -1;
+    private static volatile boolean liveIgnOn = false;
+
+    // Keep-awake state
+    private static volatile long parkedSinceElapsedMs = 0L;
+    private static volatile long manualStayAwakeUntilElapsedMs = 0L;
+    private static volatile boolean manualSleepRequested = false;
+    private static volatile boolean syncCompletedThisPark = false;
+    private static volatile long syncCompletedAtElapsedMs = 0L;
+    private static volatile boolean pwrKeepHeld = false;
+    private static volatile boolean lcdBlanked = false;
+    private static final Map<File, Integer> savedBacklights = new LinkedHashMap<File, Integer>();
+
+    private HaDaemon() {}
+
+    public static void main(String[] args) {
+        Log.i(TAG, "[hmgapi-homeassistant] daemon started (uid=0, ver=" + VERSION + ")");
+        DATA_DIR.mkdirs();
+        TELEMETRY_DIR.mkdirs();
+        setDirOwnerOnly(DATA_DIR);
+
+        recorder = new TelemetryRecorder(TELEMETRY_DIR);
+        String model = readModelPrefix();
+        recorder.configure("standard", true, model, readSystemProp("ro.build.id"), VERSION, readModsSignature(), "");
+
+        startLoopbackServer();
+
+        long lastWakeServiceElapsed = 0L;
+        while (true) {
+            try {
+                long now = SystemClock.elapsedRealtime();
+                tickOnce(now);
+                if (now - lastWakeServiceElapsed >= 30_000L && "1".equals(readSystemProp("sys.boot_completed"))) {
+                    lastWakeServiceElapsed = now;
+                    wakeAppServiceQuietly();
+                }
+                Thread.sleep(1000L);
+            } catch (Throwable t) {
+                try { Thread.sleep(2000L); } catch (InterruptedException ignored) {}
+            }
+        }
+    }
+
+    private static void tickOnce(long now) {
+        JSONObject modSettings = readOurModSettings();
+        boolean modEnabled = modSettings.optBoolean("enabled", true);
+        boolean valetPause = modSettings.optBoolean("valet_pause", false);
+        int min12v = Math.max(55, Math.min(90, modSettings.optInt("min_12v_soc", 72)));
+        String keepChoice = modSettings.optString("unplugged_keepawake", "20m");
+        String telMode = valetPause ? "off" : modSettings.optString("telemetry_mode", "standard");
+
+        recorder.configure(
+                modEnabled ? telMode : "off",
+                !valetPause,
+                readModelPrefix(),
+                readSystemProp("ro.build.id"),
+                VERSION,
+                readModsSignature(),
+                "");
+
+        int pwrSt = invokeExactIntBinder("com.hkmc.micom.power", "getCurrentPowerStatus", -1);
+        int ign = invokeExactIntBinder("com.hkmc.micom.bcm", "getIgnitionStatus", -1);
+        boolean carIgnOn = (ign == 1) || (pwrSt == 0 || pwrSt == 1);
+        boolean wasIgnOn = liveIgnOn;
+        livePwrSt = pwrSt;
+        liveIgnOn = carIgnOn;
+
+        if (carIgnOn) {
+            parkedSinceElapsedMs = 0L;
+            manualSleepRequested = false;
+            syncCompletedThisPark = false;
+            syncCompletedAtElapsedMs = 0L;
+            if (pwrKeepHeld) {
+                releasePwrKeepPrivileged();
+            }
+            if (lcdBlanked) {
+                restoreSysfsBacklight();
+            }
+        } else {
+            if (wasIgnOn || parkedSinceElapsedMs == 0L) {
+                parkedSinceElapsedMs = now;
+                manualSleepRequested = false;
+                syncCompletedThisPark = false;
+            }
+        }
+
+        sampleLiveVehiclePrivileged(carIgnOn);
+        manageDarkStandbyKeepAwake(now, modEnabled, carIgnOn, pwrSt, min12v, keepChoice);
+
+        TelemetryRecorder.StateSample st = sampleState(pwrSt, carIgnOn ? 1 : 0);
+        TelemetryRecorder.DynamicsSample dyn = null;
+        TelemetryRecorder.EvCabinSample ev = null;
+        if (modEnabled && !valetPause && !"off".equals(telMode)) {
+            Object hs = getBinderProxy("tm_hscan_service");
+            if (carIgnOn && hs != null && ("standard".equals(telMode) || "high_res".equals(telMode))) {
+                dyn = sampleDynamics(hs);
+            }
+            if (hs != null && (carIgnOn || liveCharging)) {
+                ev = sampleEvCabin(hs);
+            }
+        }
+        recorder.onTick(
+                readFirstLine(BOOT_ID_FILE),
+                System.currentTimeMillis(),
+                now,
+                carIgnOn,
+                st,
+                dyn,
+                ev,
+                HMG_WIFI_LOG_FILE,
+                DROPBOX_DIR);
+    }
+
+    private static void manageDarkStandbyKeepAwake(
+            long now,
+            boolean modEnabled,
+            boolean carIgnOn,
+            int pwrSt,
+            int min12vFloor,
+            String keepChoice) {
+        if (!modEnabled || carIgnOn) return;
+        // Yield cleanly if hmgapi-openlink is still active during wireless migration
+        if (isOpenLinkCurrentlyEnabled()) {
+            if (pwrKeepHeld) releasePwrKeepPrivileged();
+            return;
+        }
+
+        boolean low12v = (liveSoc12v > 0 && liveSoc12v < min12vFloor);
+        long windowMs = parseKeepAwakeChoiceMs(keepChoice);
+        long parkedElapsed = parkedSinceElapsedMs > 0L ? (now - parkedSinceElapsedMs) : 0L;
+
+        boolean wantHold = false;
+        String reason = "idle";
+        if (!manualSleepRequested && !low12v && pwrSt != 7) {
+            if (now < manualStayAwakeUntilElapsedMs) {
+                wantHold = true;
+                reason = "ha_stay_awake";
+            } else if (liveCharging) {
+                wantHold = true;
+                reason = "actively_charging";
+            } else if ("sync_only".equals(keepChoice)) {
+                if (!syncCompletedThisPark && parkedElapsed < 180_000L) {
+                    wantHold = true;
+                    reason = "sync_pending";
+                } else if (syncCompletedThisPark && (now - syncCompletedAtElapsedMs) < 30_000L) {
+                    wantHold = true;
+                    reason = "sync_grace";
+                }
+            } else if (parkedElapsed < windowMs) {
+                wantHold = true;
+                reason = "arrival_window";
+            }
+        }
+
+        if (wantHold) {
+            if (!pwrKeepHeld) {
+                invokeVoidIntBinder("com.hkmc.micom.power", "requestPwrKeepStart", 1);
+                pwrKeepHeld = true;
+                Log.i(TAG, "[hmgapi-homeassistant] latched Dark Standby PwrKeep (" + reason + ")");
+            }
+            if (pwrSt == 6 && liveDoorsLocked == 1) {
+                blankSysfsBacklight();
+            }
+            writeKeepAwakeLease(now, true, reason, windowMs - parkedElapsed);
+        } else if (pwrKeepHeld) {
+            releasePwrKeepPrivileged();
+            restoreSysfsBacklight();
+            writeKeepAwakeLease(now, false, manualSleepRequested ? "ha_sleep" : (low12v ? "low_12v" : "expired"), 0L);
+            Log.i(TAG, "[hmgapi-homeassistant] released Dark Standby PwrKeep");
+        }
+    }
+
+    private static void releasePwrKeepPrivileged() {
+        invokeVoidIntBinder("com.hkmc.micom.power", "requestPwrKeepStop", 1);
+        pwrKeepHeld = false;
+    }
+
+    public static long parseKeepAwakeChoiceMs(String choice) {
+        if ("10m".equals(choice)) return 10L * 60_000L;
+        if ("30m".equals(choice)) return 30L * 60_000L;
+        if ("60m".equals(choice)) return 60L * 60_000L;
+        if ("sync_only".equals(choice)) return 3L * 60_000L;
+        return 20L * 60_000L;
+    }
+
+    private static void writeKeepAwakeLease(long nowElapsed, boolean hold, String reason, long remMs) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("bootId", readFirstLine(BOOT_ID_FILE));
+            o.put("updatedAtElapsedMs", nowElapsed);
+            o.put("holdPower", hold);
+            o.put("pluggedIn", livePluggedIn);
+            o.put("charging", liveCharging);
+            o.put("soc12v", liveSoc12v);
+            o.put("reason", reason);
+            o.put("remainingSec", Math.max(0L, remMs / 1000L));
+            FileOutputStream fos = new FileOutputStream(PEER_KEEPAWAKE_FILE);
+            try {
+                fos.write(o.toString().getBytes("UTF-8"));
+            } finally {
+                fos.close();
+            }
+            PEER_KEEPAWAKE_FILE.setReadable(true, false);
+        } catch (Throwable ignored) {}
+    }
+
+    private static boolean isOpenLinkCurrentlyEnabled() {
+        try {
+            if (!STATE_JSON_FILE.isFile()) return false;
+            JSONObject st = new JSONObject(HaConfig.readUtf8(STATE_JSON_FILE));
+            JSONObject mods = st.optJSONObject("mods");
+            if (mods == null) return false;
+            JSONObject ol = mods.optJSONObject("hmgapi-openlink");
+            return ol != null && ol.optBoolean("enabled", false);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static void sampleLiveVehiclePrivileged(boolean carIgnOn) {
+        Object hs = getBinderProxy("tm_hscan_service");
+        if (hs != null) {
+            int chg = invokeInt(hs, "getChargingStatus", -1);
+            int conn = invokeInt(hs, "getConnectStatus", -1);
+            int pd = invokeInt(hs, "getCF_OBC_PD_Stat", -1);
+            boolean chgNow = chg > 0 && chg < 0xff;
+            // Never treat isConnectExternalEquipment() (interior V2L) as EVSE plug
+            boolean plugNow = chgNow || (conn > 0 && conn < 0x0f) || pd == 1 || pd == 2;
+            liveCharging = chgNow;
+            livePluggedIn = plugNow;
+
+            float soc = invokeFloat(hs, "remainBatteryPercentage", Float.NaN);
+            if (!Float.isNaN(soc) && soc >= 0f && soc <= 100f) liveHvSoc = soc;
+            int soh = invokeInt(hs, "getXEV_Bms_GDS_SOH", -1);
+            if (soh > 0 && soh <= 100) liveHvSoh = soh;
+            float kwh = invokeFloat(hs, "getXEV_BatPwrSum_Kwh", Float.NaN);
+            if (!Float.isNaN(kwh) && kwh >= 0f) liveBatKwh = kwh;
+            int dte = invokeInt(hs, "realTimeAbleDriveDistance", -1);
+            if (dte >= 0 && dte < 2000) liveDteKm = dte;
+            long rem = invokeLong(hs, "remainChargeTime", -1L);
+            if (rem >= 0L && rem < 10000L) liveRemainChgMin = rem;
+            int s12 = invokeInt(hs, "getBatSoc", -1);
+            if (s12 >= 0 && s12 <= 100) liveSoc12v = s12;
+            int hvac = invokeInt(hs, "getAirConOnOffStatus", -1);
+            if (hvac >= 0) liveHvacOn = hvac;
+            int setT = invokeInt(hs, "getSettingAirConTemperature", -1);
+            if (setT >= 0) liveCabinSetTemp = setT;
+            int acLim = invokeInt(hs, "getStandardModeCharge", -1);
+            if (acLim >= 50 && acLim <= 100) liveAcTargetSoc = acLim;
+            int dcLim = invokeInt(hs, "getFastModeCharge", -1);
+            if (dcLim >= 50 && dcLim <= 100) liveDcTargetSoc = dcLim;
+
+            if (carIgnOn) {
+                try {
+                    Object g = hs.getClass().getMethod("getGpsInfo").invoke(hs);
+                    if (g instanceof double[] && ((double[]) g).length >= 2) {
+                        double lat = ((double[]) g)[0];
+                        double lon = ((double[]) g)[1];
+                        if (isValidLatLon(lat, lon)) {
+                            latestGpsLat = lat;
+                            latestGpsLon = lon;
+                            latestGpsWallMs = System.currentTimeMillis();
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }
+
+        int frontLock = invokeExactIntBinder("com.hkmc.micom.tmu", "getFrontDrLock", -1);
+        if (frontLock == 0 || frontLock == 1) {
+            liveDoorsLocked = frontLock;
+        }
+    }
+
+    private static TelemetryRecorder.StateSample sampleState(int pwrSt, int ign) {
+        TelemetryRecorder.StateSample s = new TelemetryRecorder.StateSample();
+        s.pwrSt = pwrSt;
+        s.admSt = invokeExactIntBinder("com.hkmc.micom.power", "getADMSetupStatus", -1);
+        s.ign = ign;
+        s.curMode = invokeExactIntBinder("com.hkmc.micom.mode", "getCurrentMode", -1);
+        s.audMode = invokeExactIntBinder("com.hkmc.micom.audiosetup", "getAudioMode", -1);
+        s.fgPkg = invokeStringBinder("com.hkmc.micom.mode", "getForegroundPackageName");
+        s.fgAct = invokeStringBinder("com.hkmc.micom.mode", "getForegroundActivity");
+        s.apSt = invokeExactIntBinder("wifi", "getWifiApEnabledState", -1);
+        s.apMode = invokeExactIntBinder("wifi", "getWifiApMode", -1);
+        s.gpmStatus = invokeExactIntBinder("gpm", "getGpmStatus", -1);
+        s.gpmMode = invokeExactIntBinder("gpm", "getGPMConnectedMode", -1);
+        s.dipoStat = invokeExactIntBinder("dipo", "getCurrentDiPOStat", -1);
+        HomeWifiRoute.Snapshot wf = HomeWifiRoute.sample();
+        s.homeWifi = wf.homeWifiUp ? "up" : "waiting";
+        s.rule905 = wf.homeWifiUp;
+        s.adbPort = wf.adbActive ? 5555 : 0;
+        s.doorsLocked = liveDoorsLocked;
+        s.doorsClosed = liveDoorsClosed;
+        s.pluggedIn = livePluggedIn;
+        s.rawPluggedIn = livePluggedIn;
+        s.charging = liveCharging;
+        s.pkHeld = pwrKeepHeld;
+        return s;
+    }
+
+    private static TelemetryRecorder.DynamicsSample sampleDynamics(Object hs) {
+        TelemetryRecorder.DynamicsSample d = new TelemetryRecorder.DynamicsSample();
+        d.speedKmh = invokeFloatByte(hs, "getCarSpeed", (byte) 0, Float.NaN);
+        d.longAccel = invokeFloat(hs, "getLongAccelVal", Float.NaN);
+        d.accelPedal = invokeFloat(hs, "getAccelPdlVal", Float.NaN);
+        d.brakePressure = invokeFloat(hs, "getCylPrsrVal", Float.NaN);
+        int ls = invokeInt(hs, "getLeftStopLamp", -1);
+        int rs = invokeInt(hs, "getRightStopLamp", -1);
+        if (ls >= 0 || rs >= 0) {
+            d.stopLampMask = ((ls > 0 && ls < 0xff) ? 1 : 0) | ((rs > 0 && rs < 0xff) ? 2 : 0);
+        }
+        float rawSas = invokeFloat(hs, "navi_getSasAngleVal", Float.NaN);
+        if (!Float.isNaN(rawSas)) {
+            d.steerAngleDeg = ((short) Math.round(rawSas)) * 0.1f;
+        }
+        d.gearPos = invokeInt(hs, "getGearPosition", -1);
+        d.parkingBrake = invokeExactIntBinder("com.hkmc.micom.bcm", "getParkingBrakeStatus", -1);
+        return d;
+    }
+
+    private static TelemetryRecorder.EvCabinSample sampleEvCabin(Object hs) {
+        TelemetryRecorder.EvCabinSample e = new TelemetryRecorder.EvCabinSample();
+        e.hvSoc = liveHvSoc;
+        e.hvSoh = liveHvSoh;
+        e.batKwhSum = liveBatKwh;
+        e.drivetrainKw = invokeFloat(hs, "driveLineEleConsum", Float.NaN);
+        e.heaterW = invokeInt(hs, "heaterEleConsum", -1);
+        e.airconW = invokeInt(hs, "airConEleConsum", -1);
+        e.auxElecW = invokeInt(hs, "electricConsum", -1);
+        e.obcAcKw = invokeDouble(hs, "getOBC_AcPwrDis", Double.NaN);
+        e.evseKw = invokeDouble(hs, "getVCMS_EvsePwrDis", Double.NaN);
+        e.dteKm = liveDteKm;
+        e.dteNoAcKm = invokeFloat(hs, "ableDistanceCaseAirConOff", Float.NaN);
+        e.remainChgMin = liveRemainChgMin;
+        e.soc12v = liveSoc12v;
+        e.cabinSetTemp = liveCabinSetTemp;
+        e.hvacOn = liveHvacOn;
+        e.odometerKm = invokeFloatByte(hs, "getOdometer", (byte) 0, Float.NaN);
+        if (isValidLatLon(latestGpsLat, latestGpsLon)) {
+            e.gpsFix = true;
+            e.gpsLat = latestGpsLat;
+            e.gpsLon = latestGpsLon;
+            e.headingDeg = latestGpsHeading;
+        }
+        return e;
+    }
+
+    // ===================== LOOPBACK IPC SERVER =====================
+
+    private static void startLoopbackServer() {
+        Thread t = new Thread("HmgHaLoopback") {
+            @Override
+            public void run() {
+                ServerSocket srv = null;
+                try {
+                    srv = new ServerSocket(LOOPBACK_PORT, 16, InetAddress.getByName("127.0.0.1"));
+                    while (true) {
+                        final Socket c = srv.accept();
+                        handleClient(c);
+                    }
+                } catch (Throwable e) {
+                    Log.e(TAG, "[hmgapi-homeassistant] loopback server error: " + e.getMessage());
+                } finally {
+                    if (srv != null) {
+                        try { srv.close(); } catch (Throwable ignored) {}
+                    }
+                }
+            }
+        };
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static void handleClient(Socket c) {
+        try {
+            c.setSoTimeout(5000);
+            BufferedReader in = new BufferedReader(new InputStreamReader(c.getInputStream(), "UTF-8"));
+            OutputStreamWriter out = new OutputStreamWriter(c.getOutputStream(), "UTF-8");
+            String line = in.readLine();
+            String resp = dispatchIpc(line == null ? "" : line.trim());
+            out.write(resp + "\n");
+            out.flush();
+        } catch (Throwable ignored) {
+        } finally {
+            try { c.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    static String dispatchIpc(String rawLine) {
+        try {
+            if (rawLine.isEmpty()) return "{\"ok\":false,\"err\":\"empty\"}";
+            JSONObject req = new JSONObject(rawLine);
+            String op = req.optString("op", "");
+
+            if ("load_config".equals(op)) {
+                HaConfig cfg = HaConfig.loadFromFile(CONFIG_VAULT_FILE);
+                JSONObject r = new JSONObject();
+                r.put("ok", true);
+                r.put("config", new JSONObject(cfg.toJsonString()));
+                return r.toString();
+            }
+            if ("save_config".equals(op)) {
+                HaConfig cfg = HaConfig.fromJsonString(req.optString("config_json", "{}"));
+                boolean ok = HaConfig.saveToFileAtomic(CONFIG_VAULT_FILE, cfg);
+                return new JSONObject().put("ok", ok).toString();
+            }
+            if ("update_gps".equals(op)) {
+                double lat = req.optDouble("lat", Double.NaN);
+                double lon = req.optDouble("lon", Double.NaN);
+                if (isValidLatLon(lat, lon)) {
+                    latestGpsLat = lat;
+                    latestGpsLon = lon;
+                    latestGpsAccM = (float) req.optDouble("acc", Float.NaN);
+                    latestGpsHeading = req.optDouble("hdg", Double.NaN);
+                    latestGpsWallMs = System.currentTimeMillis();
+                }
+                return "{\"ok\":true}";
+            }
+            if ("snapshot".equals(op)) {
+                return buildDaemonSnapshotJson().toString();
+            }
+            if ("list_spool".equals(op)) {
+                JSONArray arr = new JSONArray();
+                List<File> files = recorder != null ? recorder.listPendingArchives() : Collections.<File>emptyList();
+                for (int i = 0; i < files.size(); i++) {
+                    File f = files.get(i);
+                    JSONObject item = new JSONObject();
+                    item.put("name", f.getName());
+                    item.put("path", f.getAbsolutePath());
+                    item.put("bytes", f.length());
+                    arr.put(item);
+                }
+                return new JSONObject().put("ok", true).put("files", arr).toString();
+            }
+            if ("read_spool".equals(op)) {
+                String name = req.optString("name", "");
+                File f = safeSpoolFile(name);
+                if (f == null || !f.isFile()) return "{\"ok\":false,\"err\":\"not_found\"}";
+                byte[] raw = readBytes(f);
+                return new JSONObject().put("ok", true).put("b64", HaWebSocketClient.base64Encode(raw)).toString();
+            }
+            if ("delete_spool".equals(op)) {
+                String name = req.optString("name", "");
+                boolean deleted = recorder != null && recorder.deleteArchive(name);
+                return new JSONObject().put("ok", deleted).toString();
+            }
+            if ("flush_segment".equals(op)) {
+                if (recorder != null) {
+                    recorder.flushAndCloseSegment(
+                            System.currentTimeMillis(),
+                            SystemClock.elapsedRealtime(),
+                            req.optString("reason", "MANUAL_SYNC"),
+                            HMG_WIFI_LOG_FILE,
+                            DROPBOX_DIR);
+                }
+                return "{\"ok\":true}";
+            }
+            if ("mark_sync_done".equals(op)) {
+                syncCompletedThisPark = true;
+                syncCompletedAtElapsedMs = SystemClock.elapsedRealtime();
+                return "{\"ok\":true}";
+            }
+            if ("keep_awake".equals(op)) {
+                int mins = Math.max(1, Math.min(240, req.optInt("minutes", 30)));
+                manualSleepRequested = false;
+                manualStayAwakeUntilElapsedMs = SystemClock.elapsedRealtime() + (mins * 60_000L);
+                return new JSONObject().put("ok", true).put("detail", "Stay awake latched for " + mins + "m").toString();
+            }
+            if ("sleep_now".equals(op)) {
+                manualStayAwakeUntilElapsedMs = 0L;
+                manualSleepRequested = true;
+                releasePwrKeepPrivileged();
+                restoreSysfsBacklight();
+                return new JSONObject().put("ok", true).put("detail", "Released keep-awake; vehicle may sleep").toString();
+            }
+            if ("schedule_wake".equals(op)) {
+                int hour = req.optInt("hour", -1);
+                int minute = req.optInt("minute", -1);
+                boolean enable = req.optBoolean("enable", true);
+                String res = scheduleMicomWakePrivileged(enable, hour, minute);
+                return new JSONObject().put("ok", res.startsWith("OK")).put("detail", res).toString();
+            }
+            if ("actuate_lock".equals(op)) {
+                boolean lock = req.optBoolean("lock", true);
+                String res = actuateDoorLockPrivileged(lock);
+                return new JSONObject().put("ok", res.startsWith("OK")).put("detail", res).toString();
+            }
+            if ("actuate_climate".equals(op)) {
+                boolean on = req.optBoolean("on", true);
+                double tempC = req.optDouble("temp_c", Double.NaN);
+                boolean defrost = req.optBoolean("defrost", false);
+                String res = actuateClimatePrivileged(on, tempC, defrost);
+                return new JSONObject().put("ok", res.startsWith("OK")).put("detail", res).toString();
+            }
+            if ("inspect_hscan".equals(op)) {
+                return inspectHscanServiceJson().toString();
+            }
+            return "{\"ok\":false,\"err\":\"unknown_op\"}";
+        } catch (Throwable t) {
+            try {
+                return new JSONObject().put("ok", false).put("err", String.valueOf(t.getMessage())).toString();
+            } catch (Exception e) {
+                return "{\"ok\":false}";
+            }
+        }
+    }
+
+    private static JSONObject buildDaemonSnapshotJson() throws Exception {
+        JSONObject o = new JSONObject();
+        o.put("ok", true);
+        o.put("daemon_version", VERSION);
+        o.put("power_state_raw", livePwrSt);
+        o.put("ignition_on", liveIgnOn);
+        o.put("power_mode", liveIgnOn ? "driving" : (pwrKeepHeld ? "dark_standby" : "checkin"));
+        o.put("pwrkeep_held", pwrKeepHeld);
+        o.put("plugged_in", livePluggedIn);
+        o.put("charging", liveCharging);
+        if (liveSoc12v >= 0) o.put("soc_12v", liveSoc12v);
+        if (!Float.isNaN(liveHvSoc)) o.put("hv_soc", Math.round(liveHvSoc * 10.0) / 10.0);
+        if (liveHvSoh > 0) o.put("hv_soh", liveHvSoh);
+        if (!Float.isNaN(liveBatKwh)) o.put("hv_energy_kwh", Math.round(liveBatKwh * 100.0) / 100.0);
+        if (liveDteKm >= 0) o.put("dte_km", liveDteKm);
+        if (liveRemainChgMin >= 0) o.put("remain_charge_min", liveRemainChgMin);
+        if (liveDoorsLocked >= 0) o.put("doors_locked", liveDoorsLocked == 1);
+        if (liveHvacOn >= 0) o.put("hvac_on", liveHvacOn > 0);
+        if (liveCabinSetTemp >= 0) o.put("cabin_set_temp_raw", liveCabinSetTemp);
+        if (liveAcTargetSoc >= 50) o.put("ac_target_soc", liveAcTargetSoc);
+        if (liveDcTargetSoc >= 50) o.put("dc_target_soc", liveDcTargetSoc);
+        if (isValidLatLon(latestGpsLat, latestGpsLon)) {
+            o.put("gps_lat", latestGpsLat);
+            o.put("gps_lon", latestGpsLon);
+            if (!Float.isNaN(latestGpsAccM)) o.put("gps_accuracy_m", Math.round(latestGpsAccM));
+            if (!Double.isNaN(latestGpsHeading)) o.put("gps_heading", Math.round(latestGpsHeading));
+            o.put("gps_updated_ms", latestGpsWallMs);
+        }
+        int spoolCount = (recorder != null) ? recorder.listPendingArchives().size() : 0;
+        o.put("spool_count", spoolCount);
+        return o;
+    }
+
+    private static String actuateDoorLockPrivileged(boolean lock) {
+        String tmu = invokeVoidBooleanBinder("com.hkmc.micom.tmu", "lockDoor", lock);
+        String bcm = invokeVoidBooleanBinder("com.hkmc.micom.bcm", "lockDoor", lock);
+        int fl = invokeExactIntBinder("com.hkmc.micom.tmu", "getFrontDrLock", -1);
+        if (fl == 0 || fl == 1) liveDoorsLocked = fl;
+        else if ("OK".equals(tmu) || "OK".equals(bcm)) liveDoorsLocked = lock ? 1 : 0;
+        boolean ok = "OK".equals(tmu) || "OK".equals(bcm);
+        return (ok ? "OK " : "ERR ") + (lock ? "LOCK" : "UNLOCK") + " (tmu=" + tmu + ", bcm=" + bcm + ")";
+    }
+
+    private static String actuateClimatePrivileged(boolean on, double tempC, boolean defrost) {
+        List<String> steps = new ArrayList<String>();
+        Object hs = getBinderProxy("tm_hscan_service");
+        if (hs != null) {
+            if (!on) {
+                try {
+                    hs.getClass().getMethod("requestAirConUnitControl", boolean.class).invoke(hs, Boolean.FALSE);
+                    steps.add("hscanUnit=off");
+                } catch (Throwable ignored) {}
+            } else {
+                int tempCode = !Double.isNaN(tempC) ? celsiusToHscanCode(tempC) : 16; // ~22C
+                try {
+                    hs.getClass().getMethod("requestAirConUnitTemperature", int.class).invoke(hs, Integer.valueOf(tempCode));
+                    steps.add("hscanTempCode=" + tempCode);
+                } catch (Throwable ignored) {}
+                try {
+                    hs.getClass().getMethod("requestAirConUnitControl", boolean.class).invoke(hs, Boolean.TRUE);
+                    steps.add("hscanUnit=on");
+                } catch (Throwable ignored) {}
+                try {
+                    hs.getClass().getMethod("requestImmediatelyAirCon", int.class, int.class, int.class, boolean.class)
+                            .invoke(hs, Integer.valueOf(1), Integer.valueOf(tempCode), Integer.valueOf(defrost ? 1 : 0), Boolean.valueOf(defrost));
+                    steps.add("hscanImmediate=OK");
+                } catch (Throwable ignored) {}
+            }
+        }
+        String tmu = invokeVoidBooleanBinder("com.hkmc.micom.tmu", "requestAirConOnOff", on);
+        steps.add("tmuAirCon=" + tmu);
+        boolean ok = "OK".equals(tmu) || steps.toString().contains("hscan");
+        liveHvacOn = on ? 1 : 0;
+        return (ok ? "OK " : "ERR ") + steps.toString();
+    }
+
+    private static int celsiusToHscanCode(double c) {
+        double clamped = Math.max(17.0, Math.min(27.0, c));
+        return (int) Math.round((clamped - 14.0) * 2.0);
+    }
+
+    private static String scheduleMicomWakePrivileged(boolean enable, int hour, int minute) {
+        try {
+            Object sys = getBinderProxy("com.hkmc.micom.system");
+            if (sys == null) return "ERR no com.hkmc.micom.system";
+            Method m = sys.getClass().getMethod("setDownloadReservationWithMinute", boolean.class, int.class, int.class);
+            if (!enable) {
+                m.invoke(sys, Boolean.FALSE, Integer.valueOf(0), Integer.valueOf(0));
+                return "OK wake schedule cleared";
+            }
+            int h = hour;
+            int min = minute;
+            if (h < 0 || h > 23 || min < 0 || min > 59) {
+                Calendar cal = Calendar.getInstance();
+                cal.add(Calendar.MINUTE, 15);
+                h = cal.get(Calendar.HOUR_OF_DAY);
+                min = cal.get(Calendar.MINUTE);
+            }
+            m.invoke(sys, Boolean.TRUE, Integer.valueOf(h), Integer.valueOf(min));
+            return String.format(Locale.US, "OK Micom wake armed for %02d:%02d (%s)",
+                    Integer.valueOf(h), Integer.valueOf(min), TimeZone.getDefault().getID());
+        } catch (Throwable t) {
+            return "ERR schedule_wake: " + t.getMessage();
+        }
+    }
+
+    private static JSONObject inspectHscanServiceJson() throws Exception {
+        JSONObject out = new JSONObject();
+        Object hs = getBinderProxy("tm_hscan_service");
+        if (hs == null) {
+            out.put("ok", false);
+            out.put("err", "tm_hscan_service unavailable");
+            return out;
+        }
+        out.put("ok", true);
+        out.put("interface", hs.getClass().getName());
+        Method[] methods = hs.getClass().getMethods();
+        Arrays.sort(methods, new Comparator<Method>() {
+            @Override
+            public int compare(Method a, Method b) {
+                return a.getName().compareTo(b.getName());
+            }
+        });
+        JSONArray sigs = new JSONArray();
+        for (int i = 0; i < methods.length; i++) {
+            Method m = methods[i];
+            String n = m.getName().toLowerCase(Locale.US);
+            if (n.contains("aircon") || n.contains("charge") || n.contains("reserv") || n.contains("temp") || n.contains("soc")) {
+                StringBuilder sb = new StringBuilder();
+                sb.append(m.getReturnType().getSimpleName()).append(' ').append(m.getName()).append('(');
+                Class<?>[] pts = m.getParameterTypes();
+                for (int p = 0; p < pts.length; p++) {
+                    if (p > 0) sb.append(", ");
+                    sb.append(pts[p].getSimpleName());
+                }
+                sb.append(')');
+                sigs.put(sb.toString());
+            }
+        }
+        out.put("methods", sigs);
+        JSONObject vals = new JSONObject();
+        vals.put("getAirConOnOffStatus", invokeInt(hs, "getAirConOnOffStatus", -99));
+        vals.put("getSettingAirConTemperature", invokeInt(hs, "getSettingAirConTemperature", -99));
+        vals.put("getStandardModeCharge", invokeInt(hs, "getStandardModeCharge", -99));
+        vals.put("getFastModeCharge", invokeInt(hs, "getFastModeCharge", -99));
+        vals.put("remainChargeTime", invokeLong(hs, "remainChargeTime", -99L));
+        out.put("readings", vals);
+        return out;
+    }
+
+    // ===================== CLIENT IPC HELPERS =====================
+
+    public static JSONObject callLoopback(JSONObject req, int timeoutMs) {
+        Socket s = null;
+        try {
+            s = new Socket("127.0.0.1", LOOPBACK_PORT);
+            s.setSoTimeout(Math.max(1000, timeoutMs));
+            OutputStreamWriter out = new OutputStreamWriter(s.getOutputStream(), "UTF-8");
+            out.write(req.toString() + "\n");
+            out.flush();
+            BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream(), "UTF-8"));
+            String line = in.readLine();
+            return line == null ? null : new JSONObject(line);
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            if (s != null) {
+                try { s.close(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    // ===================== BINDER & SYSFS HELPERS =====================
+
+    private static synchronized Object getBinderProxy(String serviceName) {
+        Object cached = cachedProxies.get(serviceName);
+        if (cached != null) return cached;
+        try {
+            Class<?> sm = Class.forName("android.os.ServiceManager");
+            IBinder binder = (IBinder) sm.getMethod("getService", String.class).invoke(null, serviceName);
+            if (binder == null) return null;
+            String desc = binder.getInterfaceDescriptor();
+            if (desc == null || desc.isEmpty()) return null;
+            Class<?> stub = Class.forName(desc + "$Stub");
+            Object proxy = stub.getMethod("asInterface", IBinder.class).invoke(null, binder);
+            if (proxy != null) {
+                cachedProxies.put(serviceName, proxy);
+            }
+            return proxy;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static int invokeExactIntBinder(String svc, String method, int fallback) {
+        Object p = getBinderProxy(svc);
+        return p == null ? fallback : invokeInt(p, method, fallback);
+    }
+
+    private static String invokeStringBinder(String svc, String method) {
+        try {
+            Object p = getBinderProxy(svc);
+            if (p == null) return "";
+            Object v = p.getClass().getMethod(method).invoke(p);
+            return v == null ? "" : v.toString();
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static String invokeVoidIntBinder(String svc, String method, int arg) {
+        try {
+            Object p = getBinderProxy(svc);
+            if (p == null) return "no-svc";
+            p.getClass().getMethod(method, int.class).invoke(p, Integer.valueOf(arg));
+            return "OK";
+        } catch (Throwable t) {
+            return "ERR";
+        }
+    }
+
+    private static String invokeVoidBooleanBinder(String svc, String method, boolean arg) {
+        try {
+            Object p = getBinderProxy(svc);
+            if (p == null) return "no-svc";
+            p.getClass().getMethod(method, boolean.class).invoke(p, Boolean.valueOf(arg));
+            return "OK";
+        } catch (Throwable t) {
+            return "ERR";
+        }
+    }
+
+    private static int invokeInt(Object p, String method, int fallback) {
+        try {
+            Object v = p.getClass().getMethod(method).invoke(p);
+            if (v instanceof Number) return ((Number) v).intValue();
+            if (v instanceof Boolean) return ((Boolean) v).booleanValue() ? 1 : 0;
+        } catch (Throwable ignored) {}
+        return fallback;
+    }
+
+    private static long invokeLong(Object p, String method, long fallback) {
+        try {
+            Object v = p.getClass().getMethod(method).invoke(p);
+            if (v instanceof Number) return ((Number) v).longValue();
+        } catch (Throwable ignored) {}
+        return fallback;
+    }
+
+    private static float invokeFloat(Object p, String method, float fallback) {
+        try {
+            Object v = p.getClass().getMethod(method).invoke(p);
+            if (v instanceof Number) return ((Number) v).floatValue();
+        } catch (Throwable ignored) {}
+        return fallback;
+    }
+
+    private static float invokeFloatByte(Object p, String method, byte arg, float fallback) {
+        try {
+            Object v = p.getClass().getMethod(method, byte.class).invoke(p, Byte.valueOf(arg));
+            if (v instanceof Number) return ((Number) v).floatValue();
+        } catch (Throwable ignored) {}
+        return fallback;
+    }
+
+    private static double invokeDouble(Object p, String method, double fallback) {
+        try {
+            Object v = p.getClass().getMethod(method).invoke(p);
+            if (v instanceof Number) return ((Number) v).doubleValue();
+        } catch (Throwable ignored) {}
+        return fallback;
+    }
+
+    private static synchronized void blankSysfsBacklight() {
+        if (lcdBlanked) return;
+        File root = new File("/sys/class/backlight");
+        File[] dirs = root.listFiles();
+        if (dirs == null) return;
+        for (int i = 0; i < dirs.length; i++) {
+            File b = new File(dirs[i], "brightness");
+            if (!b.isFile()) continue;
+            try {
+                int cur = Integer.parseInt(readFirstLine(b));
+                if (cur > 0) {
+                    savedBacklights.put(b, Integer.valueOf(cur));
+                    writeAscii(b, "0");
+                }
+            } catch (Throwable ignored) {}
+        }
+        lcdBlanked = true;
+    }
+
+    private static synchronized void restoreSysfsBacklight() {
+        if (!lcdBlanked && savedBacklights.isEmpty()) return;
+        for (Map.Entry<File, Integer> e : savedBacklights.entrySet()) {
+            try {
+                writeAscii(e.getKey(), String.valueOf(e.getValue()));
+            } catch (Throwable ignored) {}
+        }
+        savedBacklights.clear();
+        lcdBlanked = false;
+    }
+
+    private static void writeAscii(File f, String s) {
+        FileOutputStream fos = null;
+        try {
+            fos = new FileOutputStream(f);
+            fos.write(s.getBytes("US-ASCII"));
+        } catch (Throwable ignored) {
+        } finally {
+            if (fos != null) {
+                try { fos.close(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private static JSONObject readOurModSettings() {
+        try {
+            if (!STATE_JSON_FILE.isFile()) return new JSONObject();
+            JSONObject st = new JSONObject(HaConfig.readUtf8(STATE_JSON_FILE));
+            JSONObject mods = st.optJSONObject("mods");
+            if (mods == null) return new JSONObject();
+            JSONObject m = mods.optJSONObject("hmgapi-homeassistant");
+            if (m == null) return new JSONObject();
+            JSONObject s = m.optJSONObject("settings");
+            return s != null ? s : new JSONObject();
+        } catch (Throwable ignored) {
+            return new JSONObject();
+        }
+    }
+
+    private static String readModsSignature() {
+        try {
+            if (!STATE_JSON_FILE.isFile()) return "";
+            JSONObject st = new JSONObject(HaConfig.readUtf8(STATE_JSON_FILE));
+            JSONObject mods = st.optJSONObject("mods");
+            if (mods == null) return "";
+            List<String> list = new ArrayList<String>();
+            JSONArray names = mods.names();
+            if (names != null) {
+                for (int i = 0; i < names.length(); i++) {
+                    String k = names.optString(i, "");
+                    JSONObject m = mods.optJSONObject(k);
+                    if (m != null && m.optBoolean("enabled", true)) {
+                        list.add(k + "@" + m.optString("version", "?"));
+                    }
+                }
+            }
+            Collections.sort(list);
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < list.size(); i++) {
+                if (i > 0) sb.append(',');
+                sb.append(list.get(i));
+            }
+            return sb.toString();
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static String readModelPrefix() {
+        String prod = readSystemProp("ro.build.product");
+        if (prod.isEmpty()) return "gen5w";
+        int dot = prod.indexOf('.');
+        return (dot > 0 ? prod.substring(0, dot) : prod).toLowerCase(Locale.US);
+    }
+
+    private static String readSystemProp(String key) {
+        return HomeWifiRoute.readSystemProp(key);
+    }
+
+    private static String readFirstLine(File f) {
+        try {
+            String s = HaConfig.readUtf8(f);
+            int nl = s.indexOf('\n');
+            return (nl >= 0 ? s.substring(0, nl) : s).trim();
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static File safeSpoolFile(String name) {
+        if (name == null || name.isEmpty() || name.contains("/") || name.contains("..")) return null;
+        return new File(new File(TELEMETRY_DIR, "spool"), name);
+    }
+
+    private static byte[] readBytes(File f) throws Exception {
+        java.io.FileInputStream fis = new java.io.FileInputStream(f);
+        try {
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream((int) f.length());
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = fis.read(buf)) >= 0) out.write(buf, 0, n);
+            return out.toByteArray();
+        } finally {
+            fis.close();
+        }
+    }
+
+    private static void setDirOwnerOnly(File d) {
+        try {
+            d.setReadable(false, false);
+            d.setWritable(false, false);
+            d.setExecutable(false, false);
+            d.setReadable(true, true);
+            d.setWritable(true, true);
+            d.setExecutable(true, true);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void wakeAppServiceQuietly() {
+        try {
+            Runtime.getRuntime().exec(new String[]{
+                "/system/bin/am", "startservice", "--user", "0",
+                "-n", "dev.lemoyne.homeassistant/.HaService"
+            });
+        } catch (Throwable ignored) {}
+    }
+
+    static boolean isValidLatLon(double lat, double lon) {
+        return !Double.isNaN(lat) && !Double.isNaN(lon)
+                && lat >= -90.0 && lat <= 90.0 && lon >= -180.0 && lon <= 180.0
+                && (Math.abs(lat) > 0.001 || Math.abs(lon) > 0.001);
+    }
+}

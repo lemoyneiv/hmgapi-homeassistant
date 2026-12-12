@@ -1,0 +1,116 @@
+{
+  "id": "hmgapi-homeassistant",
+  "name": "Home Assistant Bridge",
+  "version": "0.1.0",
+  "hmgapi": ">=1.1.0",
+  "authors": ["lemoyneiv"],
+  "license": "MIT",
+  "repo": "https://github.com/lemoyneiv/hmgapi-homeassistant",
+  "description": "Local Home Wi-Fi bridge to Home Assistant for Gen5W head units: sub-second WebSocket state & command queue, 1 Hz GPS & EV driving telemetry backfill, 12V-safe Dark Standby, climate/EV/lock actuation, CONNECT button quick-actions, and Wireless ADB OTA.",
+  "live": true,
+  "wifi": {
+    "home": true
+  },
+  "usb": ["HomeAssistant"],
+  "apps": [
+    {
+      "apk": "app/HomeAssistant.apk",
+      "package": "dev.lemoyne.homeassistant"
+    }
+  ],
+  "services": [
+    {
+      "name": "daemon",
+      "jar": "app/HomeAssistant.apk",
+      "class": "dev.lemoyne.homeassistant.HaDaemon",
+      "user": "root",
+      "start": "boot",
+      "restart": true
+    },
+    {
+      "name": "starter",
+      "script": "svc/start.sh",
+      "user": "system",
+      "start": "android",
+      "restart": false
+    }
+  ],
+  "vehicle": {
+    "read": [
+      "gear.park",
+      "speed",
+      "moving",
+      "hv.ready",
+      "hv.soc",
+      "hv.battery_temp_min",
+      "hv.conditioning_active",
+      "conditioning.state",
+      "charging",
+      "battery12v.soc",
+      "battery12v.saver",
+      "odometer",
+      "outside_temp",
+      "outside_temp_f",
+      "wheel_heat",
+      "defogger",
+      "seat_heat.driver",
+      "seat_heat.passenger",
+      "seat_heat.rear_left",
+      "seat_heat.rear_right",
+      "seat_vent.driver",
+      "seat_vent.passenger",
+      "seat_state.driver",
+      "seat_state.passenger",
+      "parking_brake"
+    ],
+    "commands": [
+      "charge_door",
+      "seat_heat",
+      "seat_vent",
+      "wheel_heat",
+      "conditioning"
+    ]
+  },
+  "input": [
+    {
+      "key": "connect",
+      "press": "short",
+      "stock": "replace",
+      "open": "dev.lemoyne.homeassistant/.MainActivity",
+      "when": "settings.repurpose_connect_button"
+    },
+    {
+      "key": "connect",
+      "press": "hold",
+      "broadcast": "dev.lemoyne.homeassistant.ACTION_CONNECT_HOLD",
+      "when": "settings.repurpose_connect_button"
+    }
+  ],
+  "provides": {
+    "launcher": [
+      {
+        "title": "Home Assistant",
+        "package": "dev.lemoyne.homeassistant",
+        "class": ".MainActivity",
+        "icon": "icons/icon.png",
+        "icon_night": "icons/icon_night.png",
+        "icon_disabled": "icons/icon_disabled.png",
+        "icon_disabled_night": "icons/icon_disabled_night.png"
+      }
+    ],
+    "star_key": [
+      {
+        "id": "open",
+        "title": "Home Assistant Bridge",
+        "activity": {
+          "package": "dev.lemoyne.homeassistant",
+          "class": ".MainActivity"
+        }
+      }
+    ]
+  },
+  "logs": {
+    "tags": ["HmgHa"],
+    "match": ["[hmgapi-homeassistant]"]
+  }
+}

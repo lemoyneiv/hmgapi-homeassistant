@@ -1,0 +1,580 @@
+/**
+ * Built-in Home Assistant Sidebar Panel (<gen5w-garage-panel>) for Hyundai / Kia / Genesis Gen5W.
+ * Zero external CDN dependencies — 100% local vector 1 Hz charts, GPS route maps, log viewer & Wireless ADB OTA.
+ */
+class Gen5wGaragePanel extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this._hass = null;
+    this._vehicles = [];
+    this._selectedVid = "";
+    this._selectedSessionId = "";
+    this._sessionDetail = null;
+    this._logFilter = "";
+    this._adbOutput = "";
+    this._busy = false;
+    this._initialized = false;
+  }
+
+  set hass(hass) {
+    this._hass = hass;
+    if (!this._initialized && hass) {
+      this._initialized = true;
+      this._renderShell();
+      this._loadVehicles();
+    }
+  }
+
+  async _apiFetch(path, options = {}) {
+    if (this._hass && typeof this._hass.fetchWithAuth === "function") {
+      return this._hass.fetchWithAuth(path, options);
+    }
+    return fetch(path, options);
+  }
+
+  async _loadVehicles() {
+    try {
+      const res = await this._apiFetch("/api/gen5w/admin/vehicles");
+      const data = await res.json();
+      if (data && data.ok) {
+        this._vehicles = data.vehicles || [];
+        if (!this._selectedVid && this._vehicles.length > 0) {
+          this._selectedVid = this._vehicles[0].vehicle_id;
+        }
+        const cur = this._currentVehicle();
+        if (cur && cur.sessions && cur.sessions.length > 0 && !this._selectedSessionId) {
+          this._selectedSessionId = cur.sessions[0].id;
+          await this._loadSessionDetail(cur.vehicle_id, this._selectedSessionId, false);
+        }
+        this._updateView();
+      }
+    } catch (err) {
+      this._adbOutput = "Error loading Gen5W vehicles: " + err;
+      this._updateView();
+    }
+  }
+
+  async _loadSessionDetail(vid, sid, rerender = true) {
+    this._selectedSessionId = sid;
+    try {
+      const res = await this._apiFetch(
+        `/api/gen5w/admin/session/${encodeURIComponent(vid)}/${encodeURIComponent(sid)}`
+      );
+      const data = await res.json();
+      if (data && data.ok) {
+        this._sessionDetail = data.detail;
+      }
+    } catch (err) {
+      this._adbOutput = "Failed loading session detail: " + err;
+    }
+    if (rerender) this._updateView();
+  }
+
+  async _sendCommand(cmd, params = {}) {
+    const v = this._currentVehicle();
+    if (!v) return;
+    try {
+      const res = await this._apiFetch(`/api/gen5w/admin/command/${encodeURIComponent(v.vehicle_id)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ command: cmd, params }),
+      });
+      const data = await res.json();
+      this._adbOutput = data.ok
+        ? `Command '${cmd}' -> ${data.dispatched} (${data.id})`
+        : `Command error: ${data.error}`;
+      setTimeout(() => this._loadVehicles(), 900);
+    } catch (err) {
+      this._adbOutput = `Command failed: ${err}`;
+    }
+    this._updateView();
+  }
+
+  async _downloadScrubbedBundle() {
+    const v = this._currentVehicle();
+    if (!v) return;
+    this._adbOutput = "Building PII/GPS-scrubbed diagnostic bundle...";
+    this._updateView();
+    try {
+      const res = await this._apiFetch(
+        `/api/gen5w/admin/export_scrubbed/${encodeURIComponent(v.vehicle_id)}`
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `gen5w-scrubbed-${v.vehicle_id}.tar.gz`;
+      a.click();
+      URL.revokeObjectURL(url);
+      this._adbOutput = "Downloaded scrubbed diagnostic bundle (GPS, IPs, MACs, SSIDs, & tokens stripped).";
+    } catch (err) {
+      this._adbOutput = "Scrubbed bundle export failed: " + err;
+    }
+    this._updateView();
+  }
+
+  async _runAdbAction(action, extra = {}) {
+    const v = this._currentVehicle();
+    if (!v || this._busy) return;
+    const ipInput = this.shadowRoot.getElementById("adb-ip-input");
+    const carIp = (ipInput && ipInput.value.trim()) || v.car_ip || "";
+    this._busy = true;
+    this._adbOutput = `Running Wireless ADB '${action}' against ${carIp || "(no IP)"}:${v.adb_port}...`;
+    this._updateView();
+    try {
+      const res = await this._apiFetch(`/api/gen5w/admin/adb/${encodeURIComponent(v.vehicle_id)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action, car_ip: carIp, ...extra }),
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        this._adbOutput = `ADB ${action} error: ${data.error || JSON.stringify(data)}`;
+      } else if (action === "bootstrap") {
+        this._adbOutput = "Wireless ADB Bootstrap complete:\n• " + (data.steps || []).join("\n• ");
+      } else if (action === "logcat") {
+        this._adbOutput = data.logcat || "(empty logcat)";
+      } else if (action === "car_report") {
+        this._adbOutput = `Pulled ${data.filename}:\n` + JSON.stringify(data.report, null, 2).slice(0, 6000);
+      } else {
+        this._adbOutput = JSON.stringify(data, null, 2);
+      }
+      await this._loadVehicles();
+    } catch (err) {
+      this._adbOutput = `ADB request failed: ${err}`;
+    } finally {
+      this._busy = false;
+      this._updateView();
+    }
+  }
+
+  async _uploadModZip(file) {
+    if (!file) return;
+    const buf = await file.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    let bin = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    }
+    const zipB64 = btoa(bin);
+    await this._runAdbAction("install_zip", { filename: file.name, zip_b64: zipB64 });
+  }
+
+  _currentVehicle() {
+    return this._vehicles.find((x) => x.vehicle_id === this._selectedVid) || this._vehicles[0] || null;
+  }
+
+  _renderShell() {
+    this.shadowRoot.innerHTML = `
+      <style>
+        :host {
+          display: block;
+          min-height: 100vh;
+          background: var(--primary-background-color, #0b1017);
+          color: var(--primary-text-color, #eef2f6);
+          font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+          padding: 20px 24px 48px;
+          box-sizing: border-box;
+        }
+        .topbar {
+          display: flex;
+          flex-wrap: wrap;
+          align-items: center;
+          justify-content: space-between;
+          gap: 12px;
+          margin-bottom: 18px;
+        }
+        .title-group h1 {
+          margin: 0;
+          font-size: 22px;
+          font-weight: 700;
+          letter-spacing: -0.01em;
+        }
+        .subtitle {
+          font-size: 13px;
+          color: var(--secondary-text-color, #94a3b8);
+          margin-top: 3px;
+        }
+        .pill {
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+          padding: 5px 12px;
+          border-radius: 999px;
+          font-size: 12px;
+          font-weight: 600;
+        }
+        .pill.online { background: rgba(34,197,94,0.16); color: #4ade80; border: 1px solid rgba(34,197,94,0.4); }
+        .pill.offline { background: rgba(148,163,184,0.12); color: #94a3b8; border: 1px solid rgba(148,163,184,0.28); }
+        .kpi-grid {
+          display: grid;
+          grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+          gap: 12px;
+          margin-bottom: 16px;
+        }
+        .card {
+          background: var(--card-background-color, #131c27);
+          border: 1px solid rgba(148,163,184,0.16);
+          border-radius: 12px;
+          padding: 14px 16px;
+        }
+        .kpi-label { font-size: 12px; color: var(--secondary-text-color, #94a3b8); }
+        .kpi-val { font-size: 22px; font-weight: 700; margin-top: 4px; }
+        .btn-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+        button, .file-label {
+          background: #1a2636;
+          color: #f1f5f9;
+          border: 1px solid rgba(56,189,248,0.35);
+          border-radius: 8px;
+          padding: 8px 13px;
+          font-size: 13px;
+          font-weight: 600;
+          cursor: pointer;
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+        }
+        button.primary { background: #0284c7; border-color: #38bdf8; color: #fff; }
+        button:hover, .file-label:hover { filter: brightness(1.12); }
+        .split {
+          display: grid;
+          grid-template-columns: 320px 1fr;
+          gap: 16px;
+          margin-bottom: 16px;
+        }
+        @media (max-width: 960px) { .split { grid-template-columns: 1fr; } }
+        .session-list { max-height: 560px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
+        .session-item {
+          padding: 10px 12px;
+          border-radius: 9px;
+          border: 1px solid rgba(148,163,184,0.16);
+          cursor: pointer;
+          background: rgba(15,23,42,0.45);
+        }
+        .session-item.active { border-color: #38bdf8; background: rgba(2,132,199,0.18); }
+        .chart-grid {
+          display: grid;
+          grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+          gap: 12px;
+          margin-bottom: 12px;
+        }
+        svg.chart { width: 100%; height: 185px; background: rgba(10,15,22,0.55); border-radius: 8px; }
+        pre.logbox {
+          background: #090d13;
+          color: #cbd5e1;
+          padding: 12px;
+          border-radius: 8px;
+          font-size: 12px;
+          max-height: 280px;
+          overflow: auto;
+          white-space: pre-wrap;
+          word-break: break-word;
+          margin: 8px 0 0;
+        }
+        input[type="text"] {
+          background: #0b1119;
+          color: #f1f5f9;
+          border: 1px solid rgba(148,163,184,0.3);
+          border-radius: 7px;
+          padding: 7px 10px;
+          font-size: 13px;
+        }
+      </style>
+      <div id="content">Loading Gen5W integration...</div>
+    `;
+  }
+
+  _updateView() {
+    const root = this.shadowRoot.getElementById("content");
+    if (!root) return;
+    const v = this._currentVehicle();
+    if (!v) {
+      root.innerHTML = `<div class="card">No Gen5W vehicle configured yet. Add <b>Hyundai / Kia / Genesis Gen5W</b> in Settings → Devices & Services.</div>`;
+      return;
+    }
+
+    const veh = (v.state && v.state.vehicle) || {};
+    const net = (v.state && v.state.network) || {};
+    const fmt = (val, suf = "") => (val !== undefined && val !== null ? `${val}${suf}` : "—");
+    const sessions = v.sessions || [];
+    const det = this._sessionDetail;
+
+    root.innerHTML = `
+      <div class="topbar">
+        <div class="title-group">
+          <h1>${this._esc(v.vehicle_name)} — Gen5W Garage & Telemetry</h1>
+          <div class="subtitle">
+            ID: <code>${this._esc(v.vehicle_id)}</code> •
+            Wi-Fi: ${this._esc(net.wifi_ip || v.car_ip || "offline")} •
+            Wireless ADB: ${this._esc(net.adb_endpoint || (v.car_ip ? v.car_ip + ":" + v.adb_port : "closed"))} •
+            Queued Wake Jobs: ${v.queued_commands ? v.queued_commands.length : 0}
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <span class="pill ${v.online ? "online" : "offline"}">
+            ${v.online ? "● Connected on Home Wi-Fi" : "○ Asleep / Away (Commands Queue for Wake)"}
+          </span>
+          <button id="btn-refresh">Refresh</button>
+          <button id="btn-scrub" class="primary">Download Scrubbed Bundle</button>
+        </div>
+      </div>
+
+      <div class="kpi-grid">
+        <div class="card"><div class="kpi-label">HV Battery</div><div class="kpi-val">${fmt(veh.hv_soc, "%")}</div></div>
+        <div class="card"><div class="kpi-label">12V Auxiliary</div><div class="kpi-val">${fmt(veh.soc_12v, "%")}</div></div>
+        <div class="card"><div class="kpi-label">BMS Energy / SOH</div><div class="kpi-val">${fmt(veh.hv_energy_kwh, " kWh")} <span style="font-size:13px;color:#94a3b8;">(${fmt(veh.hv_soh, "%")})</span></div></div>
+        <div class="card"><div class="kpi-label">HV Pack Min Temp</div><div class="kpi-val">${fmt(veh.hv_pack_temp_min_c, " °C")}</div></div>
+        <div class="card"><div class="kpi-label">Est. Range</div><div class="kpi-val">${fmt(veh.dte_km, " km")}</div></div>
+        <div class="card"><div class="kpi-label">Odometer</div><div class="kpi-val">${fmt(veh.odometer, " km")}</div></div>
+      </div>
+
+      <div class="btn-row">
+        <button data-cmd="lock">Lock Doors</button>
+        <button data-cmd="climate_start" data-params='{"temp_c":21.5,"defrost":false}'>Start Climate (21.5°C)</button>
+        <button data-cmd="climate_start" data-params='{"temp_c":23.0,"defrost":true}'>Climate + Defrost</button>
+        <button data-cmd="climate_stop">Stop Climate</button>
+        <button data-cmd="wheel_heat" data-params='{"on":true}'>Wheel Heat On</button>
+        <button data-cmd="sync_now">Flush & Sync Logs</button>
+        <button data-cmd="keep_awake" data-params='{"minutes":30}'>Keep Awake +30m</button>
+        <button data-cmd="sleep_now">Allow Sleep</button>
+      </div>
+
+      <div class="split">
+        <div class="card">
+          <div style="font-weight:700;margin-bottom:10px;">Recorded Trips & Parked Sessions (${sessions.length})</div>
+          <div class="session-list">
+            ${
+              sessions.length === 0
+                ? `<div style="color:#94a3b8;font-size:13px;">No telemetry archives uploaded yet. Archives drain automatically within seconds of connecting to Home Wi-Fi.</div>`
+                : sessions
+                    .map(
+                      (s) => `
+                <div class="session-item ${s.id === this._selectedSessionId ? "active" : ""}" data-sid="${this._esc(s.id)}">
+                  <div style="display:flex;justify-content:space-between;font-weight:600;font-size:13px;">
+                    <span>${this._esc((s.kind || "session").toUpperCase())} • ${new Date(s.started_ms || s.ingested_at * 1000).toLocaleString()}</span>
+                    <span>${s.distance_mi ? s.distance_mi + " mi" : Math.round((s.duration_sec || 0) / 60) + "m"}</span>
+                  </div>
+                  <div style="font-size:12px;color:#94a3b8;margin-top:4px;">
+                    ${s.mi_per_kwh ? `${s.mi_per_kwh} mi/kWh • ` : ""}
+                    ${s.hv_soc_start != null ? `SoC ${s.hv_soc_start}%→${s.hv_soc_end}% • ` : ""}
+                    ${s.min_12v_soc != null ? `12V ${s.min_12v_soc}% • ` : ""}
+                    ${s.crash_count ? `<span style="color:#f87171;">${s.crash_count} crash</span>` : `${s.logcat_lines || 0} log lines`}
+                  </div>
+                </div>`
+                    )
+                    .join("")
+            }
+          </div>
+        </div>
+
+        <div class="card">
+          ${det ? this._renderSessionDetail(det) : `<div style="color:#94a3b8;">Select a trip or parked session on the left to inspect 1 Hz curves, GPS route map, and system logs.</div>`}
+        </div>
+      </div>
+
+      <div class="card">
+        <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;">
+          <div>
+            <div style="font-weight:700;">Wireless ADB (:5555) Zero-USB Mod Manager & Diagnostics</div>
+            <div class="subtitle">Works automatically whenever Home Wi-Fi is connected with HMG-API ADB over TCP enabled.</div>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+            <input id="adb-ip-input" type="text" placeholder="Car IP (e.g. 192.168.1.88)" value="${this._esc(v.car_ip || "")}" />
+            <button id="btn-adb-bootstrap" class="primary">Wireless Bootstrap & Pair</button>
+            <label class="file-label">
+              Install Mod .zip
+              <input id="mod-zip-input" type="file" accept=".zip" style="display:none;" />
+            </label>
+            <button id="btn-adb-report">Pull HMG-API Car Report</button>
+            <button id="btn-adb-logcat">Pull Live Logcat</button>
+          </div>
+        </div>
+        ${this._adbOutput ? `<pre class="logbox">${this._esc(this._adbOutput)}</pre>` : ""}
+      </div>
+    `;
+
+    this.shadowRoot.getElementById("btn-refresh").onclick = () => this._loadVehicles();
+    this.shadowRoot.getElementById("btn-scrub").onclick = () => this._downloadScrubbedBundle();
+    this.shadowRoot.getElementById("btn-adb-bootstrap").onclick = () =>
+      this._runAdbAction("bootstrap", { disable_openlink: true });
+    this.shadowRoot.getElementById("btn-adb-report").onclick = () => this._runAdbAction("car_report");
+    this.shadowRoot.getElementById("btn-adb-logcat").onclick = () => this._runAdbAction("logcat", { lines: 500 });
+
+    const zipInput = this.shadowRoot.getElementById("mod-zip-input");
+    if (zipInput) {
+      zipInput.onchange = (ev) => {
+        if (ev.target.files && ev.target.files[0]) this._uploadModZip(ev.target.files[0]);
+      };
+    }
+
+    this.shadowRoot.querySelectorAll("[data-cmd]").forEach((btn) => {
+      btn.onclick = () => {
+        const params = btn.dataset.params ? JSON.parse(btn.dataset.params) : {};
+        this._sendCommand(btn.dataset.cmd, params);
+      };
+    });
+
+    this.shadowRoot.querySelectorAll("[data-sid]").forEach((el) => {
+      el.onclick = () => this._loadSessionDetail(v.vehicle_id, el.dataset.sid);
+    });
+
+    const logInput = this.shadowRoot.getElementById("log-filter-input");
+    if (logInput) {
+      logInput.oninput = (e) => {
+        this._logFilter = e.target.value;
+        const box = this.shadowRoot.getElementById("session-log-pre");
+        if (box && det) box.textContent = this._filteredLogs(det);
+      };
+    }
+  }
+
+  _renderSessionDetail(det) {
+    const rec = det.record || {};
+    const series = det.series || [];
+    const gps = det.gps_track || [];
+    const spdPts = series.filter((p) => p.spd !== undefined);
+    const socPts = series.filter((p) => p.soc !== undefined);
+    const s12Pts = series.filter((p) => p.s12 !== undefined);
+
+    return `
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <div>
+          <span style="font-weight:700;font-size:16px;">${this._esc(rec.filename || rec.id)}</span>
+          <span style="color:#94a3b8;font-size:13px;margin-left:8px;">
+            ${rec.distance_mi || 0} mi (${rec.distance_km || 0} km) • Max ${det.max_speed_kmh || 0} km/h
+            ${rec.mi_per_kwh ? ` • ${rec.mi_per_kwh} mi/kWh` : ""}
+          </span>
+        </div>
+      </div>
+
+      <div class="chart-grid">
+        <div>
+          <div class="kpi-label" style="margin-bottom:4px;">Speed (km/h) — 1 Hz Dynamics</div>
+          ${this._renderLineSvg(spdPts, "spd", "#38bdf8", "km/h")}
+        </div>
+        <div>
+          <div class="kpi-label" style="margin-bottom:4px;">HV Battery SoC (%) & 12V Aux (%)</div>
+          ${this._renderDualSvg(socPts, "soc", "#4ade80", s12Pts, "s12", "#f59e0b")}
+        </div>
+        <div>
+          <div class="kpi-label" style="margin-bottom:4px;">Local GPS Trip Route (${gps.length} fixes)</div>
+          ${this._renderGpsSvg(gps)}
+        </div>
+      </div>
+
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;">
+        <div class="kpi-label">Diagnostic Logs & Crash Capture (${det.logcat_line_count || 0} lines)</div>
+        <input id="log-filter-input" type="text" placeholder="Filter logcat (e.g. HmgHa, HMG-API, Wifi)..." value="${this._esc(this._logFilter)}" />
+      </div>
+      <pre id="session-log-pre" class="logbox">${this._esc(this._filteredLogs(det))}</pre>
+    `;
+  }
+
+  _filteredLogs(det) {
+    const crashes = det.crashes || {};
+    let combined = "";
+    Object.keys(crashes).forEach((k) => {
+      combined += `=== CRASH: ${k} ===\n${crashes[k]}\n\n`;
+    });
+    if (det.summary_md) combined += det.summary_md + "\n\n";
+    if (det.logcat) combined += det.logcat;
+    if (!combined) return "(no logcat lines in this segment)";
+    const q = (this._logFilter || "").trim().toLowerCase();
+    if (!q) return combined.slice(-18000);
+    return combined
+      .split("\n")
+      .filter((l) => l.toLowerCase().includes(q))
+      .slice(-600)
+      .join("\n");
+  }
+
+  _renderLineSvg(pts, key, color, unit) {
+    if (!pts || pts.length < 2) {
+      return `<svg class="chart" viewBox="0 0 400 160"><text x="200" y="85" fill="#64748b" font-size="12" text-anchor="middle">No ${unit} samples in segment</text></svg>`;
+    }
+    const vals = pts.map((p) => Number(p[key]) || 0);
+    const minV = Math.min(...vals);
+    const maxV = Math.max(minV + 1, ...vals);
+    const poly = vals
+      .map((v, i) => {
+        const x = 16 + (i / (vals.length - 1)) * 368;
+        const y = 140 - ((v - minV) / (maxV - minV)) * 116;
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+      })
+      .join(" ");
+    return `
+      <svg class="chart" viewBox="0 0 400 160">
+        <polyline fill="none" stroke="${color}" stroke-width="2" points="${poly}" />
+        <text x="14" y="18" fill="${color}" font-size="11">Max ${maxV.toFixed(1)} ${unit}</text>
+        <text x="14" y="152" fill="#94a3b8" font-size="11">Min ${minV.toFixed(1)} ${unit}</text>
+      </svg>`;
+  }
+
+  _renderDualSvg(ptsA, keyA, colorA, ptsB, keyB, colorB) {
+    if ((!ptsA || ptsA.length < 2) && (!ptsB || ptsB.length < 2)) {
+      return `<svg class="chart" viewBox="0 0 400 160"><text x="200" y="85" fill="#64748b" font-size="12" text-anchor="middle">No battery samples in segment</text></svg>`;
+    }
+    const mkPoly = (arr, k) => {
+      if (!arr || arr.length < 2) return "";
+      return arr
+        .map((p, i) => {
+          const v = Math.max(0, Math.min(100, Number(p[k]) || 0));
+          const x = 16 + (i / (arr.length - 1)) * 368;
+          const y = 142 - (v / 100) * 118;
+          return `${x.toFixed(1)},${y.toFixed(1)}`;
+        })
+        .join(" ");
+    };
+    const pA = mkPoly(ptsA, keyA);
+    const pB = mkPoly(ptsB, keyB);
+    return `
+      <svg class="chart" viewBox="0 0 400 160">
+        ${pA ? `<polyline fill="none" stroke="${colorA}" stroke-width="2.2" points="${pA}" />` : ""}
+        ${pB ? `<polyline fill="none" stroke="${colorB}" stroke-width="1.8" stroke-dasharray="4 3" points="${pB}" />` : ""}
+        <text x="14" y="18" fill="${colorA}" font-size="11">HV SoC %</text>
+        <text x="90" y="18" fill="${colorB}" font-size="11">12V Aux % (dashed)</text>
+      </svg>`;
+  }
+
+  _renderGpsSvg(gps) {
+    if (!gps || gps.length < 2) {
+      return `<svg class="chart" viewBox="0 0 400 160"><text x="200" y="85" fill="#64748b" font-size="12" text-anchor="middle">No GPS route points (stationary / parked)</text></svg>`;
+    }
+    const lats = gps.map((p) => p.lat);
+    const lons = gps.map((p) => p.lon);
+    const minLat = Math.min(...lats), maxLat = Math.max(...lats);
+    const minLon = Math.min(...lons), maxLon = Math.max(...lons);
+    const dLat = Math.max(0.0002, maxLat - minLat);
+    const dLon = Math.max(0.0002, maxLon - minLon);
+    const pts = gps.map((p) => {
+      const x = 24 + ((p.lon - minLon) / dLon) * 352;
+      const y = 138 - ((p.lat - minLat) / dLat) * 114;
+      return [x, y];
+    });
+    const poly = pts.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
+    const [sx, sy] = pts[0];
+    const [ex, ey] = pts[pts.length - 1];
+    return `
+      <svg class="chart" viewBox="0 0 400 160">
+        <polyline fill="none" stroke="#38bdf8" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" points="${poly}" />
+        <circle cx="${sx.toFixed(1)}" cy="${sy.toFixed(1)}" r="4.5" fill="#22c55e" />
+        <circle cx="${ex.toFixed(1)}" cy="${ey.toFixed(1)}" r="4.5" fill="#f43f5e" />
+        <text x="14" y="18" fill="#22c55e" font-size="11">● Start</text>
+        <text x="70" y="18" fill="#f43f5e" font-size="11">● End</text>
+      </svg>`;
+  }
+
+  _esc(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+}
+
+if (!customElements.get("gen5w-garage-panel")) {
+  customElements.define("gen5w-garage-panel", Gen5wGaragePanel);
+}

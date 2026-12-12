@@ -1,0 +1,341 @@
+"""Local telemetry archive store, trip indexer, and time-series parser for Gen5W."""
+
+from __future__ import annotations
+
+import io
+import json
+import math
+import tarfile
+import time
+from pathlib import Path
+from typing import Any
+
+KM_TO_MI = 0.621371192
+
+
+def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    r = 6371.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.asin(min(1.0, math.sqrt(a)))
+
+
+class Gen5wTelemetryStore:
+    """Stores raw .tar.gz archives under /config/gen5w_data/<vehicle_id>/ and indexes trips & logs."""
+
+    def __init__(self, base_dir: Path, vehicle_id: str) -> None:
+        self.vehicle_dir = base_dir / vehicle_id
+        self.archives_dir = self.vehicle_dir / "archives"
+        self.index_path = self.vehicle_dir / "index.json"
+        self.archives_dir.mkdir(parents=True, exist_ok=True)
+        self._index: list[dict[str, Any]] = self._load_index()
+
+    def _load_index(self) -> list[dict[str, Any]]:
+        if not self.index_path.is_file():
+            return []
+        try:
+            raw = json.loads(self.index_path.read_text(encoding="utf-8"))
+            return raw if isinstance(raw, list) else []
+        except Exception:
+            return []
+
+    def _save_index(self) -> None:
+        tmp = self.index_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self._index[-400:], indent=2), encoding="utf-8")
+        tmp.replace(self.index_path)
+
+    def ingest_archive(self, filename: str, kind: str, tar_gz_bytes: bytes) -> dict[str, Any]:
+        """Persist a telemetry .tar.gz archive, parse trip/log summary, and extract statistics points."""
+        safe_name = "".join(c for c in filename if c.isalnum() or c in "._-") or f"gen5w-{int(time.time())}.tar.gz"
+        if not safe_name.endswith(".tar.gz"):
+            safe_name += ".tar.gz"
+
+        day_folder = time.strftime("%Y-%m-%d", time.gmtime())
+        if "__" in safe_name:
+            prefix = safe_name.split("__", 1)[0]
+            if len(prefix) == 10 and prefix[4] == "-" and prefix[7] == "-":
+                day_folder = prefix
+
+        day_dir = self.archives_dir / day_folder
+        day_dir.mkdir(parents=True, exist_ok=True)
+        target_path = day_dir / safe_name
+        target_path.write_bytes(tar_gz_bytes)
+
+        parsed = parse_telemetry_archive(tar_gz_bytes)
+        seg_id = parsed["summary"].get("segmentId") or safe_name.replace(".tar.gz", "")
+        eff_kind = parsed["summary"].get("kind") or kind or "telemetry"
+
+        record: dict[str, Any] = {
+            "id": seg_id,
+            "filename": safe_name,
+            "rel_path": f"{day_folder}/{safe_name}",
+            "kind": eff_kind,
+            "ingested_at": int(time.time()),
+            "started_ms": parsed["started_ms"],
+            "ended_ms": parsed["ended_ms"],
+            "duration_sec": parsed["duration_sec"],
+            "distance_km": parsed["distance_km"],
+            "distance_mi": round(parsed["distance_km"] * KM_TO_MI, 2),
+            "max_speed_kmh": parsed["max_speed_kmh"],
+            "hv_soc_start": parsed["hv_soc_start"],
+            "hv_soc_end": parsed["hv_soc_end"],
+            "energy_used_kwh": parsed["energy_used_kwh"],
+            "mi_per_kwh": parsed["mi_per_kwh"],
+            "min_12v_soc": parsed["min_12v_soc"],
+            "pack_temp_min_c": parsed["pack_temp_min_c"],
+            "gps_points": len(parsed["gps_track"]),
+            "crash_count": len(parsed["crashes"]),
+            "logcat_lines": parsed["logcat_line_count"],
+        }
+
+        self._index = [r for r in self._index if r.get("filename") != safe_name]
+        self._index.append(record)
+        self._index.sort(key=lambda r: (r.get("started_ms") or 0, r.get("ingested_at") or 0))
+        self._save_index()
+
+        return {
+            "record": record,
+            "stat_samples": parsed["stat_samples"],
+            "last_gps": parsed["gps_track"][-1] if parsed["gps_track"] else None,
+        }
+
+    def list_sessions(self, kind: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        items = self._index
+        if kind:
+            items = [r for r in items if r.get("kind") == kind]
+        return list(reversed(items[-limit:]))
+
+    def latest_drive(self) -> dict[str, Any] | None:
+        drives = [r for r in self._index if r.get("kind") == "drive" and (r.get("distance_km") or 0) >= 0]
+        return drives[-1] if drives else None
+
+    def list_archive_paths(self) -> list[Path]:
+        paths: list[Path] = []
+        for rec in self._index:
+            rel = rec.get("rel_path")
+            if rel:
+                p = self.archives_dir / rel
+                if p.is_file():
+                    paths.append(p)
+        return paths
+
+    def get_session_detail(self, session_id_or_filename: str) -> dict[str, Any] | None:
+        match = None
+        for rec in reversed(self._index):
+            if rec.get("id") == session_id_or_filename or rec.get("filename") == session_id_or_filename:
+                match = rec
+                break
+        if not match:
+            return None
+        path = self.archives_dir / str(match.get("rel_path", ""))
+        if not path.is_file():
+            return None
+        detail = parse_telemetry_archive(path.read_bytes(), include_full_logs=True)
+        detail["record"] = match
+        return detail
+
+
+def parse_telemetry_archive(tar_gz_bytes: bytes, include_full_logs: bool = False) -> dict[str, Any]:
+    """Extract summary, 1 Hz / 5 s series, GPS route, statistics points, logcat, and crashes."""
+    summary: dict[str, Any] = {}
+    summary_md = ""
+    driving_rows: list[dict[str, Any]] = []
+    events: list[dict[str, Any]] = []
+    logcat_text = ""
+    wifi_log_text = ""
+    crashes: dict[str, str] = {}
+
+    with tarfile.open(fileobj=io.BytesIO(tar_gz_bytes), mode="r:gz") as tf:
+        for member in tf.getmembers():
+            if not member.isfile():
+                continue
+            f = tf.extractfile(member)
+            if f is None:
+                continue
+            text = f.read().decode("utf-8", errors="replace")
+            name = member.name
+            if name == "summary.json":
+                try:
+                    summary = json.loads(text)
+                except ValueError:
+                    summary = {}
+            elif name == "summary.md":
+                summary_md = text
+            elif name == "driving.ndjson":
+                for line in text.splitlines():
+                    s = line.strip()
+                    if s:
+                        try:
+                            driving_rows.append(json.loads(s))
+                        except ValueError:
+                            pass
+            elif name == "events.ndjson":
+                for line in text.splitlines():
+                    s = line.strip()
+                    if s:
+                        try:
+                            events.append(json.loads(s))
+                        except ValueError:
+                            pass
+            elif name == "system-logcat.txt":
+                logcat_text = text
+            elif name == "wifi-session.log":
+                wifi_log_text = text
+            elif name.startswith("crashes/"):
+                crashes[name.split("/", 1)[-1]] = text
+
+    speeds: list[float] = []
+    socs: list[float] = []
+    kwhs: list[float] = []
+    odos: list[float] = []
+    soc12s: list[int] = []
+    pack_temps: list[float] = []
+    gps_track: list[dict[str, float]] = []
+    series: list[dict[str, Any]] = []
+    stat_samples: list[dict[str, Any]] = []
+
+    timestamps: list[int] = [int(e["t"]) for e in events if isinstance(e.get("t"), (int, float)) and e["t"] > 1_000_000_000_000]
+
+    for row in driving_rows:
+        ts = int(row.get("t") or 0)
+        if ts > 1_000_000_000_000:
+            timestamps.append(ts)
+        kind = row.get("k") or ("ev" if ("soc" in row or "hvSoc" in row or "lat" in row) else "dyn")
+
+        spd = _num(row, "spd", "speedKmh")
+        if spd is not None:
+            speeds.append(spd)
+
+        soc = _num(row, "hvSoc", "soc")
+        if soc is not None and 0.0 <= soc <= 100.0:
+            socs.append(soc)
+
+        kwh = _num(row, "kwhSum", "kwh", "batKwhSum")
+        if kwh is not None and kwh > 0:
+            kwhs.append(kwh)
+
+        odo = _num(row, "odoKm", "odo", "odometerKm")
+        if odo is not None and odo > 0:
+            odos.append(odo)
+
+        s12 = _num(row, "soc12v", "s12")
+        if s12 is not None and 0 <= s12 <= 100:
+            soc12s.append(int(round(s12)))
+
+        pt = _num(row, "hvTMin", "tMin", "hvTempMinC")
+        if pt is not None and -50 <= pt <= 80:
+            pack_temps.append(pt)
+
+        lat = _num(row, "lat", "gpsLat")
+        lon = _num(row, "lon", "gpsLon")
+        if lat is not None and lon is not None and (abs(lat) > 0.001 or abs(lon) > 0.001):
+            gps_track.append({"t": ts, "lat": lat, "lon": lon, "spd": spd or 0.0})
+
+        point: dict[str, Any] = {"t": ts, "k": kind}
+        for src_k, dst_k in (
+            ("spd", "spd"),
+            ("speedKmh", "spd"),
+            ("acc", "acc"),
+            ("longAccel", "acc"),
+            ("ped", "pdl"),
+            ("pdl", "pdl"),
+            ("accelPedal", "pdl"),
+            ("brk", "brk"),
+            ("brakePressure", "brk"),
+            ("hvSoc", "soc"),
+            ("soc", "soc"),
+            ("soc12v", "s12"),
+            ("s12", "s12"),
+            ("hvTMin", "pack_c"),
+            ("tMin", "pack_c"),
+            ("hvTempMinC", "pack_c"),
+            ("drvKw", "kw"),
+            ("dtKw", "kw"),
+            ("drivetrainKw", "kw"),
+        ):
+            val = _num(row, src_k)
+            if val is not None and dst_k not in point:
+                point[dst_k] = round(val, 2)
+        if len(point) > 2:
+            series.append(point)
+
+        if ts > 1_000_000_000_000 and (soc is not None or s12 is not None or pt is not None or odo is not None):
+            stat_samples.append(
+                {
+                    "timestamp_ms": ts,
+                    "hv_soc": soc,
+                    "soc_12v": s12,
+                    "pack_temp_c": pt,
+                    "odometer_km": odo,
+                    "energy_kwh": kwh,
+                }
+            )
+
+    started_ms = int(summary.get("startedWallMs") or (min(timestamps) if timestamps else int(time.time() * 1000)))
+    ended_ms = int(summary.get("endedWallMs") or (max(timestamps) if timestamps else started_ms))
+    duration_sec = int(summary.get("durationSec") or max(0, round((ended_ms - started_ms) / 1000)))
+
+    distance_km = float(summary.get("tripKm") or 0.0)
+    if distance_km <= 0.0 and len(odos) >= 2 and odos[-1] >= odos[0]:
+        distance_km = round(odos[-1] - odos[0], 2)
+    if distance_km <= 0.0 and len(gps_track) >= 2:
+        dist = 0.0
+        for i in range(1, len(gps_track)):
+            step = _haversine_km(
+                gps_track[i - 1]["lat"],
+                gps_track[i - 1]["lon"],
+                gps_track[i]["lat"],
+                gps_track[i]["lon"],
+            )
+            if step < 5.0:
+                dist += step
+        distance_km = round(dist, 2)
+
+    hv_soc_start = socs[0] if socs else _num(summary, "hvSocStart")
+    hv_soc_end = socs[-1] if socs else _num(summary, "hvSocEnd")
+
+    energy_used_kwh = 0.0
+    if len(kwhs) >= 2 and kwhs[0] > kwhs[-1]:
+        energy_used_kwh = round(kwhs[0] - kwhs[-1], 3)
+    elif hv_soc_start is not None and hv_soc_end is not None and hv_soc_start > hv_soc_end:
+        # Fallback estimate using ~74 kWh usable E-GMP pack when raw kWh counter absent
+        energy_used_kwh = round(((hv_soc_start - hv_soc_end) / 100.0) * 74.0, 3)
+
+    distance_mi = distance_km * KM_TO_MI
+    mi_per_kwh = round(distance_mi / energy_used_kwh, 2) if (energy_used_kwh > 0.05 and distance_mi > 0.1) else None
+
+    result: dict[str, Any] = {
+        "summary": summary,
+        "summary_md": summary_md,
+        "started_ms": started_ms,
+        "ended_ms": ended_ms,
+        "duration_sec": duration_sec,
+        "distance_km": round(distance_km, 2),
+        "max_speed_kmh": round(max(speeds), 1) if speeds else float(summary.get("maxSpeedKmh") or 0.0),
+        "hv_soc_start": round(hv_soc_start, 1) if hv_soc_start is not None else None,
+        "hv_soc_end": round(hv_soc_end, 1) if hv_soc_end is not None else None,
+        "energy_used_kwh": energy_used_kwh,
+        "mi_per_kwh": mi_per_kwh,
+        "min_12v_soc": min(soc12s) if soc12s else None,
+        "pack_temp_min_c": round(min(pack_temps), 1) if pack_temps else None,
+        "gps_track": gps_track,
+        "series": series,
+        "stat_samples": stat_samples,
+        "crashes": crashes,
+        "logcat_line_count": len(logcat_text.splitlines()) if logcat_text else 0,
+    }
+    if include_full_logs:
+        result["events"] = events[-500:]
+        result["logcat"] = logcat_text
+        result["wifi_log"] = wifi_log_text
+    return result
+
+
+def _num(d: dict[str, Any], *keys: str) -> float | None:
+    for k in keys:
+        v = d.get(k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and not math.isnan(v):
+            return float(v)
+    return None

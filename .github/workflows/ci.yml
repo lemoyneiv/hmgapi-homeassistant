@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  pin:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The workflow and hmgapi-sdk.json pin the same HMG-API
+        run: |
+          w=$(sed -n 's#^ *uses: [A-Za-z0-9_.-]*/HMG-API/.github/workflows/mod.yml@\([0-9A-Za-z.]*\)$#\1#p' .github/workflows/ci.yml)
+          s=$(python3 -c 'import json; p=json.load(open("hmgapi-sdk.json")); print(p.get("ref") or "v"+p["version"])')
+          test "$w" = "$s" || { echo "ci.yml calls mod.yml@$w, hmgapi-sdk.json pins $s"; exit 1; }
+
+  mod:
+    uses: lemoyneiv/HMG-API/.github/workflows/mod.yml@1bfa22de980125ec1460cfe410d736017b30a060
+    with:
+      hmgapi-repo: lemoyneiv/HMG-API
+
+  homeassistant:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Validate Home Assistant integration & run unit tests
+        run: |
+          python3 -m unittest discover -s tests -v

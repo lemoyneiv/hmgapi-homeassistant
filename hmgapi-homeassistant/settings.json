@@ -1,0 +1,81 @@
+{
+  "version": 1,
+  "settings": [
+    {
+      "key": "enabled",
+      "type": "toggle",
+      "default": true,
+      "title": "Enable Home Assistant Bridge",
+      "description": "Connects over Home Wi-Fi to your local Home Assistant Gen5W integration to stream live state, execute queued commands, and upload driving/system telemetry."
+    },
+    {
+      "key": "valet_pause",
+      "type": "toggle",
+      "default": false,
+      "title": "Valet / Service Pause",
+      "description": "Suspends all telemetry uploads, GPS updates, and remote vehicle commands while enabled."
+    },
+    {
+      "key": "min_12v_soc",
+      "type": "number",
+      "default": 72,
+      "title": "12V Battery Guardian floor (%)",
+      "description": "Releases parked Dark Standby keep-awake and blocks energy-consuming parked commands when 12V SoC drops below this percentage (55-90%)."
+    },
+    {
+      "key": "unplugged_keepawake",
+      "type": "choice",
+      "default": "20m",
+      "title": "Arrival / Post-Charge Keep-Awake Window",
+      "description": "Holds Home Wi-Fi active with the display off after arriving home or finishing HV charging (active charging always stays online continuously while LDC powers 12V).",
+      "options": [
+        { "value": "sync_only", "title": "Sync & Sleep (~30s after upload finishes)" },
+        { "value": "10m", "title": "10 minutes" },
+        { "value": "20m", "title": "20 minutes (default)" },
+        { "value": "30m", "title": "30 minutes" },
+        { "value": "60m", "title": "60 minutes" }
+      ]
+    },
+    {
+      "key": "telemetry_mode",
+      "type": "choice",
+      "default": "standard",
+      "title": "Driving & System Telemetry Detail",
+      "description": "RAM-buffered continuous drive & park black-box recorder uploaded strictly over Home Wi-Fi.",
+      "options": [
+        { "value": "off", "title": "Off (live state & commands only)" },
+        { "value": "park_only", "title": "Park & Projection Diagnostics Only" },
+        { "value": "standard", "title": "Standard — 1 Hz Driving + GPS + EV + Logs (default)" },
+        { "value": "high_res", "title": "High-Res — 4 Hz Pedal/Brake/Steering + GPS + EV + Logs" }
+      ]
+    },
+    {
+      "key": "allow_lock_control",
+      "type": "toggle",
+      "default": true,
+      "title": "Allow door lock / PIN-unlock from Home Assistant",
+      "description": "Permits your Home Assistant server to lock and unlock doors when parked."
+    },
+    {
+      "key": "allow_climate_control",
+      "type": "toggle",
+      "default": true,
+      "title": "Allow climate, seat, wheel & departure schedules",
+      "description": "Permits Home Assistant to control cabin HVAC, seat heat/vent, steering wheel heat, and VCU departure schedules."
+    },
+    {
+      "key": "allow_charge_control",
+      "type": "toggle",
+      "default": true,
+      "title": "Allow charge door, battery conditioning & charge limits",
+      "description": "Permits Home Assistant to actuate the charge port door, battery conditioning, and charge schedules."
+    },
+    {
+      "key": "repurpose_connect_button",
+      "type": "toggle",
+      "default": true,
+      "title": "Repurpose overhead BlueLink / CONNECT button",
+      "description": "Short press opens the Home Assistant quick-actions screen; hold fires a gen5w_button_pressed event in Home Assistant. Never touches SOS."
+    }
+  ]
+}

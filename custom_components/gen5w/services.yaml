@@ -1,0 +1,107 @@
+send_command:
+  name: Send or Queue Vehicle Command
+  description: Dispatch a command immediately over Home Wi-Fi WebSocket if the car is online, or queue it for the next ~30-minute silent wake.
+  fields:
+    vehicle_id:
+      name: Vehicle ID
+      required: false
+      example: "ioniq-5-a1b2c3"
+      selector:
+        text:
+    command:
+      name: Command
+      required: true
+      example: "climate_start"
+      selector:
+        select:
+          options:
+            - "lock"
+            - "unlock"
+            - "climate_start"
+            - "climate_stop"
+            - "wheel_heat"
+            - "seat_heat"
+            - "seat_vent"
+            - "charge_door"
+            - "conditioning"
+            - "keep_awake"
+            - "sleep_now"
+            - "schedule_wake"
+            - "sync_now"
+            - "inspect_hscan"
+    params:
+      name: Parameters
+      required: false
+      example: '{"temp_c": 21.5, "defrost": true}'
+      selector:
+        object:
+
+schedule_wake:
+  name: Arm Pre-Departure Micom Wake Timer
+  description: Program the Gen5W Micom download-reservation timer to wake the head unit onto Home Wi-Fi ahead of a morning departure.
+  fields:
+    vehicle_id:
+      name: Vehicle ID
+      required: false
+      selector:
+        text:
+    hour:
+      name: Local Hour (0-23)
+      required: true
+      example: 7
+      selector:
+        number:
+          min: 0
+          max: 23
+    minute:
+      name: Local Minute (0-59)
+      required: true
+      example: 15
+      selector:
+        number:
+          min: 0
+          max: 59
+    enable:
+      name: Enable Wake Timer
+      required: false
+      default: true
+      selector:
+        boolean:
+
+adb_bootstrap:
+  name: Wireless ADB Bootstrap & Pair
+  description: Connect to the car's Home Wi-Fi ADB (:5555), install the latest signed hmgapi-homeassistant mod, provision its scoped token, and optionally disable hmgapi-openlink.
+  fields:
+    vehicle_id:
+      name: Vehicle ID
+      required: false
+      selector:
+        text:
+    car_ip:
+      name: Car Home Wi-Fi IP Override
+      required: false
+      example: "192.168.1.88"
+      selector:
+        text:
+    disable_openlink:
+      name: Disable hmgapi-openlink
+      required: false
+      default: true
+      selector:
+        boolean:
+
+adb_command:
+  name: Developer Wireless ADB Shell Command
+  description: Run an ADB shell command on the head unit over Home Wi-Fi (:5555). Requires Enable Developer ADB Shell in Gen5W integration options.
+  fields:
+    vehicle_id:
+      name: Vehicle ID
+      required: false
+      selector:
+        text:
+    command:
+      name: Shell Command
+      required: true
+      example: "/data/hmgapi/bin/hmgapid mods"
+      selector:
+        text:
