@@ -78,6 +78,13 @@ BINARY_SPECS: tuple[Gen5wBinarySpec, ...] = (
         lambda c: (c.state.get("vehicle") or {}).get("saver_12v"),
     ),
     Gen5wBinarySpec(
+        "ldc_12v_charging",
+        "12V Auxiliary Charging",
+        "mdi:battery-charging",
+        BinarySensorDeviceClass.BATTERY_CHARGING,
+        lambda c: (c.state.get("vehicle") or {}).get("ldc_12v_charging"),
+    ),
+    Gen5wBinarySpec(
         "adb_ready",
         "Wireless ADB (:5555) Ready",
         "mdi:console",

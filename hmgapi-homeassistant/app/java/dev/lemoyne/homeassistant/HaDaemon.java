@@ -47,7 +47,7 @@ import java.util.TimeZone;
 public final class HaDaemon {
 
     public static final String TAG = "HmgHa";
-    public static final String VERSION = "0.1.3";
+    public static final String VERSION = "0.1.4";
     public static final int LOOPBACK_PORT = 45821;
 
     public static final File DATA_DIR = new File("/data/hmgapi/mods-data/hmgapi-homeassistant");
@@ -81,6 +81,8 @@ public final class HaDaemon {
     private static volatile int liveHvSoh = -1;
     private static volatile float liveBatKwh = Float.NaN;
     private static volatile float liveBatCapaKwh = Float.NaN;
+    private static volatile float liveAcChargeKw = Float.NaN;
+    private static volatile int liveLdc12vCharging = -1;
     private static volatile int liveDteKm = -1;
     private static volatile float liveOdometerKm = Float.NaN;
     private static volatile long liveRemainChgMin = -1L;
@@ -398,6 +400,18 @@ public final class HaDaemon {
             liveBatCapaKwh = resolvedCapaKwh;
         }
 
+        int obcKwRaw = readHevStatus("OBC_ACPWRDIS", 0x58);
+        if (obcKwRaw >= 0 && obcKwRaw < 250) {
+            liveAcChargeKw = liveCharging ? (obcKwRaw * 0.1f) : 0.0f;
+        } else if (!liveCharging) {
+            liveAcChargeKw = 0.0f;
+        }
+
+        int ldc12v = readHevStatus("CF_LDC_12VCHARGE", 0x3e);
+        if (ldc12v == 0 || ldc12v == 1) {
+            liveLdc12vCharging = ldc12v;
+        }
+
         int acPct = BinderClassResolver.decodeTargetSocPercent(
                 hscanAcLim, readHevStatus("TARGET_SOC_SLOW", 0x22));
         if (acPct >= 50) liveAcTargetSoc = acPct;
@@ -429,7 +443,8 @@ public final class HaDaemon {
 
         int frontLock = invokeExactIntBinder("com.hkmc.micom.tmu", "getFrontDrLock", -1);
         if (frontLock == 0 || frontLock == 1) {
-            liveDoorsLocked = frontLock;
+            // Gen5W TMU getFrontDrLock / BCM UnlockState polarity: 0 = locked, 1 = unlocked
+            liveDoorsLocked = (frontLock == 0) ? 1 : 0;
         }
     }
 
@@ -682,6 +697,8 @@ public final class HaDaemon {
         if (liveHvSoh > 0) o.put("hv_soh", liveHvSoh);
         if (!Float.isNaN(liveBatKwh)) o.put("hv_energy_kwh", Math.round(liveBatKwh * 100.0) / 100.0);
         if (!Float.isNaN(liveBatCapaKwh)) o.put("hv_capacity_kwh", Math.round(liveBatCapaKwh * 100.0) / 100.0);
+        if (!Float.isNaN(liveAcChargeKw)) o.put("ac_charge_kw", Math.round(liveAcChargeKw * 10.0) / 10.0);
+        if (liveLdc12vCharging >= 0) o.put("ldc_12v_charging", liveLdc12vCharging == 1);
         if (liveDteKm >= 0) o.put("dte_km", liveDteKm);
         if (!Float.isNaN(liveOdometerKm) && liveOdometerKm > 0f) {
             o.put("odometer", Math.round(liveOdometerKm * 10.0) / 10.0);
@@ -708,7 +725,7 @@ public final class HaDaemon {
         String tmu = invokeVoidBooleanBinder("com.hkmc.micom.tmu", "lockDoor", lock);
         String bcm = invokeVoidBooleanBinder("com.hkmc.micom.bcm", "lockDoor", lock);
         int fl = invokeExactIntBinder("com.hkmc.micom.tmu", "getFrontDrLock", -1);
-        if (fl == 0 || fl == 1) liveDoorsLocked = fl;
+        if (fl == 0 || fl == 1) liveDoorsLocked = (fl == 0) ? 1 : 0;
         else if ("OK".equals(tmu) || "OK".equals(bcm)) liveDoorsLocked = lock ? 1 : 0;
         boolean ok = "OK".equals(tmu) || "OK".equals(bcm);
         return (ok ? "OK " : "ERR ") + (lock ? "LOCK" : "UNLOCK") + " (tmu=" + tmu + ", bcm=" + bcm + ")";
@@ -720,23 +737,22 @@ public final class HaDaemon {
         if (hs != null) {
             if (!on) {
                 try {
+                    // TM_HSCANServiceEV.requestImmediatelyAirCon(whereFrom=1, reqType=1[STOP], tempSet=0, isDefrostOn=false)
+                    hs.getClass().getMethod("requestImmediatelyAirCon", int.class, int.class, int.class, boolean.class)
+                            .invoke(hs, Integer.valueOf(1), Integer.valueOf(1), Integer.valueOf(0), Boolean.FALSE);
+                    steps.add("hscanImmediateStop=OK");
+                } catch (Throwable ignored) {}
+                try {
                     hs.getClass().getMethod("requestAirConUnitControl", boolean.class).invoke(hs, Boolean.FALSE);
                     steps.add("hscanUnit=off");
                 } catch (Throwable ignored) {}
             } else {
-                int tempCode = !Double.isNaN(tempC) ? celsiusToHscanCode(tempC) : 16; // ~22C
+                int tempCode = !Double.isNaN(tempC) ? celsiusToHscanCode(tempC) : 16; // 0x10 = 22.0C / 72F
                 try {
-                    hs.getClass().getMethod("requestAirConUnitTemperature", int.class).invoke(hs, Integer.valueOf(tempCode));
-                    steps.add("hscanTempCode=" + tempCode);
-                } catch (Throwable ignored) {}
-                try {
-                    hs.getClass().getMethod("requestAirConUnitControl", boolean.class).invoke(hs, Boolean.TRUE);
-                    steps.add("hscanUnit=on");
-                } catch (Throwable ignored) {}
-                try {
+                    // TM_HSCANServiceEV.requestImmediatelyAirCon(whereFrom=1, reqType=0[START], tempSet=tempCode, isDefrostOn=defrost)
                     hs.getClass().getMethod("requestImmediatelyAirCon", int.class, int.class, int.class, boolean.class)
-                            .invoke(hs, Integer.valueOf(1), Integer.valueOf(tempCode), Integer.valueOf(defrost ? 1 : 0), Boolean.valueOf(defrost));
-                    steps.add("hscanImmediate=OK");
+                            .invoke(hs, Integer.valueOf(1), Integer.valueOf(0), Integer.valueOf(tempCode), Boolean.valueOf(defrost));
+                    steps.add("hscanImmediateStart=OK(tempCode=" + tempCode + ",defrost=" + defrost + ")");
                 } catch (Throwable ignored) {}
             }
         }
