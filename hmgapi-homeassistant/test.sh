@@ -20,6 +20,7 @@ for cls in \
     MainActivity \
     HaService \
     HaDaemon \
+    BinderClassResolver \
     HaReceiver \
     HaConfig \
     HomeWifiRoute \

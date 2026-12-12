@@ -398,6 +398,7 @@ class Gen5wIntegrationTest(unittest.TestCase):
                 self.assertEqual(pushed_cfg["scoped_token"], "gha1_bootstrap_tok")
                 self.assertTrue(any("disable hmgapi-openlink" in c for c in shell_commands))
                 self.assertTrue(any("engine install" in c for c in shell_commands))
+                self.assertTrue(any("service-restart hmgapi-homeassistant daemon" in c for c in shell_commands))
 
                 rep = await adb_manager.pull_car_report_over_adb("127.0.0.1", port)
                 self.assertEqual(rep["report"]["model"], "NEEV")

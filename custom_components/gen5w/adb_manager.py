@@ -308,11 +308,11 @@ async def bootstrap_vehicle_over_adb(
         apply_cmd = (
             "H=/data/hmgapi/bin/hmgapid; [ -x \"$H\" ] || H=hmgapid; "
             "\"$H\" engine apply && \"$H\" engine apps && "
-            f"(\"$H\" service-start {MOD_ID} daemon 2>/dev/null || true) && "
+            f"(\"$H\" service-restart {MOD_ID} daemon 2>/dev/null || \"$H\" service-start {MOD_ID} daemon 2>/dev/null || true) && "
             "(/system/bin/am startservice --user 0 -n dev.lemoyne.homeassistant/.HaService 2>/dev/null || true)"
         )
         apply_out = (await adb.shell(apply_cmd, timeout=60.0)).strip()
-        steps.append(f"Engine apply & service start: {apply_out.splitlines()[-1] if apply_out else 'OK'}")
+        steps.append(f"Engine apply & service restart: {apply_out.splitlines()[-1] if apply_out else 'OK'}")
 
     return {"ok": True, "steps": steps}
 
@@ -323,15 +323,21 @@ async def install_mod_zip_over_adb(
     filename: str,
     zip_bytes: bytes,
 ) -> dict[str, Any]:
-    """Push any signed HMG-API mod .zip over Wireless ADB and apply live."""
+    """Push any signed HMG-API mod .zip over Wireless ADB, apply live, and restart mod daemon."""
     safe_name = "".join(c for c in filename if c.isalnum() or c in "._-") or "mod-update.zip"
     remote_zip = f"/data/local/tmp/{safe_name}"
+    restart_tail = (
+        f" && (\"$H\" service-restart {MOD_ID} daemon 2>/dev/null || true)"
+        " && (/system/bin/am startservice --user 0 -n dev.lemoyne.homeassistant/.HaService 2>/dev/null || true)"
+        if MOD_ID in safe_name or safe_name == "mod-update.zip"
+        else ""
+    )
     async with AsyncGen5wAdbClient(host, port, timeout=60.0) as adb:
         await adb.push_bytes(remote_zip, zip_bytes, mode=0o644)
         cmd = (
             "H=/data/hmgapi/bin/hmgapid; [ -x \"$H\" ] || H=hmgapid; "
             f"\"$H\" engine install {remote_zip}; rc=$?; rm -f {remote_zip}; "
-            "[ $rc -eq 0 ] && \"$H\" engine apply && \"$H\" engine apps; exit $rc"
+            f"[ $rc -eq 0 ] && \"$H\" engine apply && \"$H\" engine apps{restart_tail}; exit $rc"
         )
         out = (await adb.shell(cmd, timeout=75.0)).strip()
     return {"ok": True, "filename": safe_name, "output": out}

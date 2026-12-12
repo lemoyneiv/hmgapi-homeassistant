@@ -9,6 +9,7 @@ javac --release 8 -Xlint:-options -d "$T" \
     "$HERE/org/json/JSONArray.java" \
     "$HERE/org/json/JSONObject.java" \
     "$MOD/app/java/dev/lemoyne/homeassistant/PinnedRoots.java" \
+    "$MOD/app/java/dev/lemoyne/homeassistant/BinderClassResolver.java" \
     "$MOD/app/java/dev/lemoyne/homeassistant/HomeWifiDnsResolver.java" \
     "$MOD/app/java/dev/lemoyne/homeassistant/TlsHttpClient.java" \
     "$MOD/app/java/dev/lemoyne/homeassistant/TarGzArchive.java" \

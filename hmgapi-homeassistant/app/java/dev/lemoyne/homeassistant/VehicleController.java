@@ -155,6 +155,7 @@ public final class VehicleController {
             if (daemonSnap.has("hv_soh")) v.put("hv_soh", daemonSnap.optInt("hv_soh"));
             if (daemonSnap.has("hv_energy_kwh")) v.put("hv_energy_kwh", daemonSnap.optDouble("hv_energy_kwh"));
             if (daemonSnap.has("dte_km")) v.put("dte_km", daemonSnap.optInt("dte_km"));
+            if (!v.has("odometer") && daemonSnap.has("odometer")) v.put("odometer", daemonSnap.optDouble("odometer"));
             if (daemonSnap.has("remain_charge_min")) v.put("remain_charge_min", daemonSnap.optLong("remain_charge_min"));
             if (!v.has("soc_12v") && daemonSnap.has("soc_12v")) v.put("soc_12v", daemonSnap.optInt("soc_12v"));
             if (daemonSnap.has("plugged_in")) v.put("plugged_in", daemonSnap.optBoolean("plugged_in"));
@@ -305,6 +306,11 @@ public final class VehicleController {
                 JSONObject r = HaDaemon.callLoopback(new JSONObject().put("op", "inspect_hscan"), 5000);
                 boolean ok = r != null && r.optBoolean("ok", false);
                 return ack(cmdId, action, ok, ok ? "OK" : "ERR", r != null ? r.toString() : "unavailable");
+            }
+
+            if ("set_charge_limit".equals(action)) {
+                return ack(cmdId, action, false, "READ_ONLY_PENDING_VERIFY",
+                        "AC/DC charge limit reading is live; CAN write awaits IHEVService.setTargetSOC signature verification");
             }
 
             return ack(cmdId, action, false, "UNSUPPORTED_COMMAND", "Unknown command: " + action);

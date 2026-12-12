@@ -47,7 +47,7 @@ import java.util.TimeZone;
 public final class HaDaemon {
 
     public static final String TAG = "HmgHa";
-    public static final String VERSION = "0.1.1";
+    public static final String VERSION = "0.1.2";
     public static final int LOOPBACK_PORT = 45821;
 
     public static final File DATA_DIR = new File("/data/hmgapi/mods-data/hmgapi-homeassistant");
@@ -61,7 +61,9 @@ public final class HaDaemon {
     public static final File DROPBOX_DIR = new File("/data/system/dropbox");
 
     private static final Object LOCK = new Object();
+    private static final Map<String, IBinder> cachedRawBinders = new HashMap<String, IBinder>();
     private static final Map<String, Object> cachedProxies = new HashMap<String, Object>();
+    private static final Map<String, Boolean> loggedBinderFailures = new HashMap<String, Boolean>();
 
     private static TelemetryRecorder recorder;
 
@@ -79,6 +81,7 @@ public final class HaDaemon {
     private static volatile int liveHvSoh = -1;
     private static volatile float liveBatKwh = Float.NaN;
     private static volatile int liveDteKm = -1;
+    private static volatile float liveOdometerKm = Float.NaN;
     private static volatile long liveRemainChgMin = -1L;
     private static volatile int liveDoorsLocked = -1;
     private static volatile int liveDoorsClosed = -1;
@@ -113,10 +116,24 @@ public final class HaDaemon {
 
         startLoopbackServer();
 
+        long startedElapsed = SystemClock.elapsedRealtime();
         long lastWakeServiceElapsed = 0L;
         while (true) {
             try {
                 long now = SystemClock.elapsedRealtime();
+                if (now - startedElapsed > 10_000L) {
+                    String diskVer = readInstalledModVersion();
+                    if (!diskVer.isEmpty() && !VERSION.equals(diskVer)) {
+                        Log.i(TAG, "[hmgapi-homeassistant] mod updated on disk (" + VERSION + " -> " + diskVer + "); exiting for respawn");
+                        try {
+                            if (recorder != null) {
+                                recorder.flushAndCloseSegment(System.currentTimeMillis(), now, "MOD_UPGRADE", HMG_WIFI_LOG_FILE, DROPBOX_DIR);
+                            }
+                        } catch (Throwable ignored) {}
+                        Thread.sleep(1200L);
+                        System.exit(0);
+                    }
+                }
                 tickOnce(now);
                 if (now - lastWakeServiceElapsed >= 30_000L && "1".equals(readSystemProp("sys.boot_completed"))) {
                     lastWakeServiceElapsed = now;
@@ -307,6 +324,11 @@ public final class HaDaemon {
 
     private static void sampleLiveVehiclePrivileged(boolean carIgnOn) {
         Object hs = getBinderProxy("tm_hscan_service");
+        float hscanSoc = Float.NaN;
+        int hscanAcLim = -1;
+        int hscanDcLim = -1;
+        long hscanRemMin = -1L;
+
         if (hs != null) {
             int chg = invokeInt(hs, "getChargingStatus", -1);
             int conn = invokeInt(hs, "getConnectStatus", -1);
@@ -317,26 +339,23 @@ public final class HaDaemon {
             liveCharging = chgNow;
             livePluggedIn = plugNow;
 
-            float soc = invokeFloat(hs, "remainBatteryPercentage", Float.NaN);
-            if (!Float.isNaN(soc) && soc >= 0f && soc <= 100f) liveHvSoc = soc;
+            hscanSoc = invokeFloat(hs, "remainBatteryPercentage", Float.NaN);
             int soh = invokeInt(hs, "getXEV_Bms_GDS_SOH", -1);
             if (soh > 0 && soh <= 100) liveHvSoh = soh;
-            float kwh = invokeFloat(hs, "getXEV_BatPwrSum_Kwh", Float.NaN);
-            if (!Float.isNaN(kwh) && kwh >= 0f) liveBatKwh = kwh;
             int dte = invokeInt(hs, "realTimeAbleDriveDistance", -1);
-            if (dte >= 0 && dte < 2000) liveDteKm = dte;
-            long rem = invokeLong(hs, "remainChargeTime", -1L);
-            if (rem >= 0L && rem < 10000L) liveRemainChgMin = rem;
+            if (dte <= 0) dte = invokeInt(hs, "getEcoEVDistEmptyAvnKm", -1);
+            if (dte > 0 && dte < 2000) liveDteKm = dte;
+            hscanRemMin = invokeLong(hs, "remainChargeTime", -1L);
             int s12 = invokeInt(hs, "getBatSoc", -1);
-            if (s12 >= 0 && s12 <= 100) liveSoc12v = s12;
+            if (s12 > 0 && s12 <= 100) liveSoc12v = s12;
             int hvac = invokeInt(hs, "getAirConOnOffStatus", -1);
             if (hvac >= 0) liveHvacOn = hvac;
             int setT = invokeInt(hs, "getSettingAirConTemperature", -1);
             if (setT >= 0) liveCabinSetTemp = setT;
-            int acLim = invokeInt(hs, "getStandardModeCharge", -1);
-            if (acLim >= 50 && acLim <= 100) liveAcTargetSoc = acLim;
-            int dcLim = invokeInt(hs, "getFastModeCharge", -1);
-            if (dcLim >= 50 && dcLim <= 100) liveDcTargetSoc = dcLim;
+            hscanAcLim = invokeInt(hs, "getStandardModeCharge", -1);
+            hscanDcLim = invokeInt(hs, "getFastModeCharge", -1);
+            float odo = invokeFloatByte(hs, "getOdometer", (byte) 0, Float.NaN);
+            if (!Float.isNaN(odo) && odo > 0f) liveOdometerKm = odo;
 
             if (carIgnOn) {
                 try {
@@ -351,6 +370,51 @@ public final class HaDaemon {
                         }
                     }
                 } catch (Throwable ignored) {}
+            }
+        }
+
+        // Proven GEN3 E-GMP (260507) com.hkmc.micom.hev readings (works both driving and parked)
+        float resolvedSoc = BinderClassResolver.decodeHevDisplaySoc(
+                readHevStatus("DISPLAY_SOC", 0x19), hscanSoc);
+        if (!Float.isNaN(resolvedSoc)) {
+            liveHvSoc = resolvedSoc;
+        }
+
+        float resolvedKwh = BinderClassResolver.decodeHevRemainingEnergyKwh(
+                readHevStatus("ENERGYMAP_1000MS", 0x31));
+        if (!Float.isNaN(resolvedKwh)) {
+            liveBatKwh = resolvedKwh;
+        } else if (hs != null) {
+            float tripKwh = invokeFloat(hs, "getXEV_BatPwrSum_Kwh", Float.NaN);
+            if (!Float.isNaN(tripKwh) && tripKwh > 0f) liveBatKwh = tripKwh;
+        }
+
+        int acPct = BinderClassResolver.decodeTargetSocPercent(
+                hscanAcLim, readHevStatus("TARGET_SOC_SLOW", 0x22));
+        if (acPct >= 50) liveAcTargetSoc = acPct;
+        int dcPct = BinderClassResolver.decodeTargetSocPercent(
+                hscanDcLim, readHevStatus("TARGET_SOC_QUICK", 0x23));
+        if (dcPct >= 50) liveDcTargetSoc = dcPct;
+
+        if (hscanRemMin > 0L && hscanRemMin < 10000L) {
+            liveRemainChgMin = hscanRemMin;
+        } else if (liveCharging || livePluggedIn) {
+            int fastChg = readHevStatus("FAST_CHARGING", 0x28);
+            int hevRem = (fastChg > 0) ? readHevStatus(null, 0x0f) : readHevStatus(null, 0x15);
+            if (hevRem <= 0 || hevRem >= 10000) hevRem = readHevStatus(null, 0x13);
+            if (hevRem > 0 && hevRem < 10000) {
+                liveRemainChgMin = hevRem;
+            } else if (hscanRemMin == 0L) {
+                liveRemainChgMin = 0L;
+            }
+        } else {
+            liveRemainChgMin = 0L;
+        }
+
+        if (Float.isNaN(liveOdometerKm)) {
+            int hevOdoRaw = readHevStatus("ODOMETER", 0x1f);
+            if (hevOdoRaw > 0 && hevOdoRaw < 0xFFFFFF) {
+                liveOdometerKm = hevOdoRaw * 0.1f;
             }
         }
 
@@ -609,6 +673,9 @@ public final class HaDaemon {
         if (liveHvSoh > 0) o.put("hv_soh", liveHvSoh);
         if (!Float.isNaN(liveBatKwh)) o.put("hv_energy_kwh", Math.round(liveBatKwh * 100.0) / 100.0);
         if (liveDteKm >= 0) o.put("dte_km", liveDteKm);
+        if (!Float.isNaN(liveOdometerKm) && liveOdometerKm > 0f) {
+            o.put("odometer", Math.round(liveOdometerKm * 10.0) / 10.0);
+        }
         if (liveRemainChgMin >= 0) o.put("remain_charge_min", liveRemainChgMin);
         if (liveDoorsLocked >= 0) o.put("doors_locked", liveDoorsLocked == 1);
         if (liveHvacOn >= 0) o.put("hvac_on", liveHvacOn > 0);
@@ -702,6 +769,8 @@ public final class HaDaemon {
 
     private static JSONObject inspectHscanServiceJson() throws Exception {
         JSONObject out = new JSONObject();
+        out.put("ext_dex_path", BinderClassResolver.buildDexPath(BinderClassResolver.DEFAULT_EXT_FRAMEWORK_JARS));
+        out.put("ext_loader_ready", BinderClassResolver.getExtFrameworkClassLoader() != null);
         Object hs = getBinderProxy("tm_hscan_service");
         if (hs == null) {
             out.put("ok", false);
@@ -735,6 +804,18 @@ public final class HaDaemon {
         }
         out.put("methods", sigs);
         JSONObject vals = new JSONObject();
+        vals.put("getXEV_Bms_GDS_SOH", invokeInt(hs, "getXEV_Bms_GDS_SOH", -99));
+        vals.put("getBatSoc_12v", invokeInt(hs, "getBatSoc", -99));
+        vals.put("getChargingStatus", invokeInt(hs, "getChargingStatus", -99));
+        vals.put("getConnectStatus", invokeInt(hs, "getConnectStatus", -99));
+        vals.put("getCF_OBC_PD_Stat", invokeInt(hs, "getCF_OBC_PD_Stat", -99));
+        vals.put("realTimeAbleDriveDistance_km", invokeInt(hs, "realTimeAbleDriveDistance", -99));
+        float remPct = invokeFloat(hs, "remainBatteryPercentage", -99f);
+        vals.put("remainBatteryPercentage", Float.isNaN(remPct) ? -99 : Math.round(remPct * 10.0) / 10.0);
+        float pwrSum = invokeFloat(hs, "getXEV_BatPwrSum_Kwh", -99f);
+        vals.put("getXEV_BatPwrSum_Kwh", Float.isNaN(pwrSum) ? -99 : Math.round(pwrSum * 100.0) / 100.0);
+        float odoKm = invokeFloatByte(hs, "getOdometer", (byte) 0, -99f);
+        vals.put("getOdometer_km", Float.isNaN(odoKm) ? -99 : Math.round(odoKm * 10.0) / 10.0);
         vals.put("getAirConOnOffStatus", invokeInt(hs, "getAirConOnOffStatus", -99));
         vals.put("getSettingAirConTemperature", invokeInt(hs, "getSettingAirConTemperature", -99));
         vals.put("getStandardModeCharge", invokeInt(hs, "getStandardModeCharge", -99));
@@ -755,6 +836,21 @@ public final class HaDaemon {
             }
         } catch (Throwable ignored) {}
         out.put("readings", vals);
+
+        JSONObject hevVals = new JSONObject();
+        hevVals.put("DISPLAY_SOC_raw_half_pct", readHevStatus("DISPLAY_SOC", 0x19));
+        hevVals.put("ENERGYMAP_1000MS_raw_2wh", readHevStatus("ENERGYMAP_1000MS", 0x31));
+        hevVals.put("BMS_EVENERGYCAPA_raw_2wh", readHevStatus("BMS_EVENERGYCAPA", 0x35));
+        hevVals.put("TARGET_SOC_SLOW_raw", readHevStatus("TARGET_SOC_SLOW", 0x22));
+        hevVals.put("TARGET_SOC_QUICK_raw", readHevStatus("TARGET_SOC_QUICK", 0x23));
+        hevVals.put("CHARGE_STATE_0x07", readHevStatus("CHARGE_STATE", 0x07));
+        hevVals.put("CHG_STS_0x1d", readHevStatus("CHG_STS", 0x1d));
+        hevVals.put("FAST_CHARGING_0x28", readHevStatus("FAST_CHARGING", 0x28));
+        hevVals.put("QUICK_REMAIN_MIN_0x0f", readHevStatus(null, 0x0f));
+        hevVals.put("EVSE_REMAIN_MIN_0x13", readHevStatus(null, 0x13));
+        hevVals.put("INTEGRATED_REMAIN_MIN_0x15", readHevStatus(null, 0x15));
+        hevVals.put("ODOMETER_raw_0_1km", readHevStatus("ODOMETER", 0x1f));
+        out.put("hev_readings", hevVals);
         return out;
     }
 
@@ -783,23 +879,43 @@ public final class HaDaemon {
     // ===================== BINDER & SYSFS HELPERS =====================
 
     private static synchronized Object getBinderProxy(String serviceName) {
+        IBinder prevBinder = cachedRawBinders.get(serviceName);
         Object cached = cachedProxies.get(serviceName);
-        if (cached != null) return cached;
+        if (cached != null && prevBinder != null && prevBinder.isBinderAlive()) {
+            return cached;
+        }
         try {
             Class<?> sm = Class.forName("android.os.ServiceManager");
             IBinder binder = (IBinder) sm.getMethod("getService", String.class).invoke(null, serviceName);
             if (binder == null) return null;
             String desc = binder.getInterfaceDescriptor();
             if (desc == null || desc.isEmpty()) return null;
-            Class<?> stub = Class.forName(desc + "$Stub");
+            Class<?> stub = BinderClassResolver.resolveFrameworkClass(desc + "$Stub");
             Object proxy = stub.getMethod("asInterface", IBinder.class).invoke(null, binder);
             if (proxy != null) {
+                cachedRawBinders.put(serviceName, binder);
                 cachedProxies.put(serviceName, proxy);
+                loggedBinderFailures.remove(serviceName);
             }
             return proxy;
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            if (!loggedBinderFailures.containsKey(serviceName)) {
+                loggedBinderFailures.put(serviceName, Boolean.TRUE);
+                Log.w(TAG, "[hmgapi-homeassistant] getBinderProxy(" + serviceName + ") failed: " + t);
+            }
             return null;
         }
+    }
+
+    private static int readHevStatus(String flagName, int fallback260507) {
+        try {
+            Object hev = getBinderProxy("com.hkmc.micom.hev");
+            if (hev == null) return -1;
+            int flag = BinderClassResolver.resolveHevFlag(flagName, fallback260507);
+            Object v = hev.getClass().getMethod("getHEVStatus", int.class).invoke(hev, Integer.valueOf(flag));
+            if (v instanceof Number) return ((Number) v).intValue();
+        } catch (Throwable ignored) {}
+        return -1;
     }
 
     private static int invokeExactIntBinder(String svc, String method, int fallback) {
@@ -921,6 +1037,20 @@ public final class HaDaemon {
             if (fos != null) {
                 try { fos.close(); } catch (Throwable ignored) {}
             }
+        }
+    }
+
+    private static String readInstalledModVersion() {
+        try {
+            if (!STATE_JSON_FILE.isFile()) return "";
+            JSONObject st = new JSONObject(HaConfig.readUtf8(STATE_JSON_FILE));
+            JSONObject mods = st.optJSONObject("mods");
+            if (mods == null) return "";
+            JSONObject m = mods.optJSONObject("hmgapi-homeassistant");
+            if (m == null) return "";
+            return m.optString("version", "").trim();
+        } catch (Throwable ignored) {
+            return "";
         }
     }
 

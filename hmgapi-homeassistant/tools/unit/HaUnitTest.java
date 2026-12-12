@@ -56,6 +56,7 @@ public final class HaUnitTest {
         testHomeWifiRouteAndSplitDns();
         testWebSocketAndArchiveUploadRoundTrip();
         testTelemetryRecorderPreservesLocalGps();
+        testBinderClassResolverAndGen3Decoders();
 
         System.out.println("HaUnitTest: " + passed + " passed, " + failed + " failed");
         if (failed > 0) {
@@ -342,6 +343,94 @@ public final class HaUnitTest {
             check("unscrubbed LAN IP preserved in local logcat", tarText.contains("192.168.1.42"));
             check("deleteArchive removes spooled file", rec.deleteArchive(archives.get(0).getName()));
             checkEq("0 archives after delete", Integer.valueOf(0), Integer.valueOf(rec.countSpooledArchives()));
+        } finally {
+            deleteRec(tmp);
+        }
+    }
+
+    private static void testBinderClassResolverAndGen3Decoders() throws Exception {
+        File tmp = createTempDir("binder");
+        try {
+            File hcanJar = new File(tmp, "com.hkmc.ext.hcan.jar");
+            File infoOdex = new File(tmp, "com.infobank.odex");
+            writeUtf8(hcanJar, "stub");
+            writeUtf8(infoOdex, "odex");
+
+            String dexPath = BinderClassResolver.buildDexPath(new String[]{
+                hcanJar.getAbsolutePath(),
+                new File(tmp, "com.infobank.jar").getAbsolutePath(),
+                new File(tmp, "missing.jar").getAbsolutePath()
+            });
+            check("buildDexPath includes .jar file", dexPath.contains("com.hkmc.ext.hcan.jar"));
+            check("buildDexPath includes .jar with paired .odex", dexPath.contains("com.infobank.jar"));
+            check("buildDexPath excludes missing jar", !dexPath.contains("missing.jar"));
+            checkEq("buildDexPath falls back when none exist",
+                    BinderClassResolver.FALLBACK_DEX_PATH,
+                    BinderClassResolver.buildDexPath(new String[]{"/nonexistent/nope.jar"}));
+
+            // Compile a real external AIDL $Stub class outside the default classpath and load via fallback ClassLoader
+            final String syntheticStubName = "com.hkmc.telematics.hscan.tm_interface.ITM_HSCANService$Stub";
+            File extClassesDir = new File(tmp, "ext_classes");
+            File pkgDir = new File(extClassesDir, "com/hkmc/telematics/hscan/tm_interface");
+            pkgDir.mkdirs();
+            File stubSrc = new File(pkgDir, "ITM_HSCANService.java");
+            writeUtf8(stubSrc,
+                    "package com.hkmc.telematics.hscan.tm_interface;\n"
+                    + "public interface ITM_HSCANService {\n"
+                    + "    public static final class Stub {}\n"
+                    + "}\n");
+            javax.tools.JavaCompiler compiler = javax.tools.ToolProvider.getSystemJavaCompiler();
+            int crc = compiler.run(null, null, null, "-d", extClassesDir.getAbsolutePath(), stubSrc.getAbsolutePath());
+            checkEq("compiled synthetic ITM_HSCANService$Stub", Integer.valueOf(0), Integer.valueOf(crc));
+
+            boolean defaultMissing = false;
+            try {
+                Class.forName(syntheticStubName);
+            } catch (ClassNotFoundException expected) {
+                defaultMissing = true;
+            }
+            check("ITM_HSCANService$Stub is absent from default classpath", defaultMissing);
+
+            ClassLoader fallback = new java.net.URLClassLoader(
+                    new java.net.URL[]{extClassesDir.toURI().toURL()},
+                    HaUnitTest.class.getClassLoader());
+            Class<?> resolved = BinderClassResolver.resolveClass(syntheticStubName, fallback);
+            checkEq("resolveClass loads external Stub from fallback ClassLoader",
+                    syntheticStubName, resolved.getName());
+
+            boolean threw = false;
+            try {
+                BinderClassResolver.resolveClass("com.hkmc.nonexistent.Missing$Stub", fallback);
+            } catch (ClassNotFoundException expected) {
+                threw = true;
+            }
+            check("resolveClass rethrows when absent in both loaders", threw);
+
+            // GEN3 (260507 Ioniq 5) HEV & HSCAN signal decoders
+            checkEq("HEV 0x19 DISPLAY_SOC 155 -> 77.5%",
+                    Float.valueOf(77.5f),
+                    Float.valueOf(BinderClassResolver.decodeHevDisplaySoc(155, 0.0f)));
+            check("GEN3 unfilled HSCAN 0.0% does not clobber unknown HEV SoC",
+                    Float.isNaN(BinderClassResolver.decodeHevDisplaySoc(0, 0.0f)));
+            checkEq("HSCAN >0% used when HEV unavailable",
+                    Float.valueOf(64.0f),
+                    Float.valueOf(BinderClassResolver.decodeHevDisplaySoc(-1, 64.0f)));
+
+            checkEq("HEV 0x31 ENERGYMAP 27400 * 2Wh -> 54.8 kWh",
+                    Float.valueOf(54.8f),
+                    Float.valueOf(BinderClassResolver.decodeHevRemainingEnergyKwh(27400)));
+            check("HEV 0x31 0xFFFF sentinel rejected",
+                    Float.isNaN(BinderClassResolver.decodeHevRemainingEnergyKwh(0xFFFF)));
+
+            checkEq("Target SoC prefers valid HSCAN 80%",
+                    Integer.valueOf(80),
+                    Integer.valueOf(BinderClassResolver.decodeTargetSocPercent(80, 0)));
+            checkEq("Target SoC decodes HEV 0.5% steps (160 -> 80%)",
+                    Integer.valueOf(80),
+                    Integer.valueOf(BinderClassResolver.decodeTargetSocPercent(0, 160)));
+            checkEq("Target SoC decodes HEV 0.5% steps (180 -> 90%)",
+                    Integer.valueOf(90),
+                    Integer.valueOf(BinderClassResolver.decodeTargetSocPercent(-1, 180)));
         } finally {
             deleteRec(tmp);
         }
