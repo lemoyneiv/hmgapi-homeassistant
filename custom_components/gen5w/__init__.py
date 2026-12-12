@@ -37,7 +37,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     _async_register_services_once(hass)
 
     data_root = Path(hass.config.path("gen5w_data"))
-    coord = Gen5wVehicleCoordinator(hass, entry, data_root)
+    coord = Gen5wVehicleCoordinator(hass, entry, data_root, defer_io=True)
+    await coord.async_initialize()
     domain_data["coordinators"][entry.entry_id] = coord
 
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))

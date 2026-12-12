@@ -34,7 +34,7 @@ class Gen5wTargetSocNumber(Gen5wBaseEntity, NumberEntity):
     _attr_native_max_value = 100
     _attr_native_step = 10
     _attr_native_unit_of_measurement = PERCENTAGE
-    _attr_mode = NumberMode.SLIDER
+    _attr_mode = NumberMode.BOX
 
     def __init__(self, coordinator: Gen5wVehicleCoordinator, key: str, name: str, icon: str) -> None:
         super().__init__(coordinator, key, name)

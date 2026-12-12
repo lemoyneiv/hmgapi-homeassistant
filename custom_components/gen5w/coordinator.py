@@ -59,26 +59,44 @@ def parse_quick_actions_text(raw: str) -> list[dict[str, str]]:
 class Gen5wVehicleCoordinator:
     """Manages live state, persistent command queue, archive store, and entity callbacks for one car."""
 
-    def __init__(self, hass: Any, entry: Any, data_root: Path) -> None:
+    def __init__(self, hass: Any, entry: Any, data_root: Path, *, defer_io: bool = False) -> None:
         self.hass = hass
         self.entry = entry
         self.vehicle_id: str = entry.data[CONF_VEHICLE_ID]
         self.vehicle_name: str = entry.data[CONF_VEHICLE_NAME]
         self.scoped_token: str = entry.data[CONF_SCOPED_TOKEN]
-        self.store = Gen5wTelemetryStore(data_root, self.vehicle_id)
+        self.store = Gen5wTelemetryStore(data_root, self.vehicle_id, defer_io=defer_io)
 
         self._state_file = self.store.vehicle_dir / "latest_state.json"
         self._queue_file = self.store.vehicle_dir / "command_queue.json"
 
-        self.state: dict[str, Any] = self._load_json(self._state_file, {})
-        self.queued_commands: list[dict[str, Any]] = self._load_json(self._queue_file, [])
+        self.state: dict[str, Any] = {}
+        self.queued_commands: list[dict[str, Any]] = []
         self.online: bool = False
-        self.last_seen_ts: float = float(self.state.get("last_seen_ts") or 0.0)
+        self.last_seen_ts: float = 0.0
         self.last_command_result: dict[str, Any] = {}
         self.latest_github_release: dict[str, Any] | None = None
 
         self._active_ws: Any | None = None
         self._listeners: list[Callable[[], None]] = []
+
+        if not defer_io:
+            self._load_from_disk_sync()
+
+    def _load_from_disk_sync(self) -> None:
+        self.store.load_from_disk_sync()
+        loaded_state = self._load_json(self._state_file, {})
+        self.state = loaded_state if isinstance(loaded_state, dict) else {}
+        loaded_queue = self._load_json(self._queue_file, [])
+        self.queued_commands = loaded_queue if isinstance(loaded_queue, list) else []
+        self.last_seen_ts = float(self.state.get("last_seen_ts") or 0.0)
+
+    async def async_initialize(self) -> None:
+        """Load persisted state, command queue, and archive index on an executor thread."""
+        if self.hass is not None:
+            await self.hass.async_add_executor_job(self._load_from_disk_sync)
+        else:
+            self._load_from_disk_sync()
 
     @property
     def ha_url(self) -> str:

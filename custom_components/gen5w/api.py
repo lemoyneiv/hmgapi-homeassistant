@@ -218,10 +218,11 @@ class Gen5wAdminScrubbedExportView(HomeAssistantView):
         if coord is None:
             return web.json_response({"ok": False, "error": "unknown_vehicle"}, status=404)
 
-        paths = coord.store.list_archive_paths()
-        bundle = await hass.async_add_executor_job(
-            build_scrubbed_diagnostic_bundle, paths, coord.state, 10
-        )
+        def _build_sync() -> bytes:
+            paths = coord.store.list_archive_paths_sync()
+            return build_scrubbed_diagnostic_bundle(paths, coord.state, 10)
+
+        bundle = await hass.async_add_executor_job(_build_sync)
         fname = f"gen5w-scrubbed-{vehicle_id}-{int(time.time())}.tar.gz"
         return web.Response(
             body=bundle,

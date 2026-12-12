@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import inspect
 import logging
 from typing import Any
 
@@ -50,6 +51,55 @@ def bucket_hourly_statistics(stat_samples: list[dict[str, Any]]) -> dict[str, li
     return out
 
 
+def build_statistic_metadata(
+    meta_cls: Any,
+    mean_type_enum: Any | None,
+    *,
+    statistic_id: str,
+    name: str,
+    unit: str,
+    unit_class: str | None,
+    has_sum: bool = False,
+) -> Any:
+    """Construct StatisticMetaData compatibly across HA 2024.x through HA 2026.12+."""
+    kwargs: dict[str, Any] = {
+        "has_sum": has_sum,
+        "name": name,
+        "source": DOMAIN,
+        "statistic_id": statistic_id,
+        "unit_of_measurement": unit,
+    }
+
+    # Inspect supported keys/parameters (handles both TypedDict and dataclass/class forms)
+    accepted_keys: set[str] = set()
+    for attr in ("__required_keys__", "__optional_keys__", "__annotations__"):
+        val = getattr(meta_cls, attr, None)
+        if val:
+            accepted_keys.update(val.keys() if isinstance(val, dict) else val)
+    if not accepted_keys and callable(meta_cls):
+        try:
+            sig = inspect.signature(meta_cls)
+            if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+                accepted_keys.update(sig.parameters.keys())
+        except (TypeError, ValueError):
+            pass
+
+    if mean_type_enum is not None and (not accepted_keys or "mean_type" in accepted_keys):
+        # HA 2026.12+ schema: mean_type + unit_class required; legacy has_mean removed
+        kwargs["mean_type"] = mean_type_enum.ARITHMETIC
+        if not accepted_keys or "unit_class" in accepted_keys:
+            kwargs["unit_class"] = unit_class
+        if "has_mean" in accepted_keys and "mean_type" not in getattr(meta_cls, "__required_keys__", ()):
+            kwargs["has_mean"] = True
+    else:
+        # Legacy HA (< 2025.11) fallback
+        kwargs["has_mean"] = True
+        if "unit_class" in accepted_keys:
+            kwargs["unit_class"] = unit_class
+
+    return meta_cls(**kwargs)
+
+
 async def async_backfill_trip_statistics(
     hass: Any,
     vehicle_id: str,
@@ -70,34 +120,37 @@ async def async_backfill_trip_statistics(
         _LOGGER.debug("Recorder statistics API unavailable (%s); skipping backfill", err)
         return
 
+    mean_type_enum: Any | None = None
+    try:
+        from homeassistant.components.recorder.models import StatisticMeanType
+
+        mean_type_enum = StatisticMeanType
+    except Exception:
+        pass
+
     safe_vid = vehicle_id.replace("-", "_")
-    specs = {
-        "hv_soc": (f"{vehicle_name} HV Battery History", "%", True, False),
-        "soc_12v": (f"{vehicle_name} 12V Battery History", "%", True, False),
-        "pack_temp_c": (f"{vehicle_name} HV Pack Min Temp History", "°C", True, False),
+    # (label, unit_of_measurement, unit_class)
+    specs: dict[str, tuple[str, str, str | None]] = {
+        "hv_soc": (f"{vehicle_name} HV Battery History", "%", None),
+        "soc_12v": (f"{vehicle_name} 12V Battery History", "%", None),
+        "pack_temp_c": (f"{vehicle_name} HV Pack Min Temp History", "°C", "temperature"),
     }
 
-    for key, (label, unit, has_mean, has_sum) in specs.items():
+    for key, (label, unit, unit_class) in specs.items():
         points = bucketed.get(key)
         if not points:
             continue
         stat_id = f"{DOMAIN}:{safe_vid}_{key}"
-        meta_kwargs: dict[str, Any] = {
-            "has_mean": has_mean,
-            "has_sum": has_sum,
-            "name": label,
-            "source": DOMAIN,
-            "statistic_id": stat_id,
-            "unit_of_measurement": unit,
-        }
         try:
-            from homeassistant.components.recorder.models import StatisticMeanType
-
-            meta_kwargs["mean_type"] = StatisticMeanType.ARITHMETIC
-        except Exception:
-            pass
-        try:
-            metadata = StatisticMetaData(**meta_kwargs)
+            metadata = build_statistic_metadata(
+                StatisticMetaData,
+                mean_type_enum,
+                statistic_id=stat_id,
+                name=label,
+                unit=unit,
+                unit_class=unit_class,
+                has_sum=False,
+            )
             stat_data = [
                 StatisticData(
                     start=pt["start"],

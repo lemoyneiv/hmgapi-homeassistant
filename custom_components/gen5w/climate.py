@@ -55,8 +55,13 @@ class Gen5wCabinClimateEntity(Gen5wBaseEntity, ClimateEntity):
 
     @property
     def current_temperature(self) -> float | None:
-        val = self.vehicle_data.get("outside_temp_c")
+        val = self.vehicle_data.get("cabin_temp_c")
         return float(val) if isinstance(val, (int, float)) else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        out_c = self.vehicle_data.get("outside_temp_c")
+        return {"outside_temp_c": out_c} if isinstance(out_c, (int, float)) else None
 
     @property
     def target_temperature(self) -> float:

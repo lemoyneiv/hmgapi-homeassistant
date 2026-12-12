@@ -407,6 +407,145 @@ class Gen5wIntegrationTest(unittest.TestCase):
 
         asyncio.run(_adb_scenario())
 
+    def test_ha_2026_12_statistic_metadata_and_legacy_fallback(self) -> None:
+        class _FakeMeanType:
+            ARITHMETIC = "arithmetic"
+
+        # Strict HA 2026.12+ StatisticMetaData simulator: requires mean_type & unit_class, rejects has_mean
+        class _StrictHa202612Meta(dict):
+            __required_keys__ = frozenset(
+                {"has_sum", "mean_type", "name", "source", "statistic_id", "unit_class", "unit_of_measurement"}
+            )
+            __optional_keys__ = frozenset()
+
+            def __init__(self, **kwargs):
+                if "has_mean" in kwargs:
+                    raise TypeError("StatisticMetaData no longer accepts has_mean in HA 2026.12.0")
+                missing = self.__required_keys__ - set(kwargs.keys())
+                if missing:
+                    raise TypeError(f"Missing required keys: {missing}")
+                super().__init__(**kwargs)
+
+        pct_meta = statistics.build_statistic_metadata(
+            _StrictHa202612Meta,
+            _FakeMeanType,
+            statistic_id="gen5w:ioniq5_hv_soc",
+            name="Ioniq 5 HV Battery History",
+            unit="%",
+            unit_class=None,
+            has_sum=False,
+        )
+        self.assertEqual(pct_meta["mean_type"], "arithmetic")
+        self.assertIsNone(pct_meta["unit_class"])
+        self.assertNotIn("has_mean", pct_meta)
+
+        temp_meta = statistics.build_statistic_metadata(
+            _StrictHa202612Meta,
+            _FakeMeanType,
+            statistic_id="gen5w:ioniq5_pack_temp_c",
+            name="Ioniq 5 HV Pack Min Temp History",
+            unit="°C",
+            unit_class="temperature",
+            has_sum=False,
+        )
+        self.assertEqual(temp_meta["mean_type"], "arithmetic")
+        self.assertEqual(temp_meta["unit_class"], "temperature")
+        self.assertNotIn("has_mean", temp_meta)
+
+        # Legacy HA (< 2025.11) simulator where StatisticMeanType does not exist
+        class _LegacyHaMeta(dict):
+            __required_keys__ = frozenset(
+                {"has_mean", "has_sum", "name", "source", "statistic_id", "unit_of_measurement"}
+            )
+
+            def __init__(self, **kwargs):
+                if "mean_type" in kwargs:
+                    raise TypeError("Legacy StatisticMetaData does not accept mean_type")
+                super().__init__(**kwargs)
+
+        legacy_meta = statistics.build_statistic_metadata(
+            _LegacyHaMeta,
+            None,
+            statistic_id="gen5w:ioniq5_hv_soc",
+            name="Ioniq 5 HV Battery History",
+            unit="%",
+            unit_class=None,
+            has_sum=False,
+        )
+        self.assertTrue(legacy_meta["has_mean"])
+        self.assertNotIn("mean_type", legacy_meta)
+
+    def test_store_disk_retention_prunes_evicted_archives_orphans_and_empty_dirs(self) -> None:
+        archive = _make_sample_drive_tar_gz()
+        with tempfile.TemporaryDirectory() as tmp:
+            st = store.Gen5wTelemetryStore(Path(tmp), "ioniq5-prune", max_sessions=3)
+            # Ingest 5 sessions across 5 distinct day folders
+            for day_idx in range(1, 6):
+                fname = f"2026-12-0{day_idx}__neev__gen5w-drive-0{day_idx}0000.tar.gz"
+                st.ingest_archive(fname, "drive", archive)
+
+            # Plant an unreferenced orphan archive on disk
+            orphan_dir = st.archives_dir / "2026-11-30"
+            orphan_dir.mkdir(parents=True, exist_ok=True)
+            orphan_file = orphan_dir / "2026-11-30__neev__orphan.tar.gz"
+            orphan_file.write_bytes(archive)
+            st._prune_retention_and_orphans()
+
+            sessions = st.list_sessions(limit=10)
+            self.assertEqual(len(sessions), 3)
+            disk_files = sorted(p.name for p in st.archives_dir.rglob("*.tar.gz"))
+            self.assertEqual(len(disk_files), 3)
+            self.assertFalse((st.archives_dir / "2026-12-01").exists())
+            self.assertFalse((st.archives_dir / "2026-12-02").exists())
+            self.assertFalse(orphan_file.exists())
+            self.assertFalse(orphan_dir.exists())
+
+            # Byte-budget cap also evicts oldest .tar.gz files down to budget
+            st_bytes = store.Gen5wTelemetryStore(
+                Path(tmp), "ioniq5-bytes", max_sessions=50, max_total_bytes=len(archive) * 2
+            )
+            for idx in range(1, 5):
+                st_bytes.ingest_archive(f"2026-12-1{idx}__neev__gen5w-drive-0{idx}.tar.gz", "drive", archive)
+            self.assertEqual(len(st_bytes.list_sessions(limit=50)), 2)
+            self.assertEqual(len(list(st_bytes.archives_dir.rglob("*.tar.gz"))), 2)
+
+    def test_deferred_startup_io_and_panel_ux_guards(self) -> None:
+        async def _deferred_scenario() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                hass = _FakeHass()
+                entry = _FakeEntry(
+                    {
+                        CONF_VEHICLE_ID: "ev-white",
+                        CONF_VEHICLE_NAME: "White Ioniq 5",
+                        CONF_HA_URL: "https://ha.home.example.com",
+                        CONF_SCOPED_TOKEN: "gha1_whitetoken123",
+                    }
+                )
+                coord = coordinator.Gen5wVehicleCoordinator(hass, entry, Path(tmp), defer_io=True)
+                # Zero filesystem creation during synchronous __init__ on event loop!
+                self.assertFalse(coord.store.vehicle_dir.exists())
+                await coord.async_initialize()
+                self.assertTrue(coord.store.archives_dir.is_dir())
+
+        asyncio.run(_deferred_scenario())
+
+        # Verify UX & entity review items directly
+        number_src = (REPO_ROOT / "custom_components" / "gen5w" / "number.py").read_text(encoding="utf-8")
+        self.assertIn("NumberMode.BOX", number_src)
+        self.assertNotIn("NumberMode.SLIDER", number_src)
+
+        climate_src = (REPO_ROOT / "custom_components" / "gen5w" / "climate.py").read_text(encoding="utf-8")
+        self.assertIn('"cabin_temp_c"', climate_src)
+        self.assertIn("extra_state_attributes", climate_src)
+
+        panel_js = (REPO_ROOT / "custom_components" / "gen5w" / "panel" / "gen5w-panel.js").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("data-vid=", panel_js)
+        self.assertIn("_selectVehicle(", panel_js)
+        self.assertIn("_useImperialLength()", panel_js)
+        self.assertIn("_useFahrenheit()", panel_js)
+
 
 if __name__ == "__main__":
     unittest.main()

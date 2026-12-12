@@ -1,6 +1,6 @@
 /**
  * Built-in Home Assistant Sidebar Panel (<gen5w-garage-panel>) for Hyundai / Kia / Genesis Gen5W.
- * Zero external CDN dependencies — 100% local vector 1 Hz charts, GPS route maps, log viewer & Wireless ADB OTA.
+ * Multi-vehicle switcher, HA US/Metric unit auto-detection, 1 Hz charts, GPS route map, log viewer & Wireless ADB OTA.
  */
 class Gen5wGaragePanel extends HTMLElement {
   constructor() {
@@ -8,13 +8,28 @@ class Gen5wGaragePanel extends HTMLElement {
     this.attachShadow({ mode: "open" });
     this._hass = null;
     this._vehicles = [];
-    this._selectedVid = "";
+    this._selectedVid = this._readSaved("gen5w_selected_vid", "");
+    this._unitOverride = this._readSaved("gen5w_unit_override", "auto"); // "auto" | "us" | "metric"
     this._selectedSessionId = "";
     this._sessionDetail = null;
     this._logFilter = "";
     this._adbOutput = "";
     this._busy = false;
     this._initialized = false;
+  }
+
+  _readSaved(key, fallback) {
+    try {
+      return window.localStorage.getItem(key) || fallback;
+    } catch (_) {
+      return fallback;
+    }
+  }
+
+  _writeSaved(key, val) {
+    try {
+      window.localStorage.setItem(key, val);
+    } catch (_) {}
   }
 
   set hass(hass) {
@@ -24,6 +39,47 @@ class Gen5wGaragePanel extends HTMLElement {
       this._renderShell();
       this._loadVehicles();
     }
+  }
+
+  _useImperialLength() {
+    if (this._unitOverride === "us") return true;
+    if (this._unitOverride === "metric") return false;
+    const us = (this._hass && this._hass.config && this._hass.config.unit_system) || {};
+    return us.length === "mi";
+  }
+
+  _useFahrenheit() {
+    if (this._unitOverride === "us") return true;
+    if (this._unitOverride === "metric") return false;
+    const us = (this._hass && this._hass.config && this._hass.config.unit_system) || {};
+    return us.temperature === "°F" || us.temperature === "F";
+  }
+
+  _fmtDistFromKm(km, digits = 1) {
+    if (km === undefined || km === null || Number.isNaN(Number(km))) return "—";
+    const n = Number(km);
+    if (this._useImperialLength()) {
+      return `${(n * 0.621371192).toFixed(digits)} mi`;
+    }
+    return `${n.toFixed(digits)} km`;
+  }
+
+  _fmtTempFromC(c, digits = 1) {
+    if (c === undefined || c === null || Number.isNaN(Number(c))) return "—";
+    const n = Number(c);
+    if (this._useFahrenheit()) {
+      return `${((n * 9) / 5 + 32).toFixed(digits)} °F`;
+    }
+    return `${n.toFixed(digits)} °C`;
+  }
+
+  _fmtSpeedFromKmh(kmh, digits = 1) {
+    if (kmh === undefined || kmh === null || Number.isNaN(Number(kmh))) return "0";
+    const n = Number(kmh);
+    if (this._useImperialLength()) {
+      return `${(n * 0.621371192).toFixed(digits)} mph`;
+    }
+    return `${n.toFixed(digits)} km/h`;
   }
 
   async _apiFetch(path, options = {}) {
@@ -39,13 +95,23 @@ class Gen5wGaragePanel extends HTMLElement {
       const data = await res.json();
       if (data && data.ok) {
         this._vehicles = data.vehicles || [];
-        if (!this._selectedVid && this._vehicles.length > 0) {
+        if (
+          this._vehicles.length > 0 &&
+          (!this._selectedVid || !this._vehicles.some((v) => v.vehicle_id === this._selectedVid))
+        ) {
           this._selectedVid = this._vehicles[0].vehicle_id;
+          this._writeSaved("gen5w_selected_vid", this._selectedVid);
         }
         const cur = this._currentVehicle();
-        if (cur && cur.sessions && cur.sessions.length > 0 && !this._selectedSessionId) {
-          this._selectedSessionId = cur.sessions[0].id;
-          await this._loadSessionDetail(cur.vehicle_id, this._selectedSessionId, false);
+        if (cur && cur.sessions && cur.sessions.length > 0) {
+          const validSid = cur.sessions.some((s) => s.id === this._selectedSessionId);
+          if (!this._selectedSessionId || !validSid) {
+            this._selectedSessionId = cur.sessions[0].id;
+            await this._loadSessionDetail(cur.vehicle_id, this._selectedSessionId, false);
+          }
+        } else {
+          this._selectedSessionId = "";
+          this._sessionDetail = null;
         }
         this._updateView();
       }
@@ -53,6 +119,21 @@ class Gen5wGaragePanel extends HTMLElement {
       this._adbOutput = "Error loading Gen5W vehicles: " + err;
       this._updateView();
     }
+  }
+
+  async _selectVehicle(vid) {
+    if (!vid || vid === this._selectedVid) return;
+    this._selectedVid = vid;
+    this._writeSaved("gen5w_selected_vid", vid);
+    this._selectedSessionId = "";
+    this._sessionDetail = null;
+    this._adbOutput = "";
+    const cur = this._currentVehicle();
+    if (cur && cur.sessions && cur.sessions.length > 0) {
+      this._selectedSessionId = cur.sessions[0].id;
+      await this._loadSessionDetail(cur.vehicle_id, this._selectedSessionId, false);
+    }
+    this._updateView();
   }
 
   async _loadSessionDetail(vid, sid, rerender = true) {
@@ -166,6 +247,13 @@ class Gen5wGaragePanel extends HTMLElement {
     return this._vehicles.find((x) => x.vehicle_id === this._selectedVid) || this._vehicles[0] || null;
   }
 
+  _cycleUnits() {
+    const next = this._unitOverride === "auto" ? "us" : this._unitOverride === "us" ? "metric" : "auto";
+    this._unitOverride = next;
+    this._writeSaved("gen5w_unit_override", next);
+    this._updateView();
+  }
+
   _renderShell() {
     this.shadowRoot.innerHTML = `
       <style>
@@ -178,6 +266,35 @@ class Gen5wGaragePanel extends HTMLElement {
           padding: 20px 24px 48px;
           box-sizing: border-box;
         }
+        .vehicle-bar {
+          display: flex;
+          flex-wrap: wrap;
+          align-items: center;
+          gap: 8px;
+          margin-bottom: 14px;
+          padding-bottom: 12px;
+          border-bottom: 1px solid rgba(148,163,184,0.16);
+        }
+        .veh-tab {
+          background: #131c27;
+          color: #cbd5e1;
+          border: 1px solid rgba(148,163,184,0.25);
+          border-radius: 999px;
+          padding: 7px 15px;
+          font-size: 13px;
+          font-weight: 600;
+          cursor: pointer;
+          display: inline-flex;
+          align-items: center;
+          gap: 7px;
+        }
+        .veh-tab.active {
+          background: rgba(2,132,199,0.24);
+          border-color: #38bdf8;
+          color: #fff;
+        }
+        .dot-on { color: #4ade80; }
+        .dot-off { color: #64748b; }
         .topbar {
           display: flex;
           flex-wrap: wrap;
@@ -223,7 +340,7 @@ class Gen5wGaragePanel extends HTMLElement {
         .kpi-label { font-size: 12px; color: var(--secondary-text-color, #94a3b8); }
         .kpi-val { font-size: 22px; font-weight: 700; margin-top: 4px; }
         .btn-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
-        button, .file-label {
+        button, .file-label, select {
           background: #1a2636;
           color: #f1f5f9;
           border: 1px solid rgba(56,189,248,0.35);
@@ -300,8 +417,41 @@ class Gen5wGaragePanel extends HTMLElement {
     const fmt = (val, suf = "") => (val !== undefined && val !== null ? `${val}${suf}` : "—");
     const sessions = v.sessions || [];
     const det = this._sessionDetail;
+    const isImp = this._useImperialLength();
+    const isF = this._useFahrenheit();
+    const unitBadge =
+      this._unitOverride === "auto"
+        ? `Units: HA (${isImp ? "mi" : "km"} / ${isF ? "°F" : "°C"})`
+        : `Units: ${isImp ? "US (mi / °F)" : "Metric (km / °C)"}`;
+
+    const climateLabelNormal = isF ? "Start Climate (71°F)" : "Start Climate (21.5°C)";
+    const climateLabelDefrost = isF ? "Climate + Defrost (73°F)" : "Climate + Defrost (23.0°C)";
+
+    const switcherHtml =
+      this._vehicles.length > 1
+        ? `
+      <div class="vehicle-bar">
+        <span style="font-size:12px;color:#94a3b8;font-weight:600;margin-right:4px;">VEHICLES (${this._vehicles.length}):</span>
+        ${this._vehicles
+          .map(
+            (item) => `
+          <button class="veh-tab ${item.vehicle_id === v.vehicle_id ? "active" : ""}" data-vid="${this._esc(item.vehicle_id)}">
+            <span class="${item.online ? "dot-on" : "dot-off"}">●</span>
+            ${this._esc(item.vehicle_name)}
+            ${
+              item.state && item.state.vehicle && item.state.vehicle.hv_soc != null
+                ? `<span style="opacity:0.75;font-weight:500;">${item.state.vehicle.hv_soc}%</span>`
+                : ""
+            }
+          </button>`
+          )
+          .join("")}
+      </div>`
+        : "";
 
     root.innerHTML = `
+      ${switcherHtml}
+
       <div class="topbar">
         <div class="title-group">
           <h1>${this._esc(v.vehicle_name)} — Gen5W Garage & Telemetry</h1>
@@ -312,10 +462,11 @@ class Gen5wGaragePanel extends HTMLElement {
             Queued Wake Jobs: ${v.queued_commands ? v.queued_commands.length : 0}
           </div>
         </div>
-        <div style="display:flex;gap:8px;align-items:center;">
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
           <span class="pill ${v.online ? "online" : "offline"}">
             ${v.online ? "● Connected on Home Wi-Fi" : "○ Asleep / Away (Commands Queue for Wake)"}
           </span>
+          <button id="btn-units" title="Toggle US / Metric / HA default units">${this._esc(unitBadge)}</button>
           <button id="btn-refresh">Refresh</button>
           <button id="btn-scrub" class="primary">Download Scrubbed Bundle</button>
         </div>
@@ -325,15 +476,15 @@ class Gen5wGaragePanel extends HTMLElement {
         <div class="card"><div class="kpi-label">HV Battery</div><div class="kpi-val">${fmt(veh.hv_soc, "%")}</div></div>
         <div class="card"><div class="kpi-label">12V Auxiliary</div><div class="kpi-val">${fmt(veh.soc_12v, "%")}</div></div>
         <div class="card"><div class="kpi-label">BMS Energy / SOH</div><div class="kpi-val">${fmt(veh.hv_energy_kwh, " kWh")} <span style="font-size:13px;color:#94a3b8;">(${fmt(veh.hv_soh, "%")})</span></div></div>
-        <div class="card"><div class="kpi-label">HV Pack Min Temp</div><div class="kpi-val">${fmt(veh.hv_pack_temp_min_c, " °C")}</div></div>
-        <div class="card"><div class="kpi-label">Est. Range</div><div class="kpi-val">${fmt(veh.dte_km, " km")}</div></div>
-        <div class="card"><div class="kpi-label">Odometer</div><div class="kpi-val">${fmt(veh.odometer, " km")}</div></div>
+        <div class="card"><div class="kpi-label">HV Pack Min Temp</div><div class="kpi-val">${this._fmtTempFromC(veh.hv_pack_temp_min_c, 1)}</div></div>
+        <div class="card"><div class="kpi-label">Est. Range</div><div class="kpi-val">${this._fmtDistFromKm(veh.dte_km, 0)}</div></div>
+        <div class="card"><div class="kpi-label">Odometer</div><div class="kpi-val">${this._fmtDistFromKm(veh.odometer, 1)}</div></div>
       </div>
 
       <div class="btn-row">
         <button data-cmd="lock">Lock Doors</button>
-        <button data-cmd="climate_start" data-params='{"temp_c":21.5,"defrost":false}'>Start Climate (21.5°C)</button>
-        <button data-cmd="climate_start" data-params='{"temp_c":23.0,"defrost":true}'>Climate + Defrost</button>
+        <button data-cmd="climate_start" data-params='{"temp_c":21.5,"defrost":false}'>${climateLabelNormal}</button>
+        <button data-cmd="climate_start" data-params='{"temp_c":23.0,"defrost":true}'>${climateLabelDefrost}</button>
         <button data-cmd="climate_stop">Stop Climate</button>
         <button data-cmd="wheel_heat" data-params='{"on":true}'>Wheel Heat On</button>
         <button data-cmd="sync_now">Flush & Sync Logs</button>
@@ -349,21 +500,29 @@ class Gen5wGaragePanel extends HTMLElement {
               sessions.length === 0
                 ? `<div style="color:#94a3b8;font-size:13px;">No telemetry archives uploaded yet. Archives drain automatically within seconds of connecting to Home Wi-Fi.</div>`
                 : sessions
-                    .map(
-                      (s) => `
+                    .map((s) => {
+                      const distLabel = s.distance_km
+                        ? this._fmtDistFromKm(s.distance_km, 1)
+                        : `${Math.round((s.duration_sec || 0) / 60)}m`;
+                      const effLabel = s.mi_per_kwh
+                        ? isImp
+                          ? `${s.mi_per_kwh} mi/kWh • `
+                          : `${(s.mi_per_kwh / 0.621371192).toFixed(2)} km/kWh • `
+                        : "";
+                      return `
                 <div class="session-item ${s.id === this._selectedSessionId ? "active" : ""}" data-sid="${this._esc(s.id)}">
                   <div style="display:flex;justify-content:space-between;font-weight:600;font-size:13px;">
                     <span>${this._esc((s.kind || "session").toUpperCase())} • ${new Date(s.started_ms || s.ingested_at * 1000).toLocaleString()}</span>
-                    <span>${s.distance_mi ? s.distance_mi + " mi" : Math.round((s.duration_sec || 0) / 60) + "m"}</span>
+                    <span>${distLabel}</span>
                   </div>
                   <div style="font-size:12px;color:#94a3b8;margin-top:4px;">
-                    ${s.mi_per_kwh ? `${s.mi_per_kwh} mi/kWh • ` : ""}
+                    ${effLabel}
                     ${s.hv_soc_start != null ? `SoC ${s.hv_soc_start}%→${s.hv_soc_end}% • ` : ""}
                     ${s.min_12v_soc != null ? `12V ${s.min_12v_soc}% • ` : ""}
                     ${s.crash_count ? `<span style="color:#f87171;">${s.crash_count} crash</span>` : `${s.logcat_lines || 0} log lines`}
                   </div>
-                </div>`
-                    )
+                </div>`;
+                    })
                     .join("")
             }
           </div>
@@ -395,6 +554,10 @@ class Gen5wGaragePanel extends HTMLElement {
       </div>
     `;
 
+    this.shadowRoot.querySelectorAll("[data-vid]").forEach((tab) => {
+      tab.onclick = () => this._selectVehicle(tab.dataset.vid);
+    });
+    this.shadowRoot.getElementById("btn-units").onclick = () => this._cycleUnits();
     this.shadowRoot.getElementById("btn-refresh").onclick = () => this._loadVehicles();
     this.shadowRoot.getElementById("btn-scrub").onclick = () => this._downloadScrubbedBundle();
     this.shadowRoot.getElementById("btn-adb-bootstrap").onclick = () =>
@@ -434,25 +597,34 @@ class Gen5wGaragePanel extends HTMLElement {
     const rec = det.record || {};
     const series = det.series || [];
     const gps = det.gps_track || [];
-    const spdPts = series.filter((p) => p.spd !== undefined);
+    const isImp = this._useImperialLength();
+    const spdScale = isImp ? 0.621371192 : 1.0;
+    const spdUnit = isImp ? "mph" : "km/h";
+    const spdPts = series
+      .filter((p) => p.spd !== undefined)
+      .map((p) => ({ spd: Number(p.spd) * spdScale }));
     const socPts = series.filter((p) => p.soc !== undefined);
     const s12Pts = series.filter((p) => p.s12 !== undefined);
+    const effStr = rec.mi_per_kwh
+      ? isImp
+        ? ` • ${rec.mi_per_kwh} mi/kWh`
+        : ` • ${(rec.mi_per_kwh / 0.621371192).toFixed(2)} km/kWh`
+      : "";
 
     return `
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
         <div>
           <span style="font-weight:700;font-size:16px;">${this._esc(rec.filename || rec.id)}</span>
           <span style="color:#94a3b8;font-size:13px;margin-left:8px;">
-            ${rec.distance_mi || 0} mi (${rec.distance_km || 0} km) • Max ${det.max_speed_kmh || 0} km/h
-            ${rec.mi_per_kwh ? ` • ${rec.mi_per_kwh} mi/kWh` : ""}
+            ${this._fmtDistFromKm(rec.distance_km || 0, 2)} • Max ${this._fmtSpeedFromKmh(det.max_speed_kmh || 0, 1)}${effStr}
           </span>
         </div>
       </div>
 
       <div class="chart-grid">
         <div>
-          <div class="kpi-label" style="margin-bottom:4px;">Speed (km/h) — 1 Hz Dynamics</div>
-          ${this._renderLineSvg(spdPts, "spd", "#38bdf8", "km/h")}
+          <div class="kpi-label" style="margin-bottom:4px;">Speed (${spdUnit}) — 1 Hz Dynamics</div>
+          ${this._renderLineSvg(spdPts, "spd", "#38bdf8", spdUnit)}
         </div>
         <div>
           <div class="kpi-label" style="margin-bottom:4px;">HV Battery SoC (%) & 12V Aux (%)</div>

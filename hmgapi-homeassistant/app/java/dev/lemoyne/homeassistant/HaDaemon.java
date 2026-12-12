@@ -47,7 +47,7 @@ import java.util.TimeZone;
 public final class HaDaemon {
 
     public static final String TAG = "HmgHa";
-    public static final String VERSION = "0.1.0";
+    public static final String VERSION = "0.1.1";
     public static final int LOOPBACK_PORT = 45821;
 
     public static final File DATA_DIR = new File("/data/hmgapi/mods-data/hmgapi-homeassistant");
@@ -740,6 +740,20 @@ public final class HaDaemon {
         vals.put("getStandardModeCharge", invokeInt(hs, "getStandardModeCharge", -99));
         vals.put("getFastModeCharge", invokeInt(hs, "getFastModeCharge", -99));
         vals.put("remainChargeTime", invokeLong(hs, "remainChargeTime", -99L));
+        try {
+            Object vcu8 = hs.getClass().getMethod("getAirconVCU8Info", int.class).invoke(hs, Integer.valueOf(0));
+            if (vcu8 != null) {
+                JSONObject vcuJson = new JSONObject();
+                java.lang.reflect.Field[] fields = vcu8.getClass().getDeclaredFields();
+                for (int i = 0; i < fields.length; i++) {
+                    java.lang.reflect.Field f = fields[i];
+                    f.setAccessible(true);
+                    Object fv = f.get(vcu8);
+                    vcuJson.put(f.getName(), fv != null ? fv : JSONObject.NULL);
+                }
+                vals.put("getAirconVCU8Info_0", vcuJson);
+            }
+        } catch (Throwable ignored) {}
         out.put("readings", vals);
         return out;
     }

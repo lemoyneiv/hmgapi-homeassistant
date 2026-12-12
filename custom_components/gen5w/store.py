@@ -1,4 +1,4 @@
-"""Local telemetry archive store, trip indexer, and time-series parser for Gen5W."""
+"""Local telemetry archive store, disk-bounded retention pruner, and trip parser for Gen5W."""
 
 from __future__ import annotations
 
@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Any
 
 KM_TO_MI = 0.621371192
+DEFAULT_MAX_SESSIONS = 400
+DEFAULT_MAX_TOTAL_BYTES = 256 * 1024 * 1024  # 256 MB per vehicle cap
 
 
 def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -23,14 +25,31 @@ def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
 
 
 class Gen5wTelemetryStore:
-    """Stores raw .tar.gz archives under /config/gen5w_data/<vehicle_id>/ and indexes trips & logs."""
+    """Stores raw .tar.gz archives under /config/gen5w_data/<vehicle_id>/ with bounded disk retention."""
 
-    def __init__(self, base_dir: Path, vehicle_id: str) -> None:
+    def __init__(
+        self,
+        base_dir: Path,
+        vehicle_id: str,
+        *,
+        max_sessions: int = DEFAULT_MAX_SESSIONS,
+        max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES,
+        defer_io: bool = False,
+    ) -> None:
         self.vehicle_dir = base_dir / vehicle_id
         self.archives_dir = self.vehicle_dir / "archives"
         self.index_path = self.vehicle_dir / "index.json"
+        self.max_sessions = max(1, int(max_sessions))
+        self.max_total_bytes = max(1024, int(max_total_bytes))
+        self._index: list[dict[str, Any]] = []
+        if not defer_io:
+            self.load_from_disk_sync()
+
+    def load_from_disk_sync(self) -> None:
+        """Initialize directories and load index off the asyncio event loop."""
         self.archives_dir.mkdir(parents=True, exist_ok=True)
-        self._index: list[dict[str, Any]] = self._load_index()
+        self._index = self._load_index()
+        self._prune_retention_and_orphans()
 
     def _load_index(self) -> list[dict[str, Any]]:
         if not self.index_path.is_file():
@@ -42,12 +61,64 @@ class Gen5wTelemetryStore:
             return []
 
     def _save_index(self) -> None:
+        self.vehicle_dir.mkdir(parents=True, exist_ok=True)
         tmp = self.index_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self._index[-400:], indent=2), encoding="utf-8")
+        tmp.write_text(json.dumps(self._index, indent=2), encoding="utf-8")
         tmp.replace(self.index_path)
 
+    def _prune_retention_and_orphans(self) -> None:
+        """Evict oldest sessions exceeding count or byte limits and delete their .tar.gz files from disk."""
+        changed = False
+        while len(self._index) > self.max_sessions:
+            evicted = self._index.pop(0)
+            self._unlink_record_archive(evicted)
+            changed = True
+
+        total_bytes = sum(int(r.get("archive_bytes") or 0) for r in self._index)
+        while len(self._index) > 1 and total_bytes > self.max_total_bytes:
+            evicted = self._index.pop(0)
+            total_bytes -= int(evicted.get("archive_bytes") or 0)
+            self._unlink_record_archive(evicted)
+            changed = True
+
+        # Sweep any unreferenced .tar.gz files and empty YYYY-MM-DD folders
+        referenced_rel = {str(r.get("rel_path") or "") for r in self._index if r.get("rel_path")}
+        if self.archives_dir.is_dir():
+            for day_dir in list(self.archives_dir.iterdir()):
+                if not day_dir.is_dir():
+                    continue
+                for arc in list(day_dir.glob("*.tar.gz")):
+                    rel = f"{day_dir.name}/{arc.name}"
+                    if rel not in referenced_rel:
+                        try:
+                            arc.unlink()
+                        except OSError:
+                            pass
+                try:
+                    if not any(day_dir.iterdir()):
+                        day_dir.rmdir()
+                except OSError:
+                    pass
+
+        if changed:
+            self._save_index()
+
+    def _unlink_record_archive(self, record: dict[str, Any]) -> None:
+        rel = str(record.get("rel_path") or "")
+        if not rel:
+            return
+        target = self.archives_dir / rel
+        try:
+            if target.is_file():
+                target.unlink()
+            parent = target.parent
+            if parent != self.archives_dir and parent.is_dir() and not any(parent.iterdir()):
+                parent.rmdir()
+        except OSError:
+            pass
+
     def ingest_archive(self, filename: str, kind: str, tar_gz_bytes: bytes) -> dict[str, Any]:
-        """Persist a telemetry .tar.gz archive, parse trip/log summary, and extract statistics points."""
+        """Persist a telemetry .tar.gz archive, enforce disk retention, and parse summary & statistics."""
         safe_name = "".join(c for c in filename if c.isalnum() or c in "._-") or f"gen5w-{int(time.time())}.tar.gz"
         if not safe_name.endswith(".tar.gz"):
             safe_name += ".tar.gz"
@@ -71,6 +142,7 @@ class Gen5wTelemetryStore:
             "id": seg_id,
             "filename": safe_name,
             "rel_path": f"{day_folder}/{safe_name}",
+            "archive_bytes": len(tar_gz_bytes),
             "kind": eff_kind,
             "ingested_at": int(time.time()),
             "started_ms": parsed["started_ms"],
@@ -93,6 +165,7 @@ class Gen5wTelemetryStore:
         self._index = [r for r in self._index if r.get("filename") != safe_name]
         self._index.append(record)
         self._index.sort(key=lambda r: (r.get("started_ms") or 0, r.get("ingested_at") or 0))
+        self._prune_retention_and_orphans()
         self._save_index()
 
         return {
@@ -111,7 +184,7 @@ class Gen5wTelemetryStore:
         drives = [r for r in self._index if r.get("kind") == "drive" and (r.get("distance_km") or 0) >= 0]
         return drives[-1] if drives else None
 
-    def list_archive_paths(self) -> list[Path]:
+    def list_archive_paths_sync(self) -> list[Path]:
         paths: list[Path] = []
         for rec in self._index:
             rel = rec.get("rel_path")
@@ -300,7 +373,6 @@ def parse_telemetry_archive(tar_gz_bytes: bytes, include_full_logs: bool = False
     if len(kwhs) >= 2 and kwhs[0] > kwhs[-1]:
         energy_used_kwh = round(kwhs[0] - kwhs[-1], 3)
     elif hv_soc_start is not None and hv_soc_end is not None and hv_soc_start > hv_soc_end:
-        # Fallback estimate using ~74 kWh usable E-GMP pack when raw kWh counter absent
         energy_used_kwh = round(((hv_soc_start - hv_soc_end) / 100.0) * 74.0, 3)
 
     distance_mi = distance_km * KM_TO_MI
