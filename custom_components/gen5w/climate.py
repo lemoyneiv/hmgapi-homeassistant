@@ -94,16 +94,19 @@ class Gen5wCabinClimateEntity(Gen5wBaseEntity, ClimateEntity):
         temp = kwargs.get(ATTR_TEMPERATURE)
         if isinstance(temp, (int, float)):
             self._target_temp_c = max(17.0, min(27.0, float(temp)))
-        await self.coordinator.async_send_or_queue_command(
-            "climate_start",
-            {
-                "temp_c": self._target_temp_c,
-                "defrost": self._preset == PRESET_DEFROST,
-            },
-        )
+        self.async_write_ha_state()
+        if self.hvac_mode != HVACMode.OFF:
+            await self.coordinator.async_send_or_queue_command(
+                "climate_start",
+                {
+                    "temp_c": self._target_temp_c,
+                    "defrost": self._preset == PRESET_DEFROST,
+                },
+            )
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
         self._preset = PRESET_DEFROST if preset_mode == PRESET_DEFROST else PRESET_COMFORT
+        self.async_write_ha_state()
         if self.hvac_mode != HVACMode.OFF:
             await self.coordinator.async_send_or_queue_command(
                 "climate_start",
