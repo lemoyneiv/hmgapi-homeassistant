@@ -136,7 +136,12 @@ class Gen5wTelemetryStore:
 
         parsed = parse_telemetry_archive(tar_gz_bytes)
         seg_id = parsed["summary"].get("segmentId") or safe_name.replace(".tar.gz", "")
-        eff_kind = parsed["summary"].get("kind") or kind or "telemetry"
+        raw_kind = parsed["summary"].get("kind") or kind or "telemetry"
+        eff_kind = (
+            "charge"
+            if raw_kind == "park" and parsed.get("is_charge_session")
+            else raw_kind
+        )
 
         record: dict[str, Any] = {
             "id": seg_id,
@@ -154,9 +159,12 @@ class Gen5wTelemetryStore:
             "hv_soc_start": parsed["hv_soc_start"],
             "hv_soc_end": parsed["hv_soc_end"],
             "energy_used_kwh": parsed["energy_used_kwh"],
+            "energy_added_kwh": parsed["energy_added_kwh"],
+            "max_charge_kw": parsed["max_charge_kw"],
             "mi_per_kwh": parsed["mi_per_kwh"],
             "min_12v_soc": parsed["min_12v_soc"],
             "pack_temp_min_c": parsed["pack_temp_min_c"],
+            "avg_outside_temp_c": parsed["avg_outside_temp_c"],
             "gps_points": len(parsed["gps_track"]),
             "crash_count": len(parsed["crashes"]),
             "logcat_lines": parsed["logcat_line_count"],
@@ -183,6 +191,10 @@ class Gen5wTelemetryStore:
     def latest_drive(self) -> dict[str, Any] | None:
         drives = [r for r in self._index if r.get("kind") == "drive" and (r.get("distance_km") or 0) >= 0]
         return drives[-1] if drives else None
+
+    def latest_charge(self) -> dict[str, Any] | None:
+        charges = [r for r in self._index if r.get("kind") == "charge"]
+        return charges[-1] if charges else None
 
     def list_archive_paths_sync(self) -> list[Path]:
         paths: list[Path] = []
@@ -265,6 +277,8 @@ def parse_telemetry_archive(tar_gz_bytes: bytes, include_full_logs: bool = False
     odos: list[float] = []
     soc12s: list[int] = []
     pack_temps: list[float] = []
+    outside_temps: list[float] = []
+    charge_kws: list[float] = []
     gps_track: list[dict[str, float]] = []
     series: list[dict[str, Any]] = []
     stat_samples: list[dict[str, Any]] = []
@@ -301,6 +315,14 @@ def parse_telemetry_archive(tar_gz_bytes: bytes, include_full_logs: bool = False
         if pt is not None and -50 <= pt <= 80:
             pack_temps.append(pt)
 
+        ot = _num(row, "outC", "outTempC")
+        if ot is not None and -50 <= ot <= 70:
+            outside_temps.append(ot)
+
+        ckw = _num(row, "obcKw", "evseKw")
+        if ckw is not None and 0.0 < ckw < 400.0:
+            charge_kws.append(ckw)
+
         lat = _num(row, "lat", "gpsLat")
         lon = _num(row, "lon", "gpsLon")
         if lat is not None and lon is not None and (abs(lat) > 0.001 or abs(lon) > 0.001):
@@ -327,6 +349,9 @@ def parse_telemetry_archive(tar_gz_bytes: bytes, include_full_logs: bool = False
             ("drvKw", "kw"),
             ("dtKw", "kw"),
             ("drivetrainKw", "kw"),
+            ("obcKw", "chg_kw"),
+            ("evseKw", "chg_kw"),
+            ("outC", "out_c"),
         ):
             val = _num(row, src_k)
             if val is not None and dst_k not in point:
@@ -375,6 +400,19 @@ def parse_telemetry_archive(tar_gz_bytes: bytes, include_full_logs: bool = False
     elif hv_soc_start is not None and hv_soc_end is not None and hv_soc_start > hv_soc_end:
         energy_used_kwh = round(((hv_soc_start - hv_soc_end) / 100.0) * 74.0, 3)
 
+    energy_added_kwh = 0.0
+    if len(kwhs) >= 2 and kwhs[-1] > kwhs[0]:
+        energy_added_kwh = round(kwhs[-1] - kwhs[0], 3)
+    elif hv_soc_start is not None and hv_soc_end is not None and hv_soc_end > hv_soc_start:
+        energy_added_kwh = round(((hv_soc_end - hv_soc_start) / 100.0) * 77.4, 3)
+
+    max_charge_kw = round(max(charge_kws), 2) if charge_kws else 0.0
+    is_charge_session = bool(
+        energy_added_kwh >= 0.2
+        or (hv_soc_start is not None and hv_soc_end is not None and (hv_soc_end - hv_soc_start) >= 1.0)
+        or max_charge_kw >= 0.5
+    )
+
     distance_mi = distance_km * KM_TO_MI
     mi_per_kwh = round(distance_mi / energy_used_kwh, 2) if (energy_used_kwh > 0.05 and distance_mi > 0.1) else None
 
@@ -389,9 +427,13 @@ def parse_telemetry_archive(tar_gz_bytes: bytes, include_full_logs: bool = False
         "hv_soc_start": round(hv_soc_start, 1) if hv_soc_start is not None else None,
         "hv_soc_end": round(hv_soc_end, 1) if hv_soc_end is not None else None,
         "energy_used_kwh": energy_used_kwh,
+        "energy_added_kwh": energy_added_kwh,
+        "max_charge_kw": max_charge_kw,
+        "is_charge_session": is_charge_session,
         "mi_per_kwh": mi_per_kwh,
         "min_12v_soc": min(soc12s) if soc12s else None,
         "pack_temp_min_c": round(min(pack_temps), 1) if pack_temps else None,
+        "avg_outside_temp_c": round(sum(outside_temps) / len(outside_temps), 1) if outside_temps else None,
         "gps_track": gps_track,
         "series": series,
         "stat_samples": stat_samples,

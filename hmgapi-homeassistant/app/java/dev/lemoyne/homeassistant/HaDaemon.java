@@ -47,7 +47,7 @@ import java.util.TimeZone;
 public final class HaDaemon {
 
     public static final String TAG = "HmgHa";
-    public static final String VERSION = "0.1.5";
+    public static final String VERSION = "0.1.6";
     public static final int LOOPBACK_PORT = 45821;
 
     public static final File DATA_DIR = new File("/data/hmgapi/mods-data/hmgapi-homeassistant");
@@ -83,6 +83,8 @@ public final class HaDaemon {
     private static volatile float liveBatCapaKwh = Float.NaN;
     private static volatile float liveAcChargeKw = Float.NaN;
     private static volatile int liveLdc12vCharging = -1;
+    private static volatile float liveHvTempMinC = Float.NaN;
+    private static volatile float liveOutTempC = Float.NaN;
     private static volatile int liveDteKm = -1;
     private static volatile float liveOdometerKm = Float.NaN;
     private static volatile long liveRemainChgMin = -1L;
@@ -504,17 +506,24 @@ public final class HaDaemon {
         TelemetryRecorder.EvCabinSample e = new TelemetryRecorder.EvCabinSample();
         e.hvSoc = liveHvSoc;
         e.hvSoh = liveHvSoh;
+        e.hvTempMinC = liveHvTempMinC;
         e.batKwhSum = liveBatKwh;
         e.drivetrainKw = invokeFloat(hs, "driveLineEleConsum", Float.NaN);
         e.heaterW = invokeInt(hs, "heaterEleConsum", -1);
         e.airconW = invokeInt(hs, "airConEleConsum", -1);
         e.auxElecW = invokeInt(hs, "electricConsum", -1);
-        e.obcAcKw = invokeDouble(hs, "getOBC_AcPwrDis", Double.NaN);
+        e.obcAcKw = !Float.isNaN(liveAcChargeKw)
+                ? (double) liveAcChargeKw
+                : invokeDouble(hs, "getOBC_AcPwrDis", Double.NaN);
         e.evseKw = invokeDouble(hs, "getVCMS_EvsePwrDis", Double.NaN);
         e.dteKm = liveDteKm;
         e.dteNoAcKm = invokeFloat(hs, "ableDistanceCaseAirConOff", Float.NaN);
         e.remainChgMin = liveRemainChgMin;
         e.soc12v = liveSoc12v;
+        e.outTempC = liveOutTempC;
+        if (!Float.isNaN(liveOutTempC)) {
+            e.outTempF = (liveOutTempC * 9.0f / 5.0f) + 32.0f;
+        }
         e.cabinSetTemp = liveCabinSetTemp;
         e.hvacOn = liveHvacOn;
         e.odometerKm = invokeFloatByte(hs, "getOdometer", (byte) 0, Float.NaN);
@@ -595,6 +604,21 @@ public final class HaDaemon {
                     latestGpsAccM = (float) req.optDouble("acc", Float.NaN);
                     latestGpsHeading = req.optDouble("hdg", Double.NaN);
                     latestGpsWallMs = System.currentTimeMillis();
+                }
+                return "{\"ok\":true}";
+            }
+            if ("update_temps".equals(op)) {
+                if (req.has("hv_temp_min_c")) {
+                    double ht = req.optDouble("hv_temp_min_c", Double.NaN);
+                    if (!Double.isNaN(ht) && ht >= -50.0 && ht <= 80.0) {
+                        liveHvTempMinC = (float) ht;
+                    }
+                }
+                if (req.has("outside_temp_c")) {
+                    double ot = req.optDouble("outside_temp_c", Double.NaN);
+                    if (!Double.isNaN(ot) && ot >= -50.0 && ot <= 70.0) {
+                        liveOutTempC = (float) ot;
+                    }
                 }
                 return "{\"ok\":true}";
             }

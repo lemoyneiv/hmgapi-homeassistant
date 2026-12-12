@@ -503,11 +503,15 @@ class Gen5wGaragePanel extends HTMLElement {
                     .map((s) => {
                       const distLabel = s.distance_km
                         ? this._fmtDistFromKm(s.distance_km, 1)
+                        : s.energy_added_kwh
+                        ? `+${Number(s.energy_added_kwh).toFixed(1)} kWh`
                         : `${Math.round((s.duration_sec || 0) / 60)}m`;
                       const effLabel = s.mi_per_kwh
                         ? isImp
                           ? `${s.mi_per_kwh} mi/kWh • `
                           : `${(s.mi_per_kwh / 0.621371192).toFixed(2)} km/kWh • `
+                        : s.max_charge_kw
+                        ? `Peak ${s.max_charge_kw} kW • `
                         : "";
                       return `
                 <div class="session-item ${s.id === this._selectedSessionId ? "active" : ""}" data-sid="${this._esc(s.id)}">

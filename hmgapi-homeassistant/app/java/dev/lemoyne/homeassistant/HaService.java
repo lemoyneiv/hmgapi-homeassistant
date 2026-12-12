@@ -576,6 +576,7 @@ public final class HaService extends Service {
             }
             HmgApi api = HmgApi.connect().timeout(1000);
             valet = VehicleController.readPolicyFromHmgApi(api).valetPause;
+            pushTempsToDaemon(api);
         } catch (Throwable ignored) {}
 
         final UiState st = new UiState(
@@ -600,6 +601,38 @@ public final class HaService extends Service {
         for (int i = 0; i < uiListeners.size(); i++) {
             uiListeners.get(i).onUiStateChanged(st);
         }
+    }
+
+    private long lastTempPushWallMs = 0L;
+
+    private void pushTempsToDaemon(HmgApi api) {
+        long now = System.currentTimeMillis();
+        if (now - lastTempPushWallMs < 10_000L) return;
+        try {
+            if (api == null || !api.available()) return;
+            java.util.Map<String, String> vals = api.read("hv.battery_temp_min", "outside_temp");
+            if (vals == null || vals.isEmpty()) return;
+            JSONObject req = new JSONObject().put("op", "update_temps");
+            boolean any = false;
+            String hvRaw = vals.get("hv.battery_temp_min");
+            if (hvRaw != null && !"-".equals(hvRaw)) {
+                try {
+                    req.put("hv_temp_min_c", Double.parseDouble(hvRaw.trim()));
+                    any = true;
+                } catch (NumberFormatException ignored) {}
+            }
+            String outRaw = vals.get("outside_temp");
+            if (outRaw != null && !"-".equals(outRaw)) {
+                try {
+                    req.put("outside_temp_c", Double.parseDouble(outRaw.trim()));
+                    any = true;
+                } catch (NumberFormatException ignored) {}
+            }
+            if (any) {
+                lastTempPushWallMs = now;
+                HaDaemon.callLoopback(req, 1000);
+            }
+        } catch (Throwable ignored) {}
     }
 
     private void registerGpsListenerQuietly() {

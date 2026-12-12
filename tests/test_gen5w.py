@@ -559,6 +559,38 @@ class Gen5wIntegrationTest(unittest.TestCase):
         self.assertIn("_useImperialLength()", panel_js)
         self.assertIn("_useFahrenheit()", panel_js)
 
+    def test_store_parses_charging_sessions_and_outside_temp(self) -> None:
+        buf = io.BytesIO()
+        summary = {
+            "segmentId": "20261212-050000-chg1",
+            "kind": "park",
+            "startedWallMs": 1797048000000,
+            "endedWallMs": 1797055200000,
+            "durationSec": 7200,
+        }
+        lines = [
+            json.dumps({"t": 1797048000000, "k": "ev", "hvSoc": 45.0, "kwhSum": 27.8, "obcKw": 4.7, "hvTMin": 6.0, "outC": 3.5, "soc12v": 82}),
+            json.dumps({"t": 1797055200000, "k": "ev", "hvSoc": 57.5, "kwhSum": 36.4, "obcKw": 4.8, "hvTMin": 7.5, "outC": 4.5, "soc12v": 95}),
+        ]
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for name, content in (("summary.json", json.dumps(summary)), ("driving.ndjson", "\n".join(lines) + "\n")):
+                raw = content.encode("utf-8")
+                ti = tarfile.TarInfo(name=name)
+                ti.size = len(raw)
+                tf.addfile(ti, io.BytesIO(raw))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            st = store.Gen5wTelemetryStore(Path(tmp), "ioniq5-chg")
+            res = st.ingest_archive("2026-12-12__neev__gen5w-park-050000.tar.gz", "park", buf.getvalue())
+            rec = res["record"]
+            self.assertEqual(rec["kind"], "charge")
+            self.assertAlmostEqual(rec["energy_added_kwh"], 8.6, places=2)
+            self.assertEqual(rec["energy_used_kwh"], 0.0)
+            self.assertAlmostEqual(rec["max_charge_kw"], 4.8, places=2)
+            self.assertAlmostEqual(rec["avg_outside_temp_c"], 4.0, places=1)
+            self.assertIsNotNone(st.latest_charge())
+            self.assertEqual(st.latest_charge()["id"], "20261212-050000-chg1")
+
 
 if __name__ == "__main__":
     unittest.main()
