@@ -47,7 +47,7 @@ import java.util.TimeZone;
 public final class HaDaemon {
 
     public static final String TAG = "HmgHa";
-    public static final String VERSION = "0.1.7";
+    public static final String VERSION = "0.1.8";
     public static final int LOOPBACK_PORT = 45821;
 
     public static final File DATA_DIR = new File("/data/hmgapi/mods-data/hmgapi-homeassistant");
@@ -434,6 +434,14 @@ public final class HaDaemon {
         int ldc12v = readHevStatus("CF_LDC_12VCHARGE", 0x3e);
         if (ldc12v == 0 || ldc12v == 1) {
             liveLdc12vCharging = ldc12v;
+        }
+
+        int hevDteKm = BinderClassResolver.decodeHevDteKm(
+                readHevStatus("ELECTRIC_DTE", 0x09),
+                readHevStatus("TOTAL_DTE", 0x0b),
+                readHevStatus("TRIP_UNIT", 0x0c));
+        if (hevDteKm > 0 && hevDteKm < 2000) {
+            liveDteKm = hevDteKm;
         }
 
         int acPct = BinderClassResolver.decodeTargetSocPercent(

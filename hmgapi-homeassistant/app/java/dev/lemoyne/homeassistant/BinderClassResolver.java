@@ -178,4 +178,24 @@ public final class BinderClassResolver {
         }
         return -1;
     }
+
+    /**
+     * Decodes EV driving range from {@code com.hkmc.micom.hev} {@code ELECTRIC_DTE} (0x09, invalid=1023)
+     * or {@code TOTAL_DTE} (0x0b, invalid=4095), converting miles -> km when {@code TRIP_UNIT} == 2.
+     */
+    public static int decodeHevDteKm(int electricDte, int totalDte, int tripUnit) {
+        int raw = -1;
+        if (electricDte > 0 && electricDte < 1023) {
+            raw = electricDte;
+        } else if (totalDte > 0 && totalDte < 4095) {
+            raw = totalDte;
+        }
+        if (raw <= 0) {
+            return -1;
+        }
+        if (tripUnit == 2) {
+            return Math.round(raw * 1.609344f);
+        }
+        return raw;
+    }
 }

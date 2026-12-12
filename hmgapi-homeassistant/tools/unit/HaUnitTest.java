@@ -441,6 +441,16 @@ public final class HaUnitTest {
             checkEq("DTE returns -1 when all sources unavailable",
                     Integer.valueOf(-1),
                     Integer.valueOf(BinderClassResolver.decodeEstimatedRangeKm(0, 0, 0.0f)));
+
+            checkEq("HEV ELECTRIC_DTE 164 mi (TRIP_UNIT=2) -> 264 km",
+                    Integer.valueOf(264),
+                    Integer.valueOf(BinderClassResolver.decodeHevDteKm(164, 164, 2)));
+            checkEq("HEV ELECTRIC_DTE 280 km (TRIP_UNIT=1) -> 280 km",
+                    Integer.valueOf(280),
+                    Integer.valueOf(BinderClassResolver.decodeHevDteKm(280, 0, 1)));
+            checkEq("HEV DTE rejects 1023/4095 sentinels and falls back cleanly",
+                    Integer.valueOf(-1),
+                    Integer.valueOf(BinderClassResolver.decodeHevDteKm(1023, 4095, 2)));
         } finally {
             deleteRec(tmp);
         }
