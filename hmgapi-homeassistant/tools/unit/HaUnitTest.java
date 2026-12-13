@@ -57,6 +57,7 @@ public final class HaUnitTest {
         testWebSocketAndArchiveUploadRoundTrip();
         testTelemetryRecorderPreservesLocalGps();
         testBinderClassResolverAndGen3Decoders();
+        testKeepAwakePeerLeaseAndServiceWakeThrottle();
 
         System.out.println("HaUnitTest: " + passed + " passed, " + failed + " failed");
         if (failed > 0) {
@@ -454,6 +455,92 @@ public final class HaUnitTest {
         } finally {
             deleteRec(tmp);
         }
+    }
+
+    private static void testKeepAwakePeerLeaseAndServiceWakeThrottle() throws Exception {
+        // 1. At-home arrival window emits exact HomeWifiKeepAwake.parsePeerLeaseJson schema
+        HaKeepAwakePolicy.Decision dArrive = HaKeepAwakePolicy.evaluate(
+                50_000L, 10_000L, true, false, false, 2, false,
+                88, 72, "20m", false, true, true, 0L, true,
+                false, 0L, false, 0L, false);
+        check("arrival window active at home", dArrive.active);
+        check("arrival window bounded (not unlimited)", !dArrive.unlimited);
+        checkEq("arrival window reason", "arrival_window", dArrive.reason);
+        JSONObject jArrive = HaKeepAwakePolicy.buildPeerLeaseJson(
+                "boot-1213", 50_000L, dArrive, false, false, 88);
+        checkEq("lease bootId", "boot-1213", jArrive.optString("bootId", ""));
+        checkEq("lease peer id", "hmgapi-homeassistant", jArrive.optString("peer", ""));
+        checkEq("lease delegatedPlatformControl=true", Boolean.TRUE, Boolean.valueOf(jArrive.optBoolean("delegatedPlatformControl", false)));
+        checkEq("lease active=true", Boolean.TRUE, Boolean.valueOf(jArrive.optBoolean("active", false)));
+        checkEq("lease unlimited=false", Boolean.FALSE, Boolean.valueOf(jArrive.optBoolean("unlimited", true)));
+        checkEq("lease expiresAtElapsedMs", Long.valueOf(10_000L + 20L * 60_000L), Long.valueOf(jArrive.optLong("expiresAtElapsedMs", -1L)));
+        checkEq("lease remainingSec", Integer.valueOf(1160), Integer.valueOf(jArrive.optInt("remainingSec", -99)));
+        checkEq("lease updatedAtElapsedMs", Long.valueOf(50_000L), Long.valueOf(jArrive.optLong("updatedAtElapsedMs", -1L)));
+
+        // 2. Active HV charging emits unlimited=true, remainingSec=-1, expiresAtElapsedMs=0
+        HaKeepAwakePolicy.Decision dChg = HaKeepAwakePolicy.evaluate(
+                90_000L, 10_000L, true, false, false, 6, false,
+                95, 72, "20m", true, true, true, 0L, true,
+                false, 0L, false, 0L, false);
+        check("active charging holds unlimited lease", dChg.active && dChg.unlimited);
+        JSONObject jChg = HaKeepAwakePolicy.buildPeerLeaseJson(
+                "boot-1213", 90_000L, dChg, true, true, 95);
+        checkEq("charging lease active=true", Boolean.TRUE, Boolean.valueOf(jChg.optBoolean("active", false)));
+        checkEq("charging lease unlimited=true", Boolean.TRUE, Boolean.valueOf(jChg.optBoolean("unlimited", false)));
+        checkEq("charging lease remainingSec=-1", Integer.valueOf(-1), Integer.valueOf(jChg.optInt("remainingSec", 0)));
+        checkEq("charging lease expiresAtElapsedMs=0", Long.valueOf(0L), Long.valueOf(jChg.optLong("expiresAtElapsedMs", -1L)));
+
+        // 3. Away-from-home 2-minute cutoff releases lease immediately when Home Wi-Fi never connected
+        HaKeepAwakePolicy.Decision dAway = HaKeepAwakePolicy.evaluate(
+                135_000L, 10_000L, true, false, false, 2, false,
+                90, 72, "20m", false, false, false, 0L, false,
+                false, 0L, false, 0L, false);
+        check("away-from-home cuts keep-awake at >=2m when Home Wi-Fi absent",
+                !dAway.active && dAway.awayFromHome && dAway.expiredLatch);
+        checkEq("away-from-home reason", "away_from_home", dAway.reason);
+
+        // 4. PRE_SYSTEM_OFF (pwrSt==7), OFF (pwrSt==255), and prepOff==true never hold or re-arm
+        for (int offPwr : new int[]{7, 255}) {
+            HaKeepAwakePolicy.Decision dOff = HaKeepAwakePolicy.evaluate(
+                    30_000L, 10_000L, true, false, false, offPwr, false,
+                    95, 72, "20m", true, true, true, 0L, true,
+                    false, 0L, false, 0L, false);
+            check("pwrSt=" + offPwr + " immediately aborts keep-awake", !dOff.active && dOff.expiredLatch);
+        }
+        HaKeepAwakePolicy.Decision dPrep = HaKeepAwakePolicy.evaluate(
+                30_000L, 10_000L, true, false, false, 6, true,
+                95, 72, "20m", true, true, true, 0L, true,
+                false, 0L, false, 0L, false);
+        check("prepOff=true immediately aborts keep-awake", !dPrep.active && dPrep.expiredLatch);
+
+        // 5. Low 12V and Sleep Now emit cutBy12vFloor=true / sleepRequested=true
+        HaKeepAwakePolicy.Decision dLow12 = HaKeepAwakePolicy.evaluate(
+                40_000L, 10_000L, true, false, false, 6, false,
+                68, 72, "20m", false, true, true, 0L, true,
+                false, 0L, false, 0L, false);
+        JSONObject jLow12 = HaKeepAwakePolicy.buildPeerLeaseJson("boot-1213", 40_000L, dLow12, false, false, 68);
+        check("low 12V marks cutBy12vFloor=true and active=false",
+                !jLow12.optBoolean("active", true) && jLow12.optBoolean("cutBy12vFloor", false));
+
+        HaKeepAwakePolicy.Decision dSleep = HaKeepAwakePolicy.evaluate(
+                40_000L, 10_000L, true, false, false, 6, false,
+                90, 72, "20m", false, true, true, 0L, true,
+                true, 0L, false, 0L, false);
+        JSONObject jSleep = HaKeepAwakePolicy.buildPeerLeaseJson("boot-1213", 40_000L, dSleep, false, false, 90);
+        check("Sleep Now marks sleepRequested=true and active=false",
+                !jSleep.optBoolean("active", true) && jSleep.optBoolean("sleepRequested", false));
+
+        // 6. HaService wake throttle: never fires during 0..30s boot runway or when HaService recently contacted IPC
+        check("no service wake before sys.boot_completed=1",
+                !HaKeepAwakePolicy.shouldWakeAppService(60_000L, 0L, 0L, false));
+        check("no service wake inside 30s cold-boot AA runway",
+                !HaKeepAwakePolicy.shouldWakeAppService(25_000L, 0L, 0L, true));
+        check("no service wake when HaService polled IPC 5s ago",
+                !HaKeepAwakePolicy.shouldWakeAppService(60_000L, 0L, 55_000L, true));
+        check("wakes service when zero IPC contact for >=45s after boot runway",
+                HaKeepAwakePolicy.shouldWakeAppService(60_000L, 0L, 10_000L, true));
+        check("throttles repeated wake attempts within 45s",
+                !HaKeepAwakePolicy.shouldWakeAppService(80_000L, 60_000L, 10_000L, true));
     }
 
     private static String readCrLf(InputStream in) throws Exception {

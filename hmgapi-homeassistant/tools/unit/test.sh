@@ -17,6 +17,7 @@ javac --release 8 -Xlint:-options -d "$T" \
     "$MOD/app/java/dev/lemoyne/homeassistant/TelemetryRecorder.java" \
     "$MOD/app/java/dev/lemoyne/homeassistant/HaConfig.java" \
     "$MOD/app/java/dev/lemoyne/homeassistant/HomeWifiRoute.java" \
+    "$MOD/app/java/dev/lemoyne/homeassistant/HaKeepAwakePolicy.java" \
     "$MOD/app/java/dev/lemoyne/homeassistant/HaWebSocketClient.java" \
     "$HERE/HaUnitTest.java"
 

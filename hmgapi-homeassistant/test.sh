@@ -25,6 +25,7 @@ for cls in \
     HaConfig \
     HomeWifiRoute \
     HomeWifiDnsResolver \
+    HaKeepAwakePolicy \
     HaWebSocketClient \
     VehicleController \
     TlsHttpClient \

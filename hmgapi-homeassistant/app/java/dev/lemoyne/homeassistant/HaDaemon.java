@@ -1,5 +1,7 @@
 package dev.lemoyne.homeassistant;
 
+import android.content.ComponentName;
+import android.content.Intent;
 import android.os.IBinder;
 import android.os.SystemClock;
 import android.util.Log;
@@ -37,9 +39,9 @@ import java.util.TimeZone;
  *       so Wireless ADB bootstrap from Home Assistant and USB imports persist across APK updates.</li>
  *   <li>Runs {@link TelemetryRecorder} continuously across {@code drive} and {@code park} segments
  *       with full local GPS coordinates and unscrubbed diagnostic logs for private HA storage.</li>
- *   <li>Enforces the 12V-safe Dark Standby keep-awake policy (continuous while actively charging,
- *       bounded arrival/post-charge window otherwise, LCD backlight blanking, and coexistence yield
- *       if {@code hmgapi-openlink} is still enabled during initial migration).</li>
+ *   <li>Publishes the 12V-safe Dark Standby peer keep-awake lease to {@code hmgapi.wifi}
+ *       ({@code /data/hmgapi/public/openlink-keepawake.json}), delegating physical MICOM
+ *       {@code requestPwrKeepStart/Stop(1)} and LCD blanking exclusively to {@code hmgapi.wifi}.</li>
  *   <li>Executes privileged Micom &amp; {@code tm_hscan_service} Binder calls (locks, HVAC, wake timer,
  *       and HSCAN Binder signature inspection).</li>
  * </ul>
@@ -47,7 +49,7 @@ import java.util.TimeZone;
 public final class HaDaemon {
 
     public static final String TAG = "HmgHa";
-    public static final String VERSION = "0.1.8";
+    public static final String VERSION = "0.1.9";
     public static final int LOOPBACK_PORT = 45821;
 
     public static final File DATA_DIR = new File("/data/hmgapi/mods-data/hmgapi-homeassistant");
@@ -98,15 +100,21 @@ public final class HaDaemon {
     private static volatile int livePwrSt = -1;
     private static volatile boolean liveIgnOn = false;
 
-    // Keep-awake state
+    // Keep-awake peer lease & service health state
     private static volatile long parkedSinceElapsedMs = 0L;
     private static volatile long manualStayAwakeUntilElapsedMs = 0L;
     private static volatile boolean manualSleepRequested = false;
     private static volatile boolean syncCompletedThisPark = false;
     private static volatile long syncCompletedAtElapsedMs = 0L;
+    private static volatile boolean everHomeWifiUpThisPark = false;
+    private static volatile long homeWifiLostSinceElapsedMs = 0L;
+    private static volatile boolean leaseExpiredThisPark = false;
+    private static volatile boolean wasChargingWhileParked = false;
     private static volatile boolean pwrKeepHeld = false;
-    private static volatile long lastPwrKeepRefreshMs = 0L;
+    private static volatile String lastLeaseReason = "";
+    private static volatile long lastLeaseWriteElapsedMs = 0L;
     private static volatile long lastTickElapsedMs = 0L;
+    private static volatile long lastServiceContactElapsedMs = 0L;
     private static volatile boolean lcdBlanked = false;
     private static final Map<File, Integer> savedBacklights = new LinkedHashMap<File, Integer>();
 
@@ -143,7 +151,9 @@ public final class HaDaemon {
                     }
                 }
                 tickOnce(now);
-                if (now - lastWakeServiceElapsed >= 30_000L && "1".equals(readSystemProp("sys.boot_completed"))) {
+                boolean bootDone = "1".equals(readSystemProp("sys.boot_completed"));
+                if (HaKeepAwakePolicy.shouldWakeAppService(
+                        now, lastWakeServiceElapsed, lastServiceContactElapsedMs, bootDone)) {
                     lastWakeServiceElapsed = now;
                     wakeAppServiceQuietly();
                 }
@@ -152,6 +162,19 @@ public final class HaDaemon {
                 try { Thread.sleep(2000L); } catch (InterruptedException ignored) {}
             }
         }
+    }
+
+    private static void resetParkSessionTracking(long parkedStartMs) {
+        parkedSinceElapsedMs = parkedStartMs;
+        manualSleepRequested = false;
+        syncCompletedThisPark = false;
+        syncCompletedAtElapsedMs = 0L;
+        everHomeWifiUpThisPark = false;
+        homeWifiLostSinceElapsedMs = 0L;
+        leaseExpiredThisPark = false;
+        wasChargingWhileParked = false;
+        lastLeaseReason = "";
+        lastLeaseWriteElapsedMs = 0L;
     }
 
     private static void tickOnce(long now) {
@@ -172,16 +195,13 @@ public final class HaDaemon {
                 "");
 
         int pwrSt = invokeExactIntBinder("com.hkmc.micom.power", "getPowerStatus", -1);
+        boolean prepOff = invokeExactBooleanBinder("com.hkmc.micom.power", "isPreparingSystemOff", false);
         boolean bcmIgn = invokeExactBooleanBinder("com.hkmc.micom.bcm", "getIGNStatus", false);
-        boolean carIgnOn = bcmIgn || (pwrSt == 0 || pwrSt == 1);
+        boolean carIgnOn = !prepOff && (bcmIgn || (pwrSt == 0 || pwrSt == 1));
         if (lastTickElapsedMs > 0L && (now - lastTickElapsedMs) > 15_000L) {
-            // Resumed from Suspend-to-RAM: reset parked arrival timer and re-arm PwrKeep latch
-            parkedSinceElapsedMs = carIgnOn ? 0L : now;
-            manualSleepRequested = false;
-            syncCompletedThisPark = false;
-            syncCompletedAtElapsedMs = 0L;
+            // Resumed from Suspend-to-RAM: reset parked arrival timer and peer lease tracking
             pwrKeepHeld = false;
-            lastPwrKeepRefreshMs = 0L;
+            resetParkSessionTracking(carIgnOn ? 0L : now);
         }
         lastTickElapsedMs = now;
         boolean wasIgnOn = liveIgnOn;
@@ -189,28 +209,22 @@ public final class HaDaemon {
         liveIgnOn = carIgnOn;
 
         if (carIgnOn) {
-            parkedSinceElapsedMs = 0L;
-            manualSleepRequested = false;
-            syncCompletedThisPark = false;
-            syncCompletedAtElapsedMs = 0L;
-            if (pwrKeepHeld) {
-                releasePwrKeepPrivileged();
+            resetParkSessionTracking(0L);
+            if (pwrKeepHeld || PEER_KEEPAWAKE_FILE.isFile()) {
+                clearKeepAwakeLeaseOnIgnition();
             }
             if (lcdBlanked) {
                 restoreSysfsBacklight();
             }
-        } else {
-            if (wasIgnOn || parkedSinceElapsedMs == 0L) {
-                parkedSinceElapsedMs = now;
-                manualSleepRequested = false;
-                syncCompletedThisPark = false;
-            }
+        } else if (wasIgnOn || parkedSinceElapsedMs == 0L) {
+            resetParkSessionTracking(now);
         }
 
         sampleLiveVehiclePrivileged(carIgnOn);
-        manageDarkStandbyKeepAwake(now, modEnabled, carIgnOn, pwrSt, min12v, keepChoice);
+        HomeWifiRoute.Snapshot wf = HomeWifiRoute.sample();
+        manageDarkStandbyKeepAwake(now, modEnabled, carIgnOn, pwrSt, prepOff, min12v, keepChoice, wf);
 
-        TelemetryRecorder.StateSample st = sampleState(pwrSt, carIgnOn ? 1 : 0);
+        TelemetryRecorder.StateSample st = sampleState(pwrSt, carIgnOn ? 1 : 0, wf);
         TelemetryRecorder.DynamicsSample dyn = null;
         TelemetryRecorder.EvCabinSample ev = null;
         if (modEnabled && !valetPause && !"off".equals(telMode)) {
@@ -239,101 +253,142 @@ public final class HaDaemon {
             boolean modEnabled,
             boolean carIgnOn,
             int pwrSt,
+            boolean prepOff,
             int min12vFloor,
-            String keepChoice) {
-        if (!modEnabled || carIgnOn) return;
-        // Yield cleanly if hmgapi-openlink is still active during wireless migration
-        if (isOpenLinkCurrentlyEnabled()) {
-            if (pwrKeepHeld) releasePwrKeepPrivileged();
+            String keepChoice,
+            HomeWifiRoute.Snapshot wf) {
+        if (carIgnOn) return;
+        boolean openLinkEnabled = isOpenLinkCurrentlyEnabled();
+        if (!modEnabled || openLinkEnabled) {
+            if (pwrKeepHeld || PEER_KEEPAWAKE_FILE.isFile()) {
+                clearKeepAwakeLeaseOnIgnition();
+            }
             return;
         }
 
-        boolean low12v = (liveSoc12v > 0 && liveSoc12v < min12vFloor);
-        long windowMs = parseKeepAwakeChoiceMs(keepChoice);
-        long parkedElapsed = parkedSinceElapsedMs > 0L ? (now - parkedSinceElapsedMs) : 0L;
-
-        boolean wantHold = false;
-        String reason = "idle";
-        if (!manualSleepRequested && !low12v && pwrSt != 7) {
-            if (now < manualStayAwakeUntilElapsedMs) {
-                wantHold = true;
-                reason = "ha_stay_awake";
-            } else if (liveCharging) {
-                wantHold = true;
-                reason = "actively_charging";
-            } else if ("sync_only".equals(keepChoice)) {
-                if (!syncCompletedThisPark && parkedElapsed < 180_000L) {
-                    wantHold = true;
-                    reason = "sync_pending";
-                } else if (syncCompletedThisPark && (now - syncCompletedAtElapsedMs) < 30_000L) {
-                    wantHold = true;
-                    reason = "sync_grace";
-                }
-            } else if (parkedElapsed < windowMs) {
-                wantHold = true;
-                reason = "arrival_window";
-            }
+        boolean homeWifiUp = wf != null && wf.homeWifiUp;
+        if (homeWifiUp) {
+            everHomeWifiUpThisPark = true;
+            homeWifiLostSinceElapsedMs = 0L;
+        } else if (everHomeWifiUpThisPark && homeWifiLostSinceElapsedMs == 0L) {
+            homeWifiLostSinceElapsedMs = now;
         }
 
-        if (wantHold) {
-            if (!pwrKeepHeld || (now - lastPwrKeepRefreshMs) >= 45_000L) {
-                invokeVoidIntBinder("com.hkmc.micom.power", "requestPwrKeepStart", 1);
-                if (!pwrKeepHeld) {
-                    Log.i(TAG, "[hmgapi-homeassistant] latched Dark Standby PwrKeep (" + reason + ", pwrSt=" + pwrSt + ")");
-                }
-                pwrKeepHeld = true;
-                lastPwrKeepRefreshMs = now;
+        // Allow scheduled TOU charging start while still in ADM (pwrSt==2) at home to re-open standby,
+        // matching HomeWifiKeepAwake; never re-enter once MICOM is in DELAY_MODE (6), PRE_SYSTEM_OFF (7), or OFF (255).
+        if (leaseExpiredThisPark
+                && !wasChargingWhileParked
+                && liveCharging
+                && homeWifiUp
+                && !prepOff
+                && pwrSt == 2) {
+            leaseExpiredThisPark = false;
+        }
+        wasChargingWhileParked = liveCharging;
+
+        String bootId = readFirstLine(BOOT_ID_FILE);
+        boolean hmgWifiOwnActive = readHmgKeepAwakeActive(bootId, now, false);
+
+        HaKeepAwakePolicy.Decision d = HaKeepAwakePolicy.evaluate(
+                now,
+                parkedSinceElapsedMs,
+                modEnabled,
+                false,
+                false,
+                pwrSt,
+                prepOff,
+                liveSoc12v,
+                min12vFloor,
+                keepChoice,
+                liveCharging,
+                homeWifiUp,
+                everHomeWifiUpThisPark,
+                homeWifiLostSinceElapsedMs,
+                hmgWifiOwnActive,
+                manualSleepRequested,
+                manualStayAwakeUntilElapsedMs,
+                syncCompletedThisPark,
+                syncCompletedAtElapsedMs,
+                leaseExpiredThisPark);
+
+        if (d.expiredLatch) {
+            leaseExpiredThisPark = true;
+        }
+
+        if (d.active) {
+            boolean stateChanged = !pwrKeepHeld || !d.reason.equals(lastLeaseReason);
+            if (!pwrKeepHeld) {
+                Log.i(TAG, "[hmgapi-homeassistant] published Dark Standby peer lease (" + d.reason + ", pwrSt=" + pwrSt + ")");
             }
-            if (pwrSt == 6 && liveDoorsLocked == 1) {
-                blankSysfsBacklight();
+            pwrKeepHeld = true;
+            lastLeaseReason = d.reason;
+            if (stateChanged || (now - lastLeaseWriteElapsedMs) >= HaKeepAwakePolicy.LEASE_REFRESH_INTERVAL_MS) {
+                writeKeepAwakeLease(bootId, now, d);
+                lastLeaseWriteElapsedMs = now;
             }
-            long remMs = "ha_stay_awake".equals(reason)
-                    ? Math.max(0L, manualStayAwakeUntilElapsedMs - now)
-                    : ("actively_charging".equals(reason)
-                            ? 0L
-                            : Math.max(0L, windowMs - parkedElapsed));
-            writeKeepAwakeLease(now, true, reason, remMs);
-        } else if (pwrKeepHeld) {
-            releasePwrKeepPrivileged();
-            restoreSysfsBacklight();
-            writeKeepAwakeLease(now, false, manualSleepRequested ? "ha_sleep" : (low12v ? "low_12v" : "expired"), 0L);
-            Log.i(TAG, "[hmgapi-homeassistant] released Dark Standby PwrKeep");
+        } else if (pwrKeepHeld || d.sleepRequested || d.cutBy12v) {
+            boolean wasHeld = pwrKeepHeld;
+            pwrKeepHeld = false;
+            boolean reasonChanged = !d.reason.equals(lastLeaseReason);
+            lastLeaseReason = d.reason;
+            if (wasHeld || reasonChanged) {
+                writeKeepAwakeLease(bootId, now, d);
+                lastLeaseWriteElapsedMs = now;
+            }
+            if (wasHeld) {
+                Log.i(TAG, "[hmgapi-homeassistant] released Dark Standby peer lease (" + d.reason + ", pwrSt=" + pwrSt + ")");
+            }
         }
     }
 
-    private static void releasePwrKeepPrivileged() {
-        invokeVoidIntBinder("com.hkmc.micom.power", "requestPwrKeepStop", 1);
+    private static void clearKeepAwakeLeaseOnIgnition() {
         pwrKeepHeld = false;
-        lastPwrKeepRefreshMs = 0L;
+        lastLeaseReason = "";
+        lastLeaseWriteElapsedMs = 0L;
+        try {
+            if (PEER_KEEPAWAKE_FILE.exists()) {
+                PEER_KEEPAWAKE_FILE.delete();
+            }
+        } catch (Throwable ignored) {}
     }
 
     public static long parseKeepAwakeChoiceMs(String choice) {
-        if ("10m".equals(choice)) return 10L * 60_000L;
-        if ("30m".equals(choice)) return 30L * 60_000L;
-        if ("60m".equals(choice)) return 60L * 60_000L;
-        if ("sync_only".equals(choice)) return 3L * 60_000L;
-        return 20L * 60_000L;
+        return HaKeepAwakePolicy.parseKeepAwakeChoiceMs(choice);
     }
 
-    private static void writeKeepAwakeLease(long nowElapsed, boolean hold, String reason, long remMs) {
+    private static void writeKeepAwakeLease(String bootId, long nowElapsed, HaKeepAwakePolicy.Decision d) {
         try {
-            JSONObject o = new JSONObject();
-            o.put("bootId", readFirstLine(BOOT_ID_FILE));
-            o.put("updatedAtElapsedMs", nowElapsed);
-            o.put("holdPower", hold);
-            o.put("pluggedIn", livePluggedIn);
-            o.put("charging", liveCharging);
-            o.put("soc12v", liveSoc12v);
-            o.put("reason", reason);
-            o.put("remainingSec", Math.max(0L, remMs / 1000L));
-            FileOutputStream fos = new FileOutputStream(PEER_KEEPAWAKE_FILE);
+            JSONObject o = HaKeepAwakePolicy.buildPeerLeaseJson(
+                    bootId, nowElapsed, d, livePluggedIn, liveCharging, liveSoc12v);
+            File parent = PEER_KEEPAWAKE_FILE.getParentFile();
+            if (parent != null && !parent.exists()) {
+                parent.mkdirs();
+            }
+            File tmp = new File(PEER_KEEPAWAKE_FILE.getAbsolutePath() + ".tmp");
+            FileOutputStream fos = new FileOutputStream(tmp);
             try {
-                fos.write(o.toString().getBytes("UTF-8"));
+                fos.write((o.toString() + "\n").getBytes("UTF-8"));
+                fos.flush();
             } finally {
                 fos.close();
             }
-            PEER_KEEPAWAKE_FILE.setReadable(true, false);
+            tmp.setReadable(true, false);
+            if (tmp.renameTo(PEER_KEEPAWAKE_FILE)) {
+                PEER_KEEPAWAKE_FILE.setReadable(true, false);
+            } else {
+                tmp.delete();
+            }
         } catch (Throwable ignored) {}
+    }
+
+    private static boolean readHmgKeepAwakeActive(String bootId, long nowElapsed, boolean checkEffective) {
+        try {
+            if (!HMG_KEEPAWAKE_FILE.isFile()) return false;
+            return HaKeepAwakePolicy.isHmgKeepAwakeFreshActive(
+                    HaConfig.readUtf8(HMG_KEEPAWAKE_FILE), bootId, nowElapsed, checkEffective);
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private static boolean isOpenLinkCurrentlyEnabled() {
@@ -484,7 +539,7 @@ public final class HaDaemon {
         }
     }
 
-    private static TelemetryRecorder.StateSample sampleState(int pwrSt, int ign) {
+    private static TelemetryRecorder.StateSample sampleState(int pwrSt, int ign, HomeWifiRoute.Snapshot wfSnap) {
         TelemetryRecorder.StateSample s = new TelemetryRecorder.StateSample();
         s.pwrSt = pwrSt;
         s.admSt = invokeExactIntBinder("com.hkmc.micom.power", "getADMSetupStatus", -1);
@@ -498,7 +553,7 @@ public final class HaDaemon {
         s.gpmStatus = invokeExactIntBinder("gpm", "getGpmStatus", -1);
         s.gpmMode = invokeExactIntBinder("gpm", "getGPMConnectedMode", -1);
         s.dipoStat = invokeExactIntBinder("dipo", "getCurrentDiPOStat", -1);
-        HomeWifiRoute.Snapshot wf = HomeWifiRoute.sample();
+        HomeWifiRoute.Snapshot wf = wfSnap != null ? wfSnap : HomeWifiRoute.sample();
         s.homeWifi = wf.homeWifiUp ? "up" : "waiting";
         s.rule905 = wf.homeWifiUp;
         s.adbPort = wf.adbActive ? 5555 : 0;
@@ -507,7 +562,7 @@ public final class HaDaemon {
         s.pluggedIn = livePluggedIn;
         s.rawPluggedIn = livePluggedIn;
         s.charging = liveCharging;
-        s.pkHeld = pwrKeepHeld;
+        s.pkHeld = pwrKeepHeld || readHmgKeepAwakeActive(readFirstLine(BOOT_ID_FILE), SystemClock.elapsedRealtime(), true);
         return s;
     }
 
@@ -610,6 +665,7 @@ public final class HaDaemon {
         try {
             if (rawLine.isEmpty()) return "{\"ok\":false,\"err\":\"empty\"}";
             JSONObject req = new JSONObject(rawLine);
+            lastServiceContactElapsedMs = SystemClock.elapsedRealtime();
             String op = req.optString("op", "");
 
             if ("load_config".equals(op)) {
@@ -697,14 +753,27 @@ public final class HaDaemon {
             }
             if ("keep_awake".equals(op)) {
                 int mins = Math.max(1, Math.min(240, req.optInt("minutes", 30)));
+                long nowEl = SystemClock.elapsedRealtime();
                 manualSleepRequested = false;
-                manualStayAwakeUntilElapsedMs = SystemClock.elapsedRealtime() + (mins * 60_000L);
+                if (livePwrSt != 6 && livePwrSt != 7 && livePwrSt != 255) {
+                    leaseExpiredThisPark = false;
+                }
+                manualStayAwakeUntilElapsedMs = nowEl + (mins * 60_000L);
+                lastLeaseWriteElapsedMs = 0L;
                 return new JSONObject().put("ok", true).put("detail", "Stay awake latched for " + mins + "m").toString();
             }
             if ("sleep_now".equals(op)) {
+                long nowEl = SystemClock.elapsedRealtime();
                 manualStayAwakeUntilElapsedMs = 0L;
                 manualSleepRequested = true;
-                releasePwrKeepPrivileged();
+                leaseExpiredThisPark = true;
+                pwrKeepHeld = false;
+                lastLeaseReason = "ha_sleep";
+                writeKeepAwakeLease(
+                        readFirstLine(BOOT_ID_FILE),
+                        nowEl,
+                        new HaKeepAwakePolicy.Decision(false, false, false, false, true, true, "ha_sleep", 0L));
+                lastLeaseWriteElapsedMs = nowEl;
                 restoreSysfsBacklight();
                 return new JSONObject().put("ok", true).put("detail", "Released keep-awake; vehicle may sleep").toString();
             }
@@ -746,13 +815,16 @@ public final class HaDaemon {
     }
 
     private static JSONObject buildDaemonSnapshotJson() throws Exception {
+        boolean effectiveHeld = !liveIgnOn
+                && (pwrKeepHeld || readHmgKeepAwakeActive(
+                        readFirstLine(BOOT_ID_FILE), SystemClock.elapsedRealtime(), true));
         JSONObject o = new JSONObject();
         o.put("ok", true);
         o.put("daemon_version", VERSION);
         o.put("power_state_raw", livePwrSt);
         o.put("ignition_on", liveIgnOn);
-        o.put("power_mode", liveIgnOn ? "driving" : (pwrKeepHeld ? "dark_standby" : "checkin"));
-        o.put("pwrkeep_held", pwrKeepHeld);
+        o.put("power_mode", liveIgnOn ? "driving" : (effectiveHeld ? "dark_standby" : "checkin"));
+        o.put("pwrkeep_held", effectiveHeld);
         o.put("plugged_in", livePluggedIn);
         o.put("charging", liveCharging);
         if (liveSoc12v >= 0) o.put("soc_12v", liveSoc12v);
@@ -1297,10 +1369,46 @@ public final class HaDaemon {
 
     private static void wakeAppServiceQuietly() {
         try {
-            Runtime.getRuntime().exec(new String[]{
+            Intent svc = new Intent();
+            svc.setComponent(new ComponentName("dev.lemoyne.homeassistant", "dev.lemoyne.homeassistant.HaService"));
+            Class<?> amn = Class.forName("android.app.ActivityManagerNative");
+            Object am = amn.getMethod("getDefault").invoke(null);
+            if (am != null) {
+                Method[] methods = am.getClass().getMethods();
+                for (int i = 0; i < methods.length; i++) {
+                    Method m = methods[i];
+                    if (!"startService".equals(m.getName())) continue;
+                    Class<?>[] p = m.getParameterTypes();
+                    if (p.length == 4) {
+                        m.invoke(am, null, svc, null, Integer.valueOf(0));
+                        return;
+                    } else if (p.length == 5) {
+                        m.invoke(am, null, svc, null, "android", Integer.valueOf(0));
+                        return;
+                    } else if (p.length == 3) {
+                        m.invoke(am, null, svc, null);
+                        return;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        try {
+            final Process proc = Runtime.getRuntime().exec(new String[]{
                 "/system/bin/am", "startservice", "--user", "0",
                 "-n", "dev.lemoyne.homeassistant/.HaService"
             });
+            try { proc.getOutputStream().close(); } catch (Throwable ignored) {}
+            try { proc.getInputStream().close(); } catch (Throwable ignored) {}
+            try { proc.getErrorStream().close(); } catch (Throwable ignored) {}
+            Thread reaper = new Thread("HmgHaAmReaper") {
+                @Override
+                public void run() {
+                    try { proc.waitFor(); } catch (Throwable ignored) {}
+                }
+            };
+            reaper.setDaemon(true);
+            reaper.start();
         } catch (Throwable ignored) {}
     }
 
