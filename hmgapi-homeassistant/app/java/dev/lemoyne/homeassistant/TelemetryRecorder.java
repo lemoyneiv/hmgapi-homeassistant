@@ -1167,7 +1167,8 @@ public final class TelemetryRecorder {
         recordEvent(wallMs, elapsedMs, "SEGMENT_END", "outcome=" + outcome + " durationSec=" + (durMs / 1000L));
         flushRamToLiveFiles(wallMs, true);
 
-        Map<String, String> crashEntries = collectScrubbedDropboxEntries(dropboxDirOrNull, segStartWallMs - 5000L);
+        Map<String, String> crashEntries = collectScrubbedDropboxEntries(
+                dropboxDirOrNull, segStartWallMs, wallMs, durMs);
         double tripKm = Math.round((double) computeTripKm() * 100.0) / 100.0;
         long igToAp = (igOnAtElapsedMs >= 0L && softApUpAtElapsedMs >= igOnAtElapsedMs)
                 ? (softApUpAtElapsedMs - igOnAtElapsedMs) : -1L;
@@ -1410,7 +1411,34 @@ public final class TelemetryRecorder {
         }
     }
 
-    private Map<String, String> collectScrubbedDropboxEntries(File dropboxDir, long minWallMs) {
+    /** Minimum sane post-RTC wall-clock epoch (2020-01-01T00:00:00Z). */
+    public static final long MIN_VALID_RTC_WALL_MS = 1577836800000L;
+
+    static boolean isDropboxTimestampInSegment(long entryWallMs, long segStartWallMs, long endWallMs, long durMs) {
+        long safeDurMs = Math.max(0L, durMs);
+        if (segStartWallMs >= MIN_VALID_RTC_WALL_MS) {
+            return entryWallMs >= (segStartWallMs - 5000L);
+        }
+        // Segment started before RTC/GPS clock sync (e.g. 2015-01-01 cold boot):
+        // 1) Any dropbox entry written while the clock was still on that pre-RTC timeline
+        if (entryWallMs < MIN_VALID_RTC_WALL_MS) {
+            long maxPreRtcMs = segStartWallMs + safeDurMs + 5000L;
+            return entryWallMs >= (segStartWallMs - 5000L) && entryWallMs <= maxPreRtcMs;
+        }
+        // 2) If RTC/GPS synced before segment end, infer true post-RTC segment start from endWallMs - durMs
+        if (endWallMs >= MIN_VALID_RTC_WALL_MS) {
+            long inferredStartWallMs = endWallMs - safeDurMs;
+            return entryWallMs >= (inferredStartWallMs - 5000L);
+        }
+        // 3) Segment started and ended pre-RTC (e.g. underground-garage TCU wake): never match historical post-2020 files
+        return false;
+    }
+
+    private Map<String, String> collectScrubbedDropboxEntries(
+            File dropboxDir,
+            long segStartWallMs,
+            long endWallMs,
+            long durMs) {
         Map<String, String> out = new LinkedHashMap<String, String>();
         if (dropboxDir == null || !dropboxDir.isDirectory()) return out;
         File[] files = dropboxDir.listFiles();
@@ -1425,7 +1453,7 @@ public final class TelemetryRecorder {
             try {
                 ts = Long.parseLong(m.group(4));
             } catch (NumberFormatException ignored) {}
-            if (ts >= minWallMs) {
+            if (isDropboxTimestampInSegment(ts, segStartWallMs, endWallMs, durMs)) {
                 matches.add(f);
             }
         }

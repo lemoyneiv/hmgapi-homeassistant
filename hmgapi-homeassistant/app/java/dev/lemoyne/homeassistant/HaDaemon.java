@@ -49,7 +49,7 @@ import java.util.TimeZone;
 public final class HaDaemon {
 
     public static final String TAG = "HmgHa";
-    public static final String VERSION = "0.1.9";
+    public static final String VERSION = "0.1.10";
     public static final int LOOPBACK_PORT = 45821;
 
     public static final File DATA_DIR = new File("/data/hmgapi/mods-data/hmgapi-homeassistant");
@@ -288,6 +288,7 @@ public final class HaDaemon {
 
         String bootId = readFirstLine(BOOT_ID_FILE);
         boolean hmgWifiOwnActive = readHmgKeepAwakeActive(bootId, now, false);
+        boolean hmgWifiAwayFromHome = readHmgKeepAwakeAwayFromHome(bootId, now);
 
         HaKeepAwakePolicy.Decision d = HaKeepAwakePolicy.evaluate(
                 now,
@@ -305,6 +306,7 @@ public final class HaDaemon {
                 everHomeWifiUpThisPark,
                 homeWifiLostSinceElapsedMs,
                 hmgWifiOwnActive,
+                hmgWifiAwayFromHome,
                 manualSleepRequested,
                 manualStayAwakeUntilElapsedMs,
                 syncCompletedThisPark,
@@ -386,6 +388,16 @@ public final class HaDaemon {
             if (!HMG_KEEPAWAKE_FILE.isFile()) return false;
             return HaKeepAwakePolicy.isHmgKeepAwakeFreshActive(
                     HaConfig.readUtf8(HMG_KEEPAWAKE_FILE), bootId, nowElapsed, checkEffective);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean readHmgKeepAwakeAwayFromHome(String bootId, long nowElapsed) {
+        try {
+            if (!HMG_KEEPAWAKE_FILE.isFile()) return false;
+            return HaKeepAwakePolicy.isHmgKeepAwakeFreshAwayFromHome(
+                    HaConfig.readUtf8(HMG_KEEPAWAKE_FILE), bootId, nowElapsed);
         } catch (Throwable ignored) {
             return false;
         }

@@ -84,6 +84,52 @@ public final class HaKeepAwakePolicy {
             boolean syncCompletedThisPark,
             long syncCompletedAtElapsed,
             boolean alreadyExpiredThisPark) {
+        return evaluate(
+                nowElapsed,
+                parkedSinceElapsed,
+                modEnabled,
+                carIgnOn,
+                openLinkEnabled,
+                pwrSt,
+                prepOff,
+                soc12v,
+                min12vFloor,
+                keepChoice,
+                liveCharging,
+                homeWifiUp,
+                everHomeWifiUpThisPark,
+                homeWifiLostSinceElapsed,
+                hmgWifiOwnActive,
+                false,
+                manualSleepRequested,
+                manualStayAwakeUntilElapsed,
+                syncCompletedThisPark,
+                syncCompletedAtElapsed,
+                alreadyExpiredThisPark);
+    }
+
+    public static Decision evaluate(
+            long nowElapsed,
+            long parkedSinceElapsed,
+            boolean modEnabled,
+            boolean carIgnOn,
+            boolean openLinkEnabled,
+            int pwrSt,
+            boolean prepOff,
+            int soc12v,
+            int min12vFloor,
+            String keepChoice,
+            boolean liveCharging,
+            boolean homeWifiUp,
+            boolean everHomeWifiUpThisPark,
+            long homeWifiLostSinceElapsed,
+            boolean hmgWifiOwnActive,
+            boolean hmgWifiAwayFromHome,
+            boolean manualSleepRequested,
+            long manualStayAwakeUntilElapsed,
+            boolean syncCompletedThisPark,
+            long syncCompletedAtElapsed,
+            boolean alreadyExpiredThisPark) {
         if (!modEnabled) {
             return new Decision(false, false, false, false, false, false, "disabled", 0L);
         }
@@ -110,8 +156,9 @@ public final class HaKeepAwakePolicy {
                 away = homeWifiLostSinceElapsed > 0L
                         && (nowElapsed - homeWifiLostSinceElapsed) >= HOME_RECONNECT_TIMEOUT_MS;
             } else {
-                away = parkedElapsed >= HOME_ACQUIRE_TIMEOUT_MS
-                        && (parkedElapsed >= HOME_ACQUIRE_HARD_CAP_MS || !hmgWifiOwnActive);
+                away = hmgWifiAwayFromHome
+                        || (parkedElapsed >= HOME_ACQUIRE_TIMEOUT_MS
+                                && (parkedElapsed >= HOME_ACQUIRE_HARD_CAP_MS || !hmgWifiOwnActive));
             }
             if (away) {
                 return new Decision(false, false, false, true, false, true, "away_from_home", 0L);
@@ -207,6 +254,28 @@ public final class HaKeepAwakePolicy {
                 return o.optBoolean("effectiveActive", false);
             }
             return o.optBoolean("active", false);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    public static boolean isHmgKeepAwakeFreshAwayFromHome(
+            String rawJson,
+            String curBootId,
+            long nowElapsed) {
+        if (rawJson == null || rawJson.trim().isEmpty()) return false;
+        try {
+            JSONObject o = new JSONObject(rawJson);
+            String fBoot = o.optString("bootId", "").trim();
+            String cBoot = curBootId == null ? "" : curBootId.trim();
+            if (!cBoot.isEmpty() && !fBoot.isEmpty() && !cBoot.equals(fBoot)) {
+                return false;
+            }
+            long upd = o.optLong("updatedAtElapsedMs", 0L);
+            if (upd > 0L && Math.abs(nowElapsed - upd) > HMG_LEASE_FRESH_MS) {
+                return false;
+            }
+            return o.optBoolean("awayFromHome", false);
         } catch (Throwable ignored) {
             return false;
         }

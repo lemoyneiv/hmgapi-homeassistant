@@ -541,6 +541,35 @@ public final class HaUnitTest {
                 HaKeepAwakePolicy.shouldWakeAppService(60_000L, 0L, 10_000L, true));
         check("throttles repeated wake attempts within 45s",
                 !HaKeepAwakePolicy.shouldWakeAppService(80_000L, 60_000L, 10_000L, true));
+
+        // 7. Silent 35s TCU wake away from home: honors hmgapi.wifi keepawake.json awayFromHome=true immediately
+        String hmgAwayJson = "{\"bootId\":\"boot-1214\",\"active\":false,\"effectiveActive\":true,"
+                + "\"awayFromHome\":true,\"updatedAtElapsedMs\":36000}\n";
+        check("parses fresh awayFromHome=true from keepawake.json",
+                HaKeepAwakePolicy.isHmgKeepAwakeFreshAwayFromHome(hmgAwayJson, "boot-1214", 37_000L));
+        check("rejects stale awayFromHome from previous boot",
+                !HaKeepAwakePolicy.isHmgKeepAwakeFreshAwayFromHome(hmgAwayJson, "boot-other", 37_000L));
+        HaKeepAwakePolicy.Decision dSilentTcu = HaKeepAwakePolicy.evaluate(
+                37_000L, 1_000L, true, false, false, 6, false,
+                86, 72, "20m", false, false, false, 0L, false, true,
+                false, 0L, false, 0L, false);
+        check("silent TCU wake releases peer lease at +36s when hmgapi.wifi reports awayFromHome=true",
+                !dSilentTcu.active && dSilentTcu.awayFromHome && dSilentTcu.expiredLatch);
+        checkEq("silent TCU wake release reason", "away_from_home", dSilentTcu.reason);
+
+        // 8. Pre-RTC (2015-01-01) cold-boot dropbox window guard excludes historical crashes from prior days
+        long preRtc2015 = 1420104604000L; // 2015-01-01
+        long oldCrashDec11 = 1796971798614L; // 3 days earlier
+        long syncedEndDec14 = 1797268800000L; // 2026-12-14
+        long segDurMs = 40_000L;
+        check("pre-RTC start + post-RTC end excludes 3-day-old dropbox entry",
+                !TelemetryRecorder.isDropboxTimestampInSegment(oldCrashDec11, preRtc2015, syncedEndDec14, segDurMs));
+        check("pre-RTC start + post-RTC end still captures genuine in-segment post-RTC crash",
+                TelemetryRecorder.isDropboxTimestampInSegment(syncedEndDec14 - 10_000L, preRtc2015, syncedEndDec14, segDurMs));
+        check("pre-RTC start + pre-RTC end (no GPS) excludes post-2020 historical dropbox entries",
+                !TelemetryRecorder.isDropboxTimestampInSegment(oldCrashDec11, preRtc2015, preRtc2015 + segDurMs, segDurMs));
+        check("pre-RTC start captures genuine early-boot pre-RTC crash on same 2015 timeline",
+                TelemetryRecorder.isDropboxTimestampInSegment(preRtc2015 + 5_000L, preRtc2015, syncedEndDec14, segDurMs));
     }
 
     private static String readCrLf(InputStream in) throws Exception {
