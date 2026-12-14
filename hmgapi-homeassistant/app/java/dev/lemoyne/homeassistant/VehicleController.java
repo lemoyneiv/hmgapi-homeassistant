@@ -186,7 +186,7 @@ public final class VehicleController {
         msg.put("vehicle", v);
 
         // Installed HMG-API version & mod list
-        msg.put("installed_mods", readInstalledModsJson(HaDaemon.STATE_JSON_FILE));
+        msg.put("installed_mods", readInstalledModsJson(HaDaemon.STATE_JSON_FILE, api, daemonSnap));
         return msg;
     }
 
@@ -347,32 +347,48 @@ public final class VehicleController {
         return a;
     }
 
+    private static volatile String cachedHmgApiVersion = "";
+    private static volatile long cachedStateSerial = -1L;
+
     public static JSONObject readInstalledModsJson(File stateJsonFile) {
-        JSONObject out = new JSONObject();
+        return readInstalledModsJson(stateJsonFile, null, null);
+    }
+
+    public static JSONObject readInstalledModsJson(File stateJsonFile, HmgApi api, JSONObject daemonSnap) {
         try {
-            if (stateJsonFile == null || !stateJsonFile.isFile()) return out;
-            JSONObject st = new JSONObject(HaConfig.readUtf8(stateJsonFile));
-            out.put("hmgapi_version", st.optString("hmgapi", ""));
-            JSONObject mods = st.optJSONObject("mods");
-            JSONObject compact = new JSONObject();
-            if (mods != null) {
-                JSONArray names = mods.names();
-                if (names != null) {
-                    for (int i = 0; i < names.length(); i++) {
-                        String id = names.optString(i, "");
-                        JSONObject m = mods.optJSONObject(id);
-                        if (m != null) {
-                            JSONObject info = new JSONObject();
-                            info.put("version", m.optString("version", ""));
-                            info.put("enabled", m.optBoolean("enabled", true));
-                            compact.put(id, info);
-                        }
-                    }
-                }
+            String rawState = (stateJsonFile != null && stateJsonFile.isFile())
+                    ? HaConfig.readUtf8(stateJsonFile) : "";
+            long serial = -1L;
+            if (!rawState.isEmpty()) {
+                try {
+                    serial = new JSONObject(rawState).optLong("serial", -1L);
+                } catch (Throwable ignored) {}
             }
-            out.put("mods", compact);
-        } catch (Throwable ignored) {}
-        return out;
+            String fallback = daemonSnap != null ? daemonSnap.optString("hmgapi_version", "").trim() : "";
+            if (fallback.isEmpty() && api != null) {
+                if (cachedHmgApiVersion.isEmpty() || (serial > 0L && serial != cachedStateSerial)) {
+                    try {
+                        HmgApi.Result res = api.call("version");
+                        if (res != null && res.code == 0) {
+                            String parsed = HaConfig.parseHmgapidVersionOutput(res.text);
+                            if (!parsed.isEmpty()) {
+                                cachedHmgApiVersion = parsed;
+                                cachedStateSerial = serial;
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                }
+                fallback = cachedHmgApiVersion;
+            } else if (!fallback.isEmpty()) {
+                cachedHmgApiVersion = fallback;
+                if (serial > 0L) cachedStateSerial = serial;
+            } else {
+                fallback = cachedHmgApiVersion;
+            }
+            return HaConfig.parseInstalledModsJson(rawState, fallback);
+        } catch (Throwable ignored) {
+            return new JSONObject();
+        }
     }
 
     private static Map<String, String> readBatched(HmgApi api, String[] keys) throws IOException {

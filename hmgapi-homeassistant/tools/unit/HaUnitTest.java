@@ -570,6 +570,24 @@ public final class HaUnitTest {
                 !TelemetryRecorder.isDropboxTimestampInSegment(oldCrashDec11, preRtc2015, preRtc2015 + segDurMs, segDurMs));
         check("pre-RTC start captures genuine early-boot pre-RTC crash on same 2015 timeline",
                 TelemetryRecorder.isDropboxTimestampInSegment(preRtc2015 + 5_000L, preRtc2015, syncedEndDec14, segDurMs));
+
+        // 9. hmgapid version output parser & installed_mods fallback HMG-API version population
+        checkEq("parses hmgapid version output",
+                "2.0.0-alpha.8",
+                HaConfig.parseHmgapidVersionOutput("hmgapid 2.0.0-alpha.8\n"));
+        String realStateJson = "{\"serial\":1797271496000,\"ble\":true,\"mods\":{"
+                + "\"hmgapi-homeassistant\":{\"enabled\":true,\"version\":\"0.1.11\"},"
+                + "\"hmgapi-openlink\":{\"enabled\":false,\"version\":\"0.3.22\"}}}";
+        JSONObject parsedMods = HaConfig.parseInstalledModsJson(realStateJson, "2.0.0-alpha.8");
+        checkEq("populates hmgapi_version from @hmgapid fallback when omitted from state.json",
+                "2.0.0-alpha.8",
+                parsedMods.optString("hmgapi_version", ""));
+        checkEq("preserves enabled mod version in installed_mods",
+                "0.1.11",
+                parsedMods.optJSONObject("mods").optJSONObject("hmgapi-homeassistant").optString("version", ""));
+        checkEq("preserves disabled mod flag in installed_mods",
+                Boolean.FALSE,
+                Boolean.valueOf(parsedMods.optJSONObject("mods").optJSONObject("hmgapi-openlink").optBoolean("enabled", true)));
     }
 
     private static String readCrLf(InputStream in) throws Exception {

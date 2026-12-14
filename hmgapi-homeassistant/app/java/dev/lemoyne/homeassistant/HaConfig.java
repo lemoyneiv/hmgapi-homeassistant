@@ -315,6 +315,55 @@ public final class HaConfig {
         return "";
     }
 
+    public static String parseHmgapidVersionOutput(String raw) {
+        if (raw == null) return "";
+        String line = raw.trim();
+        int nl = line.indexOf('\n');
+        if (nl >= 0) line = line.substring(0, nl).trim();
+        if (line.regionMatches(true, 0, "hmgapid ", 0, 8)) {
+            return line.substring(8).trim();
+        }
+        return line;
+    }
+
+    public static JSONObject parseInstalledModsJson(String stateJsonText, String fallbackHmgApiVersion) {
+        JSONObject out = new JSONObject();
+        try {
+            if (stateJsonText == null || stateJsonText.trim().isEmpty()) {
+                if (fallbackHmgApiVersion != null && !fallbackHmgApiVersion.trim().isEmpty()) {
+                    out.put("hmgapi_version", fallbackHmgApiVersion.trim());
+                    out.put("mods", new JSONObject());
+                }
+                return out;
+            }
+            JSONObject st = new JSONObject(stateJsonText);
+            String hmgVer = firstNonEmpty(
+                    st.optString("hmgapi", ""),
+                    st.optString("hmgapi_version", ""),
+                    st.optString("version", ""),
+                    fallbackHmgApiVersion);
+            out.put("hmgapi_version", hmgVer);
+            JSONObject mods = st.optJSONObject("mods");
+            JSONObject compact = new JSONObject();
+            if (mods != null) {
+                java.util.Iterator<String> it = mods.keys();
+                while (it != null && it.hasNext()) {
+                    String id = it.next();
+                    if (id == null || id.isEmpty()) continue;
+                    JSONObject m = mods.optJSONObject(id);
+                    if (m != null) {
+                        JSONObject info = new JSONObject();
+                        info.put("version", m.optString("version", ""));
+                        info.put("enabled", m.optBoolean("enabled", true));
+                        compact.put(id, info);
+                    }
+                }
+            }
+            out.put("mods", compact);
+        } catch (Throwable ignored) {}
+        return out;
+    }
+
     static String readUtf8(File f) throws IOException {
         FileInputStream fis = new FileInputStream(f);
         try {
