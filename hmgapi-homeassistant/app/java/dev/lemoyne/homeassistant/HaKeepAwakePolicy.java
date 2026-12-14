@@ -153,7 +153,8 @@ public final class HaKeepAwakePolicy {
         if (!homeWifiUp) {
             boolean away;
             if (everHomeWifiUpThisPark) {
-                away = homeWifiLostSinceElapsed > 0L
+                away = !liveCharging
+                        && homeWifiLostSinceElapsed > 0L
                         && (nowElapsed - homeWifiLostSinceElapsed) >= HOME_RECONNECT_TIMEOUT_MS;
             } else {
                 away = hmgWifiAwayFromHome

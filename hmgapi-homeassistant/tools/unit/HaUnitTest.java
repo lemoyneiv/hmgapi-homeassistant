@@ -588,6 +588,34 @@ public final class HaUnitTest {
         checkEq("preserves disabled mod flag in installed_mods",
                 Boolean.FALSE,
                 Boolean.valueOf(parsedMods.optJSONObject("mods").optJSONObject("hmgapi-openlink").optBoolean("enabled", true)));
+
+        // 10. Mid-charge router reboot / garage Wi-Fi drop (> 3m) after verified home connection never latches away_from_home
+        HaKeepAwakePolicy.Decision midChgOutage = HaKeepAwakePolicy.evaluate(
+                400_000L,   // nowElapsed
+                20_000L,    // parkedSinceElapsed
+                true,       // modEnabled
+                false,      // carIgnOn
+                false,      // openLinkEnabled
+                2,          // pwrSt (ADM)
+                false,      // prepOff
+                95,         // soc12v
+                72,         // min12vFloor
+                "20m",      // keepChoice
+                true,       // liveCharging = true
+                false,      // homeWifiUp = false (dropped)
+                true,       // everHomeWifiUpThisPark = true (verified at home!)
+                100_000L,   // homeWifiLostSinceElapsed (300s ago > 180s HOME_RECONNECT_TIMEOUT_MS)
+                true,       // hmgWifiOwnActive
+                false,      // hmgWifiAwayFromHome
+                false,      // manualSleepRequested
+                0L,         // manualStayAwakeUntilElapsed
+                true,       // syncCompletedThisPark
+                50_000L,    // syncCompletedAtElapsed
+                false);     // alreadyExpiredThisPark
+        check("mid-charge Wi-Fi outage at home keeps peer lease active", midChgOutage.active && midChgOutage.unlimited);
+        check("mid-charge Wi-Fi outage at home never sets awayFromHome or expiredLatch",
+                !midChgOutage.awayFromHome && !midChgOutage.expiredLatch);
+        checkEq("mid-charge Wi-Fi outage reason remains actively_charging", "actively_charging", midChgOutage.reason);
     }
 
     private static String readCrLf(InputStream in) throws Exception {

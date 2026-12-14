@@ -49,7 +49,7 @@ import java.util.TimeZone;
 public final class HaDaemon {
 
     public static final String TAG = "HmgHa";
-    public static final String VERSION = "0.1.11";
+    public static final String VERSION = "0.1.12";
     public static final int LOOPBACK_PORT = 45821;
 
     public static final File DATA_DIR = new File("/data/hmgapi/mods-data/hmgapi-homeassistant");
@@ -270,18 +270,20 @@ public final class HaDaemon {
         if (homeWifiUp) {
             everHomeWifiUpThisPark = true;
             homeWifiLostSinceElapsedMs = 0L;
-        } else if (everHomeWifiUpThisPark && homeWifiLostSinceElapsedMs == 0L) {
-            homeWifiLostSinceElapsedMs = now;
+        } else if (everHomeWifiUpThisPark) {
+            if (liveCharging || homeWifiLostSinceElapsedMs == 0L) {
+                homeWifiLostSinceElapsedMs = now;
+            }
         }
 
-        // Allow scheduled TOU charging start while still in ADM (pwrSt==2) at home to re-open standby,
-        // matching HomeWifiKeepAwake; never re-enter once MICOM is in DELAY_MODE (6), PRE_SYSTEM_OFF (7), or OFF (255).
+        // Allow charging start while parked at home (ADM pwrSt==2 or pre-latched DELAY_MODE pwrSt==6)
+        // to re-open standby, matching HomeWifiKeepAwake; never re-enter in PRE_SYSTEM_OFF (7) or OFF (255).
         if (leaseExpiredThisPark
                 && !wasChargingWhileParked
                 && liveCharging
-                && homeWifiUp
+                && (homeWifiUp || everHomeWifiUpThisPark)
                 && !prepOff
-                && pwrSt == 2) {
+                && (pwrSt == 2 || pwrSt == 6)) {
             leaseExpiredThisPark = false;
         }
         wasChargingWhileParked = liveCharging;
