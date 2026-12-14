@@ -20,10 +20,16 @@ from .adb_manager import (
     fetch_latest_github_release_sync,
     install_mod_zip_over_adb,
     pull_car_report_over_adb,
+    pull_diagnostic_logs_over_adb,
     pull_live_logcat_over_adb,
 )
 from .const import DOMAIN
 from .coordinator import Gen5wVehicleCoordinator
+from .github_upload import (
+    Gen5wGithubUploadError,
+    select_archives_for_upload,
+    upload_diagnostic_bundle_to_github_sync,
+)
 from .scrub import build_scrubbed_diagnostic_bundle
 
 _LOGGER = logging.getLogger(__name__)
@@ -156,6 +162,13 @@ class Gen5wAdminVehiclesView(HomeAssistantView):
                     "car_ip": coord.car_ip,
                     "adb_port": coord.adb_port,
                     "dev_adb_enabled": coord.dev_adb_enabled,
+                    "github_upload": {
+                        "configured": coord.github_logs_configured,
+                        "repo": coord.github_logs_repo,
+                        "branch": coord.github_logs_branch,
+                        "prefix": coord.github_logs_prefix,
+                        "scrub_default": coord.github_logs_scrub,
+                    },
                     "state": coord.state,
                     "queued_commands": coord.queued_commands,
                     "last_command_result": coord.last_command_result,
@@ -310,6 +323,95 @@ class Gen5wAdminAdbView(HomeAssistantView):
             return web.json_response({"ok": False, "error": str(err)}, status=500)
 
 
+class Gen5wAdminGithubUploadView(HomeAssistantView):
+    """HA-authenticated endpoint packaging telemetry & optional ADB logs and uploading to GitHub."""
+
+    url = "/api/gen5w/admin/upload_github/{vehicle_id}"
+    name = "api:gen5w:admin_upload_github"
+    requires_auth = True
+
+    async def post(self, request: web.Request, vehicle_id: str) -> web.Response:
+        user = request.get("hass_user")
+        if user is not None and not user.is_admin:
+            return web.json_response(
+                {"ok": False, "error": "Admin privileges required to upload diagnostic bundles"},
+                status=403,
+            )
+
+        hass: HomeAssistant = request.app["hass"]
+        coord = _get_coordinator_by_vid(hass, vehicle_id)
+        if coord is None:
+            return web.json_response({"ok": False, "error": "unknown_vehicle"}, status=404)
+
+        if not coord.github_logs_configured:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "error": (
+                        "GitHub upload is not configured yet. Open Settings -> Devices & Services -> "
+                        "Gen5W -> Configure and enter your GitHub Logs Repository and Personal Access Token."
+                    ),
+                },
+                status=400,
+            )
+
+        try:
+            body = await request.json()
+        except ValueError:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+
+        scope = str(body.get("scope") or "24h").strip()
+        session_id = str(body.get("session_id") or "").strip() or None
+        note = str(body.get("note") or "").strip()
+        include_adb = bool(body.get("include_adb", False))
+        scrub_pii = bool(body.get("scrub_pii", coord.github_logs_scrub))
+
+        adb_logs: dict[str, bytes] = {}
+        adb_status = "not requested"
+        if include_adb:
+            host = str(body.get("car_ip") or coord.car_ip).strip()
+            port = int(body.get("adb_port") or coord.adb_port)
+            if not host:
+                adb_status = "skipped (no Car IP configured)"
+            else:
+                try:
+                    adb_logs = await pull_diagnostic_logs_over_adb(host, port)
+                    adb_status = f"captured {len(adb_logs)} live file(s) from {host}:{port}"
+                except Exception as err:
+                    adb_status = f"skipped (head unit asleep/unreachable over ADB: {err})"
+
+        def _package_and_upload_sync() -> dict[str, Any]:
+            sessions, archive_paths = select_archives_for_upload(coord.store, scope=scope, session_id=session_id)
+            if not archive_paths and not adb_logs and not coord.state:
+                raise Gen5wGithubUploadError("No telemetry archives, live state, or ADB logs available to upload.")
+            return upload_diagnostic_bundle_to_github_sync(
+                repo=coord.github_logs_repo,
+                branch=coord.github_logs_branch,
+                prefix=coord.github_logs_prefix,
+                token=coord.github_logs_token,
+                vehicle_id=coord.vehicle_id,
+                vehicle_name=coord.vehicle_name,
+                sessions=sessions,
+                archive_paths=archive_paths,
+                live_state=coord.state,
+                note=note,
+                adb_logs=adb_logs,
+                adb_status=adb_status,
+                scrub_pii=scrub_pii,
+            )
+
+        try:
+            res = await hass.async_add_executor_job(_package_and_upload_sync)
+            return web.json_response(res)
+        except Gen5wGithubUploadError as err:
+            return web.json_response({"ok": False, "error": str(err)}, status=400)
+        except Exception as err:
+            _LOGGER.exception("Gen5W GitHub diagnostic upload failed")
+            return web.json_response({"ok": False, "error": str(err)}, status=500)
+
+
 def async_register_http_views(hass: HomeAssistant) -> None:
     """Register all Gen5W HTTP & WebSocket endpoints once per Home Assistant process."""
     domain_data = hass.data.setdefault(DOMAIN, {})
@@ -324,6 +426,7 @@ def async_register_http_views(hass: HomeAssistant) -> None:
         Gen5wAdminCommandView(),
         Gen5wAdminScrubbedExportView(),
         Gen5wAdminAdbView(),
+        Gen5wAdminGithubUploadView(),
     ):
         hass.http.register_view(view)
     domain_data["views_registered"] = True

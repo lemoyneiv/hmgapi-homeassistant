@@ -78,13 +78,16 @@ async def _async_register_panel_once(hass: HomeAssistant) -> None:
     except Exception:
         hass.http.register_static_path("/gen5w_static", panel_dir, cache_headers=False)
 
+    panel_file = Path(panel_dir) / "gen5w-panel.js"
+    panel_ver = f"{VERSION}-{int(panel_file.stat().st_mtime)}" if panel_file.is_file() else VERSION
+
     await panel_custom.async_register_panel(
         hass,
         webcomponent_name="gen5w-garage-panel",
         frontend_url_path="gen5w",
         sidebar_title="Gen5W",
         sidebar_icon="mdi:car-electric",
-        module_url=f"/gen5w_static/gen5w-panel.js?v={VERSION}",
+        module_url=f"/gen5w_static/gen5w-panel.js?v={panel_ver}",
         require_admin=False,
     )
     domain_data["panel_registered"] = True

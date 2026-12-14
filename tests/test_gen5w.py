@@ -592,5 +592,132 @@ class Gen5wIntegrationTest(unittest.TestCase):
             self.assertEqual(st.latest_charge()["id"], "20261212-050000-chg1")
 
 
+class TestGithubDiagnosticUpload(unittest.TestCase):
+    def test_normalize_repo_and_prefix(self) -> None:
+        from custom_components.gen5w import github_upload
+
+        self.assertEqual(github_upload.normalize_repo("lemoyneiv/openlink-logs"), "lemoyneiv/openlink-logs")
+        self.assertEqual(
+            github_upload.normalize_repo("https://github.com/lemoyneiv/openlink-logs/tree/main/probes"),
+            "lemoyneiv/openlink-logs",
+        )
+        self.assertEqual(github_upload.normalize_prefix(" /probes/custom/ "), "probes/custom")
+        self.assertEqual(github_upload.normalize_prefix(""), "probes")
+        with self.assertRaises(github_upload.Gen5wGithubUploadError):
+            github_upload.normalize_repo("not-a-valid-repo")
+
+    def test_build_bundle_and_mock_github_upload(self) -> None:
+        import base64
+        from unittest import mock
+        from custom_components.gen5w import github_upload, store
+
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            summary = json.dumps({"segmentId": "20261213-210917-test", "kind": "drive", "tripKm": 8.0, "durationSec": 600}).encode()
+            ti = tarfile.TarInfo("summary.json")
+            ti.size = len(summary)
+            tf.addfile(ti, io.BytesIO(summary))
+            driving = (json.dumps({"k": "ev", "lat": 42.3951, "lon": -88.1609, "hvSoc": 74.0}) + "\n").encode()
+            ti2 = tarfile.TarInfo("driving.ndjson")
+            ti2.size = len(driving)
+            tf.addfile(ti2, io.BytesIO(driving))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            st = store.Gen5wTelemetryStore(Path(tmp), "ioniq-5-d4eb0d")
+            st.ingest_archive("2026-12-13__neev__gen5w-drive-20261213-210917.tar.gz", "drive", buf.getvalue())
+
+            sessions, paths = github_upload.select_archives_for_upload(st, scope="selected", session_id="20261213-210917-test")
+            self.assertEqual(len(sessions), 1)
+            self.assertEqual(len(paths), 1)
+
+            live_state = {
+                "mod_version": "0.1.9",
+                "vehicle": {"hv_soc": 80, "soc_12v": 95, "power_mode": "dark_standby"},
+                "network": {"wifi_ip": "192.168.1.44", "wifi_rssi": -64, "adb_active": True},
+                "installed_mods": {"mods": {"hmgapi-homeassistant": {"enabled": True, "version": "0.1.9"}}},
+            }
+            adb_logs = {"hmgapi_wifi.log": b"12-13 15:09:34 connected 192.168.1.44 AA:BB:CC:DD:EE:FF\n"}
+
+            # Unscrubbed bundle keeps full IP/MAC/GPS
+            raw_bundle, readme = github_upload.build_github_diagnostic_bundle(
+                vehicle_id="ioniq-5-d4eb0d",
+                vehicle_name="Ioniq 5",
+                bundle_filename="gen5w-bundle-20261213-184000.tar.gz",
+                sessions=sessions,
+                archive_paths=paths,
+                live_state=live_state,
+                note="Test drive note",
+                adb_logs=adb_logs,
+                adb_status="captured 1 live file(s)",
+                scrub_pii=False,
+                now_ts=1797208800,
+            )
+            self.assertIn("Test drive note", readme)
+            self.assertIn("hmgapi-homeassistant@0.1.9", readme)
+            with tarfile.open(fileobj=io.BytesIO(raw_bundle), mode="r:gz") as tf:
+                names = set(tf.getnames())
+                self.assertIn("README.md", names)
+                self.assertIn("latest_state.json", names)
+                self.assertIn("archives/2026-12-13__neev__gen5w-drive-20261213-210917.tar.gz", names)
+                self.assertIn("headunit-logs/hmgapi_wifi.log", names)
+                wifi_raw = tf.extractfile("headunit-logs/hmgapi_wifi.log").read().decode("utf-8")
+                self.assertIn("192.168.1.44", wifi_raw)
+
+            # Scrubbed bundle strips IPs, MACs, and GPS
+            scrub_bundle, _ = github_upload.build_github_diagnostic_bundle(
+                vehicle_id="ioniq-5-d4eb0d",
+                vehicle_name="Ioniq 5",
+                bundle_filename="gen5w-bundle-20261213-184000.tar.gz",
+                sessions=sessions,
+                archive_paths=paths,
+                live_state=live_state,
+                adb_logs=adb_logs,
+                scrub_pii=True,
+                now_ts=1797208800,
+            )
+            with tarfile.open(fileobj=io.BytesIO(scrub_bundle), mode="r:gz") as tf:
+                wifi_clean = tf.extractfile("headunit-logs/hmgapi_wifi.log").read().decode("utf-8")
+                self.assertNotIn("192.168.1.44", wifi_clean)
+                self.assertNotIn("AA:BB:CC:DD:EE:FF", wifi_clean)
+
+            calls: list[tuple[str, str, dict | None]] = []
+
+            def fake_req(method: str, url: str, token: str, body: dict | None = None, timeout: float = 30.0):
+                calls.append((method, url, body))
+                if method == "GET":
+                    return 200, {"sha": "oldreadme123"}
+                return 201, {
+                    "content": {"html_url": "https://github.com/lemoyneiv/openlink-logs/blob/main/mock"},
+                    "commit": {"sha": "abc123456789deadbeef"},
+                }
+
+            with mock.patch.object(github_upload, "_github_request_json", side_effect=fake_req):
+                res = github_upload.upload_diagnostic_bundle_to_github_sync(
+                    repo="lemoyneiv/openlink-logs",
+                    branch="main",
+                    prefix="probes",
+                    token="ghp_testtoken123",
+                    vehicle_id="ioniq-5-d4eb0d",
+                    vehicle_name="Ioniq 5",
+                    sessions=sessions,
+                    archive_paths=paths,
+                    live_state=live_state,
+                    note="Check Park 2",
+                    adb_logs=adb_logs,
+                    adb_status="captured 1 live file(s)",
+                    scrub_pii=False,
+                    now_ts=1797208800,
+                )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["archive_count"], 1)
+            self.assertEqual(res["adb_file_count"], 1)
+            self.assertEqual(res["commit_sha"], "abc123456789")
+            # 1 PUT for bundle + 1 GET sha + 1 PUT for README.md
+            self.assertEqual([c[0] for c in calls], ["PUT", "GET", "PUT"])
+            self.assertEqual(calls[2][2]["sha"], "oldreadme123")
+            decoded_readme = base64.b64decode(calls[2][2]["content"]).decode("utf-8")
+            self.assertIn("Check Park 2", decoded_readme)
+
+
 if __name__ == "__main__":
     unittest.main()

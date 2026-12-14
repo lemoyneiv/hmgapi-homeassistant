@@ -16,6 +16,11 @@ from .const import (
     CONF_ADB_PORT,
     CONF_CAR_IP,
     CONF_ENABLE_DEV_ADB,
+    CONF_GITHUB_LOGS_BRANCH,
+    CONF_GITHUB_LOGS_PREFIX,
+    CONF_GITHUB_LOGS_REPO,
+    CONF_GITHUB_LOGS_SCRUB,
+    CONF_GITHUB_LOGS_TOKEN,
     CONF_HA_URL,
     CONF_QUICK_ACTIONS,
     CONF_SCOPED_TOKEN,
@@ -23,6 +28,8 @@ from .const import (
     CONF_VEHICLE_ID,
     CONF_VEHICLE_NAME,
     DEFAULT_ADB_PORT,
+    DEFAULT_GITHUB_LOGS_BRANCH,
+    DEFAULT_GITHUB_LOGS_PREFIX,
     DOMAIN,
     EVENT_BUTTON_PRESSED,
     EVENT_COMMAND_ACK,
@@ -119,6 +126,36 @@ class Gen5wVehicleCoordinator:
     @property
     def dev_adb_enabled(self) -> bool:
         return bool(self.entry.options.get(CONF_ENABLE_DEV_ADB, False))
+
+    @property
+    def github_logs_repo(self) -> str:
+        return str(self.entry.options.get(CONF_GITHUB_LOGS_REPO, "") or "").strip()
+
+    @property
+    def github_logs_branch(self) -> str:
+        return (
+            str(self.entry.options.get(CONF_GITHUB_LOGS_BRANCH, DEFAULT_GITHUB_LOGS_BRANCH) or "").strip()
+            or DEFAULT_GITHUB_LOGS_BRANCH
+        )
+
+    @property
+    def github_logs_prefix(self) -> str:
+        return (
+            str(self.entry.options.get(CONF_GITHUB_LOGS_PREFIX, DEFAULT_GITHUB_LOGS_PREFIX) or "").strip()
+            or DEFAULT_GITHUB_LOGS_PREFIX
+        )
+
+    @property
+    def github_logs_token(self) -> str:
+        return str(self.entry.options.get(CONF_GITHUB_LOGS_TOKEN, "") or "").strip()
+
+    @property
+    def github_logs_scrub(self) -> bool:
+        return bool(self.entry.options.get(CONF_GITHUB_LOGS_SCRUB, False))
+
+    @property
+    def github_logs_configured(self) -> bool:
+        return bool(self.github_logs_repo and self.github_logs_token)
 
     @property
     def quick_actions(self) -> list[dict[str, str]]:

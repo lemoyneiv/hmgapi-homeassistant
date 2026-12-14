@@ -34,7 +34,12 @@
           "adb_port": "Wireless ADB TCP Port",
           "unlock_pin": "Door Unlock PIN (leave empty for no PIN)",
           "quick_actions": "In-Car Quick Actions (entity_id|Label|Subtitle, one per line)",
-          "enable_dev_adb": "Enable Developer ADB Shell command service"
+          "enable_dev_adb": "Enable Developer ADB Shell command service",
+          "github_logs_repo": "GitHub Logs Repository (owner/repo, e.g. lemoyneiv/openlink-logs)",
+          "github_logs_branch": "GitHub Logs Branch",
+          "github_logs_prefix": "GitHub Logs Folder Prefix (e.g. probes)",
+          "github_logs_token": "GitHub Personal Access Token (leave blank to keep saved; enter CLEAR to remove)",
+          "github_logs_scrub": "Scrub GPS/PII by default when uploading to GitHub"
         }
       }
     }

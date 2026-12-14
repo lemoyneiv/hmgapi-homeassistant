@@ -18,9 +18,16 @@ CONF_UNLOCK_PIN = "unlock_pin"
 CONF_QUICK_ACTIONS = "quick_actions"
 CONF_ENABLE_DEV_ADB = "enable_dev_adb"
 CONF_DISABLE_OPENLINK_ON_BOOTSTRAP = "disable_openlink"
+CONF_GITHUB_LOGS_REPO = "github_logs_repo"
+CONF_GITHUB_LOGS_BRANCH = "github_logs_branch"
+CONF_GITHUB_LOGS_PREFIX = "github_logs_prefix"
+CONF_GITHUB_LOGS_TOKEN = "github_logs_token"
+CONF_GITHUB_LOGS_SCRUB = "github_logs_scrub"
 
 DEFAULT_ADB_PORT = 5555
 DEFAULT_VEHICLE_NAME = "Ioniq 5"
+DEFAULT_GITHUB_LOGS_BRANCH = "main"
+DEFAULT_GITHUB_LOGS_PREFIX = "probes"
 COMMAND_QUEUE_TTL_SEC = 12 * 3600
 MAX_QUEUED_COMMANDS = 25
 

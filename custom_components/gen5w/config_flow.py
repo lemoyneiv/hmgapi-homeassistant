@@ -21,6 +21,11 @@ from .const import (
     CONF_CAR_IP,
     CONF_DISABLE_OPENLINK_ON_BOOTSTRAP,
     CONF_ENABLE_DEV_ADB,
+    CONF_GITHUB_LOGS_BRANCH,
+    CONF_GITHUB_LOGS_PREFIX,
+    CONF_GITHUB_LOGS_REPO,
+    CONF_GITHUB_LOGS_SCRUB,
+    CONF_GITHUB_LOGS_TOKEN,
     CONF_HA_URL,
     CONF_QUICK_ACTIONS,
     CONF_SCOPED_TOKEN,
@@ -28,6 +33,8 @@ from .const import (
     CONF_VEHICLE_ID,
     CONF_VEHICLE_NAME,
     DEFAULT_ADB_PORT,
+    DEFAULT_GITHUB_LOGS_BRANCH,
+    DEFAULT_GITHUB_LOGS_PREFIX,
     DEFAULT_VEHICLE_NAME,
     DOMAIN,
 )
@@ -180,10 +187,27 @@ class Gen5wOptionsFlow(config_entries.OptionsFlow):
         self._entry = entry
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> Any:
-        if user_input is not None:
-            return self.async_create_entry(title="", data=user_input)
-
         cur = {**self._entry.data, **self._entry.options}
+        if user_input is not None:
+            merged = dict(user_input)
+            raw_token = str(merged.get(CONF_GITHUB_LOGS_TOKEN) or "").strip()
+            if raw_token.upper() == "CLEAR":
+                merged[CONF_GITHUB_LOGS_TOKEN] = ""
+            elif not raw_token:
+                merged[CONF_GITHUB_LOGS_TOKEN] = str(cur.get(CONF_GITHUB_LOGS_TOKEN, "") or "")
+            else:
+                merged[CONF_GITHUB_LOGS_TOKEN] = raw_token
+            merged[CONF_GITHUB_LOGS_REPO] = str(merged.get(CONF_GITHUB_LOGS_REPO) or "").strip()
+            merged[CONF_GITHUB_LOGS_BRANCH] = (
+                str(merged.get(CONF_GITHUB_LOGS_BRANCH) or DEFAULT_GITHUB_LOGS_BRANCH).strip()
+                or DEFAULT_GITHUB_LOGS_BRANCH
+            )
+            merged[CONF_GITHUB_LOGS_PREFIX] = (
+                str(merged.get(CONF_GITHUB_LOGS_PREFIX) or DEFAULT_GITHUB_LOGS_PREFIX).strip()
+                or DEFAULT_GITHUB_LOGS_PREFIX
+            )
+            return self.async_create_entry(title="", data=merged)
+
         schema = vol.Schema(
             {
                 vol.Required(CONF_HA_URL, default=str(cur.get(CONF_HA_URL, ""))): str,
@@ -192,6 +216,17 @@ class Gen5wOptionsFlow(config_entries.OptionsFlow):
                 vol.Optional(CONF_UNLOCK_PIN, default=str(cur.get(CONF_UNLOCK_PIN, ""))): str,
                 vol.Optional(CONF_QUICK_ACTIONS, default=str(cur.get(CONF_QUICK_ACTIONS, ""))): str,
                 vol.Optional(CONF_ENABLE_DEV_ADB, default=bool(cur.get(CONF_ENABLE_DEV_ADB, False))): bool,
+                vol.Optional(CONF_GITHUB_LOGS_REPO, default=str(cur.get(CONF_GITHUB_LOGS_REPO, ""))): str,
+                vol.Optional(
+                    CONF_GITHUB_LOGS_BRANCH,
+                    default=str(cur.get(CONF_GITHUB_LOGS_BRANCH, DEFAULT_GITHUB_LOGS_BRANCH)),
+                ): str,
+                vol.Optional(
+                    CONF_GITHUB_LOGS_PREFIX,
+                    default=str(cur.get(CONF_GITHUB_LOGS_PREFIX, DEFAULT_GITHUB_LOGS_PREFIX)),
+                ): str,
+                vol.Optional(CONF_GITHUB_LOGS_TOKEN, default=""): str,
+                vol.Optional(CONF_GITHUB_LOGS_SCRUB, default=bool(cur.get(CONF_GITHUB_LOGS_SCRUB, False))): bool,
             }
         )
         return self.async_show_form(step_id="init", data_schema=schema)

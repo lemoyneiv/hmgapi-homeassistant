@@ -370,6 +370,49 @@ async def pull_live_logcat_over_adb(host: str, port: int, lines: int = 400) -> s
         return await adb.shell(f"/system/bin/logcat -d -v time -t {capped}", timeout=20.0)
 
 
+async def pull_diagnostic_logs_over_adb(
+    host: str,
+    port: int,
+    *,
+    max_file_bytes: int = 1_500_000,
+) -> dict[str, bytes]:
+    """Pull live HMG-API, mod, NEMESIS, and logcat diagnostic files sequentially over one ADB connection."""
+    commands: list[tuple[str, str]] = [
+        ("hmgapi_wifi.log", "nemesis root -c 'cat /data/hmgapi/logs/hmgapi/wifi.log 2>/dev/null'"),
+        ("hmgapi_vehicle.log", "nemesis root -c 'cat /data/hmgapi/logs/hmgapi/vehicle.log 2>/dev/null'"),
+        ("hmgapi_log.log", "nemesis root -c 'cat /data/hmgapi/logs/hmgapi/log.log 2>/dev/null'"),
+        ("eq_engine_boot.log", "nemesis root -c 'cat /data/hmgapi/logs/eq-engine/boot.log 2>/dev/null'"),
+        ("comfort_welcome.log", "nemesis root -c 'cat /data/hmgapi/logs/hmgapi-comfort/welcome.log 2>/dev/null'"),
+        ("services.status", "nemesis root -c 'cat /data/hmgapi/state/services.status 2>/dev/null'"),
+        ("keepawake.json", "nemesis root -c 'cat /data/hmgapi/public/keepawake.json 2>/dev/null'"),
+        ("openlink-keepawake.json", "nemesis root -c 'cat /data/hmgapi/public/openlink-keepawake.json 2>/dev/null'"),
+        (
+            "live_events.ndjson",
+            f"nemesis root -c 'cat /data/hmgapi/mods-data/{MOD_ID}/telemetry/telemetry-live/events.ndjson 2>/dev/null'",
+        ),
+        ("manager_update.log", "nemesis root -c 'cat /data/nemesis/logs/manager/update.log 2>/dev/null'"),
+        ("manager_network.log", "nemesis root -c 'cat /data/nemesis/logs/manager/network.log 2>/dev/null'"),
+        ("nemesis.log", "nemesis root -c 'cat /data/nemesis/nemesis.log 2>/dev/null'"),
+        ("nemesis_info.txt", "nemesis version; nemesis pkg-list"),
+        ("ps.txt", "ps"),
+        ("logcat_main.txt", "/system/bin/logcat -d -v threadtime -t 3000"),
+    ]
+    out: dict[str, bytes] = {}
+    async with AsyncGen5wAdbClient(host, port, timeout=20.0) as adb:
+        for name, cmd in commands:
+            try:
+                text = await adb.shell(cmd, timeout=20.0)
+                if not text or not text.strip():
+                    continue
+                raw = text.encode("utf-8", errors="replace")
+                if len(raw) > max_file_bytes:
+                    raw = b"... [truncated to tail] ...\n" + raw[-max_file_bytes:]
+                out[name] = raw
+            except Exception:
+                continue
+    return out
+
+
 def fetch_latest_github_release_sync(repo: str = GITHUB_REPO) -> dict[str, Any] | None:
     """Fetch latest GitHub Release metadata & signed .hmgapi.zip asset URL (runs in executor)."""
     url = f"https://api.github.com/repos/{repo}/releases/latest"

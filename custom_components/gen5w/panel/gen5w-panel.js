@@ -15,6 +15,14 @@ class Gen5wGaragePanel extends HTMLElement {
     this._logFilter = "";
     this._adbOutput = "";
     this._busy = false;
+    this._ghScope = "24h";
+    this._ghNote = "";
+    this._ghIncludeAdb = null;
+    this._ghScrub = null;
+    this._ghBusy = false;
+    this._ghStatus = "";
+    this._ghResult = null;
+    this._ghError = "";
     this._initialized = false;
   }
 
@@ -128,6 +136,11 @@ class Gen5wGaragePanel extends HTMLElement {
     this._selectedSessionId = "";
     this._sessionDetail = null;
     this._adbOutput = "";
+    this._ghIncludeAdb = null;
+    this._ghScrub = null;
+    this._ghStatus = "";
+    this._ghResult = null;
+    this._ghError = "";
     const cur = this._currentVehicle();
     if (cur && cur.sessions && cur.sessions.length > 0) {
       this._selectedSessionId = cur.sessions[0].id;
@@ -194,6 +207,64 @@ class Gen5wGaragePanel extends HTMLElement {
       this._adbOutput = "Scrubbed bundle export failed: " + err;
     }
     this._updateView();
+  }
+
+  async _uploadLogsToGithub() {
+    const v = this._currentVehicle();
+    if (!v || this._ghBusy) return;
+    const gh = v.github_upload || {};
+    if (!gh.configured) {
+      this._ghError =
+        "GitHub upload is not configured yet. Open Settings → Devices & Services → Gen5W → Configure and enter your GitHub Logs Repository and Personal Access Token.";
+      this._ghResult = null;
+      this._updateView();
+      return;
+    }
+    const scopeEl = this.shadowRoot.getElementById("gh-scope");
+    const noteEl = this.shadowRoot.getElementById("gh-note");
+    const adbEl = this.shadowRoot.getElementById("gh-adb");
+    const scrubEl = this.shadowRoot.getElementById("gh-scrub");
+    const ipInput = this.shadowRoot.getElementById("adb-ip-input");
+
+    this._ghScope = (scopeEl && scopeEl.value) || this._ghScope || "24h";
+    this._ghNote = (noteEl && noteEl.value) || "";
+    this._ghIncludeAdb = adbEl ? !!adbEl.checked : Boolean(v.online);
+    this._ghScrub = scrubEl ? !!scrubEl.checked : Boolean(gh.scrub_default);
+
+    this._ghBusy = true;
+    this._ghError = "";
+    this._ghResult = null;
+    this._ghStatus = `Packaging ${this._ghScope} logs${this._ghIncludeAdb ? " + pulling live ADB logs" : ""} and uploading to ${gh.repo}...`;
+    this._updateView();
+
+    try {
+      const res = await this._apiFetch(`/api/gen5w/admin/upload_github/${encodeURIComponent(v.vehicle_id)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          scope: this._ghScope,
+          session_id: this._selectedSessionId || "",
+          note: this._ghNote,
+          include_adb: this._ghIncludeAdb,
+          scrub_pii: this._ghScrub,
+          car_ip: (ipInput && ipInput.value.trim()) || v.car_ip || "",
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data || !data.ok) {
+        this._ghError = (data && data.error) || `Upload failed (HTTP ${res.status})`;
+        this._ghStatus = "";
+      } else {
+        this._ghResult = data;
+        this._ghStatus = "";
+      }
+    } catch (err) {
+      this._ghError = `GitHub upload request failed: ${err}`;
+      this._ghStatus = "";
+    } finally {
+      this._ghBusy = false;
+      this._updateView();
+    }
   }
 
   async _runAdbAction(action, extra = {}) {
@@ -354,7 +425,44 @@ class Gen5wGaragePanel extends HTMLElement {
           gap: 6px;
         }
         button.primary { background: #0284c7; border-color: #38bdf8; color: #fff; }
-        button:hover, .file-label:hover { filter: brightness(1.12); }
+        button:disabled { opacity: 0.55; cursor: not-allowed; }
+        button:hover:not(:disabled), .file-label:hover { filter: brightness(1.12); }
+        .check-label {
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+          font-size: 13px;
+          color: #cbd5e1;
+          cursor: pointer;
+          user-select: none;
+        }
+        .gh-banner {
+          margin-top: 10px;
+          padding: 10px 12px;
+          border-radius: 8px;
+          font-size: 13px;
+          line-height: 1.45;
+        }
+        .gh-banner.ok {
+          background: rgba(34,197,94,0.12);
+          border: 1px solid rgba(34,197,94,0.4);
+          color: #bbf7d0;
+        }
+        .gh-banner.err {
+          background: rgba(239,68,68,0.14);
+          border: 1px solid rgba(239,68,68,0.45);
+          color: #fecaca;
+        }
+        .gh-banner.info {
+          background: rgba(56,189,248,0.12);
+          border: 1px solid rgba(56,189,248,0.35);
+          color: #bae6fd;
+        }
+        .gh-banner a {
+          color: #38bdf8;
+          font-weight: 600;
+          text-decoration: underline;
+        }
         .split {
           display: grid;
           grid-template-columns: 320px 1fr;
@@ -537,6 +645,65 @@ class Gen5wGaragePanel extends HTMLElement {
         </div>
       </div>
 
+      <div class="card" style="margin-bottom: 16px;">
+        <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;">
+          <div>
+            <div style="font-weight:700;">Package & Upload Diagnostic Logs to GitHub</div>
+            <div class="subtitle">
+              ${
+                v.github_upload && v.github_upload.configured
+                  ? `Target: <code>${this._esc(v.github_upload.repo)}</code> @ <code>${this._esc(v.github_upload.branch)}</code> / <code>${this._esc(v.github_upload.prefix)}/YYYY-MM-DD/${this._esc(v.vehicle_id)}/</code>`
+                  : `Not configured yet — set <b>GitHub Logs Repository</b> & <b>Personal Access Token</b> in <b>Settings → Devices & Services → Gen5W → Configure</b>.`
+              }
+            </div>
+          </div>
+          <span class="pill ${v.github_upload && v.github_upload.configured ? "online" : "offline"}">
+            ${v.github_upload && v.github_upload.configured ? "● GitHub Upload Ready" : "○ PAT Not Configured"}
+          </span>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;">
+          <select id="gh-scope" title="Which telemetry sessions to package">
+            <option value="24h" ${this._ghScope === "24h" ? "selected" : ""}>Last 24 hours</option>
+            <option value="selected" ${this._ghScope === "selected" ? "selected" : ""}>Selected session only</option>
+            <option value="latest_10" ${this._ghScope === "latest_10" ? "selected" : ""}>Last 10 sessions</option>
+            <option value="latest_25" ${this._ghScope === "latest_25" ? "selected" : ""}>Last 25 sessions</option>
+          </select>
+          <input
+            id="gh-note"
+            type="text"
+            style="min-width:240px;flex:1;"
+            placeholder="Optional note (e.g. Audio stutter on boot, screen blank on park)..."
+            value="${this._esc(this._ghNote)}"
+          />
+          <label class="check-label" title="Pull live hmgapi, eq-engine, nemesis, and logcat files over Wireless ADB if the car is awake">
+            <input id="gh-adb" type="checkbox" ${(this._ghIncludeAdb === null ? Boolean(v.online) : this._ghIncludeAdb) ? "checked" : ""} />
+            Include live ADB logs (if awake)
+          </label>
+          <label class="check-label" title="Strip GPS coordinates, LAN IPs, MACs, SSIDs, and VINs before uploading">
+            <input id="gh-scrub" type="checkbox" ${(this._ghScrub === null ? Boolean(v.github_upload && v.github_upload.scrub_default) : this._ghScrub) ? "checked" : ""} />
+            Scrub GPS/PII
+          </label>
+          <button id="btn-gh-upload" class="primary" ${this._ghBusy || !(v.github_upload && v.github_upload.configured) ? "disabled" : ""}>
+            ${this._ghBusy ? "Packaging & Uploading..." : "Package & Upload to GitHub"}
+          </button>
+        </div>
+        ${this._ghStatus ? `<div class="gh-banner info">${this._esc(this._ghStatus)}</div>` : ""}
+        ${this._ghError ? `<div class="gh-banner err">${this._esc(this._ghError)}</div>` : ""}
+        ${
+          this._ghResult
+            ? `<div class="gh-banner ok">
+                <b>Uploaded cleanly</b> (${this._ghResult.archive_count || 0} archive${this._ghResult.archive_count === 1 ? "" : "s"},
+                ${this._ghResult.adb_file_count || 0} live ADB log${this._ghResult.adb_file_count === 1 ? "" : "s"},
+                ${((this._ghResult.bundle_bytes || 0) / 1024).toFixed(1)} KB, commit <code>${this._esc(this._ghResult.commit_sha || "")}</code>) —
+                <a href="${this._esc(this._ghResult.folder_url)}" target="_blank" rel="noopener noreferrer">Open GitHub Folder</a> •
+                <a href="${this._esc(this._ghResult.readme_url)}" target="_blank" rel="noopener noreferrer">README.md</a> •
+                <a href="${this._esc(this._ghResult.bundle_url)}" target="_blank" rel="noopener noreferrer">Bundle .tar.gz</a>
+                ${this._ghResult.adb_status ? `<div style="margin-top:4px;opacity:0.85;">ADB capture: ${this._esc(this._ghResult.adb_status)}</div>` : ""}
+              </div>`
+            : ""
+        }
+      </div>
+
       <div class="card">
         <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;">
           <div>
@@ -564,6 +731,16 @@ class Gen5wGaragePanel extends HTMLElement {
     this.shadowRoot.getElementById("btn-units").onclick = () => this._cycleUnits();
     this.shadowRoot.getElementById("btn-refresh").onclick = () => this._loadVehicles();
     this.shadowRoot.getElementById("btn-scrub").onclick = () => this._downloadScrubbedBundle();
+    const ghScopeEl = this.shadowRoot.getElementById("gh-scope");
+    if (ghScopeEl) ghScopeEl.onchange = (e) => { this._ghScope = e.target.value; };
+    const ghNoteEl = this.shadowRoot.getElementById("gh-note");
+    if (ghNoteEl) ghNoteEl.oninput = (e) => { this._ghNote = e.target.value; };
+    const ghAdbEl = this.shadowRoot.getElementById("gh-adb");
+    if (ghAdbEl) ghAdbEl.onchange = (e) => { this._ghIncludeAdb = !!e.target.checked; };
+    const ghScrubEl = this.shadowRoot.getElementById("gh-scrub");
+    if (ghScrubEl) ghScrubEl.onchange = (e) => { this._ghScrub = !!e.target.checked; };
+    const ghBtn = this.shadowRoot.getElementById("btn-gh-upload");
+    if (ghBtn) ghBtn.onclick = () => this._uploadLogsToGithub();
     this.shadowRoot.getElementById("btn-adb-bootstrap").onclick = () =>
       this._runAdbAction("bootstrap", { disable_openlink: true });
     this.shadowRoot.getElementById("btn-adb-report").onclick = () => this._runAdbAction("car_report");
