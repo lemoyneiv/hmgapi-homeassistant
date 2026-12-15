@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import struct
 import time
 import urllib.request
+import zipfile
 from typing import Any
 
 from .const import DEFAULT_ADB_PORT, GITHUB_REPO, LEGACY_OPENLINK_MOD_ID, MOD_ID
@@ -323,30 +325,111 @@ async def bootstrap_vehicle_over_adb(
     return {"ok": True, "steps": steps}
 
 
+def detect_mod_package_format(filename: str, zip_bytes: bytes) -> dict[str, str]:
+    """Auto-detect whether an uploaded .zip is a NEMESIS package or an HMG-API mod archive."""
+    pkg_id = ""
+    pkg_name = ""
+    pkg_version = ""
+    fmt = ""
+
+    try:
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+            names = zf.namelist()
+            lower_map = {n.lower(): n for n in names}
+            if "nemesis.data" in lower_map:
+                fmt = "nemesis"
+                raw = zf.read(lower_map["nemesis.data"]).decode("utf-8", errors="replace")
+                for line in raw.splitlines():
+                    s = line.strip()
+                    if not s or s.startswith("#") or s.startswith("[") or "=" not in s:
+                        continue
+                    k, v = s.split("=", 1)
+                    k = k.strip().lower()
+                    v = v.strip().strip('"').strip("'")
+                    if k == "id" and not pkg_id:
+                        pkg_id = v
+                    elif k == "name" and not pkg_name:
+                        pkg_name = v
+                    elif k == "package-version" and not pkg_version:
+                        pkg_version = v
+            elif "mod.json" in lower_map:
+                fmt = "hmgapi"
+                try:
+                    meta = json.loads(zf.read(lower_map["mod.json"]).decode("utf-8", errors="replace"))
+                    if isinstance(meta, dict):
+                        pkg_id = str(meta.get("id") or "")
+                        pkg_name = str(meta.get("name") or "")
+                        pkg_version = str(meta.get("version") or "")
+                except ValueError:
+                    pass
+    except zipfile.BadZipFile:
+        pass
+
+    if not fmt:
+        fmt = "nemesis" if "nemesis" in (filename or "").lower() else "hmgapi"
+
+    return {
+        "format": fmt,
+        "id": pkg_id,
+        "name": pkg_name,
+        "version": pkg_version,
+    }
+
+
 async def install_mod_zip_over_adb(
     host: str,
     port: int,
     filename: str,
     zip_bytes: bytes,
 ) -> dict[str, Any]:
-    """Push any signed HMG-API mod .zip over Wireless ADB, apply live, and restart mod daemon."""
+    """Push any signed HMG-API mod .zip or NEMESIS package .zip over Wireless ADB and apply live."""
     safe_name = "".join(c for c in filename if c.isalnum() or c in "._-") or "mod-update.zip"
     remote_zip = f"/data/local/tmp/{safe_name}"
+    meta = detect_mod_package_format(safe_name, zip_bytes)
+    pkg_format = meta["format"]
+    is_self_mod = (
+        MOD_ID in safe_name
+        or safe_name == "mod-update.zip"
+        or meta["id"] in (MOD_ID, f"hmgapi.{MOD_ID}")
+    )
     restart_tail = (
-        f" && (\"$H\" service-restart {MOD_ID} daemon 2>/dev/null || true)"
+        f" && (H=/data/hmgapi/bin/hmgapid; [ -x \"$H\" ] || H=hmgapid; \"$H\" service-restart {MOD_ID} daemon 2>/dev/null || true)"
         " && (/system/bin/am startservice --user 0 -n dev.lemoyne.homeassistant/.HaService 2>/dev/null || true)"
-        if MOD_ID in safe_name or safe_name == "mod-update.zip"
+        if is_self_mod
         else ""
     )
+
     async with AsyncGen5wAdbClient(host, port, timeout=60.0) as adb:
         await adb.push_bytes(remote_zip, zip_bytes, mode=0o644)
-        cmd = (
-            "H=/data/hmgapi/bin/hmgapid; [ -x \"$H\" ] || H=hmgapid; "
-            f"\"$H\" engine install {remote_zip}; rc=$?; rm -f {remote_zip}; "
-            f"[ $rc -eq 0 ] && \"$H\" engine apply && \"$H\" engine apps{restart_tail}; exit $rc"
-        )
-        out = (await adb.shell(cmd, timeout=75.0)).strip()
-    return {"ok": True, "filename": safe_name, "output": out}
+        if pkg_format == "nemesis":
+            cmd = (
+                "N=/system/xbin/nemesis; [ -x \"$N\" ] || N=nemesis; "
+                f"OUT=$(\"$N\" install {remote_zip} 2>&1); rc=$?; "
+                "case \"$OUT\" in "
+                "*\"already installed\"*|*\"pass --update\"*) "
+                "echo \"$OUT\"; "
+                f"\"$N\" install --update {remote_zip} 2>&1; rc=$? ;; "
+                "*) echo \"$OUT\" ;; "
+                "esac; "
+                f"rm -f {remote_zip}; "
+                f"[ $rc -eq 0 ]{restart_tail}; exit $rc"
+            )
+        else:
+            cmd = (
+                "H=/data/hmgapi/bin/hmgapid; [ -x \"$H\" ] || H=hmgapid; "
+                f"\"$H\" engine install {remote_zip}; rc=$?; rm -f {remote_zip}; "
+                f"[ $rc -eq 0 ] && \"$H\" engine apply && \"$H\" engine apps{restart_tail}; exit $rc"
+            )
+        out = (await adb.shell(cmd, timeout=90.0)).strip()
+    return {
+        "ok": True,
+        "filename": safe_name,
+        "package_format": pkg_format,
+        "package_id": meta["id"],
+        "package_name": meta["name"],
+        "package_version": meta["version"],
+        "output": out,
+    }
 
 
 async def pull_car_report_over_adb(host: str, port: int) -> dict[str, Any]:

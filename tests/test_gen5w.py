@@ -719,5 +719,90 @@ class TestGithubDiagnosticUpload(unittest.TestCase):
             self.assertIn("Check Park 2", decoded_readme)
 
 
+class TestPackageAutoDetection(unittest.TestCase):
+    def test_detect_nemesis_and_hmgapi_zips(self) -> None:
+        import zipfile
+        from custom_components.gen5w import adb_manager
+
+        nem_buf = io.BytesIO()
+        with zipfile.ZipFile(nem_buf, "w") as zf:
+            zf.writestr(
+                "NEMESIS.data",
+                "[nemesis]\nversion=1.1\nid=hmgapi.light-vibes\nname=Light Vibes\npackage-version=0.8.0\n",
+            )
+            zf.writestr("scripts/postinstall.sh", "#!/bin/sh\necho ok\n")
+        nem_meta = adb_manager.detect_mod_package_format("any-name.zip", nem_buf.getvalue())
+        self.assertEqual(nem_meta["format"], "nemesis")
+        self.assertEqual(nem_meta["id"], "hmgapi.light-vibes")
+        self.assertEqual(nem_meta["name"], "Light Vibes")
+        self.assertEqual(nem_meta["version"], "0.8.0")
+
+        mod_buf = io.BytesIO()
+        with zipfile.ZipFile(mod_buf, "w") as zf:
+            zf.writestr(
+                "mod.json",
+                json.dumps({"id": "hmgapi-homeassistant", "name": "Home Assistant Bridge", "version": "0.1.13"}),
+            )
+        mod_meta = adb_manager.detect_mod_package_format("ha.zip", mod_buf.getvalue())
+        self.assertEqual(mod_meta["format"], "hmgapi")
+        self.assertEqual(mod_meta["id"], "hmgapi-homeassistant")
+        self.assertEqual(mod_meta["version"], "0.1.13")
+
+        # Fallback when zip bytes aren't a valid zip archive
+        fb_nem = adb_manager.detect_mod_package_format("foo-nemesis-package.zip", b"not-a-zip")
+        self.assertEqual(fb_nem["format"], "nemesis")
+        fb_mod = adb_manager.detect_mod_package_format("foo.hmgapi.zip", b"not-a-zip")
+        self.assertEqual(fb_mod["format"], "hmgapi")
+
+    def test_install_mod_zip_routes_nemesis_vs_hmgapi(self) -> None:
+        import zipfile
+        from unittest import mock
+        from custom_components.gen5w import adb_manager
+
+        nem_buf = io.BytesIO()
+        with zipfile.ZipFile(nem_buf, "w") as zf:
+            zf.writestr("NEMESIS.data", "[nemesis]\nid=hmgapi.light-vibes\npackage-version=0.8.0\n")
+
+        mod_buf = io.BytesIO()
+        with zipfile.ZipFile(mod_buf, "w") as zf:
+            zf.writestr("mod.json", json.dumps({"id": "eq-engine", "version": "0.8.5"}))
+
+        ran_cmds: list[str] = []
+
+        class FakeAdb:
+            def __init__(self, host: str, port: int, timeout: float = 60.0) -> None:
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return None
+
+            async def push_bytes(self, remote_path: str, content: bytes, mode: int = 0o644) -> None:
+                return None
+
+            async def shell(self, cmd: str, timeout: float = 90.0) -> str:
+                ran_cmds.append(cmd)
+                return "ok installed"
+
+        with mock.patch.object(adb_manager, "AsyncGen5wAdbClient", FakeAdb):
+            res_nem = asyncio.run(
+                adb_manager.install_mod_zip_over_adb("192.168.1.44", 5555, "light-vibes.zip", nem_buf.getvalue())
+            )
+            res_mod = asyncio.run(
+                adb_manager.install_mod_zip_over_adb("192.168.1.44", 5555, "eq-engine.hmgapi.zip", mod_buf.getvalue())
+            )
+
+        self.assertEqual(res_nem["package_format"], "nemesis")
+        self.assertEqual(res_nem["package_id"], "hmgapi.light-vibes")
+        self.assertIn("nemesis", ran_cmds[0])
+        self.assertIn("--update", ran_cmds[0])
+
+        self.assertEqual(res_mod["package_format"], "hmgapi")
+        self.assertEqual(res_mod["package_id"], "eq-engine")
+        self.assertIn("engine install", ran_cmds[1])
+
+
 if __name__ == "__main__":
     unittest.main()

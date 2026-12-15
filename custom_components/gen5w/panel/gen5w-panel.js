@@ -10,6 +10,7 @@ class Gen5wGaragePanel extends HTMLElement {
     this._vehicles = [];
     this._selectedVid = this._readSaved("gen5w_selected_vid", "");
     this._unitOverride = this._readSaved("gen5w_unit_override", "auto"); // "auto" | "us" | "metric"
+    this._keepAwakeMins = this._readSaved("gen5w_keep_awake_mins", "30");
     this._selectedSessionId = "";
     this._sessionDetail = null;
     this._logFilter = "";
@@ -290,6 +291,10 @@ class Gen5wGaragePanel extends HTMLElement {
         this._adbOutput = data.logcat || "(empty logcat)";
       } else if (action === "car_report") {
         this._adbOutput = `Pulled ${data.filename}:\n` + JSON.stringify(data.report, null, 2).slice(0, 6000);
+      } else if (action === "install_zip") {
+        const fmtLabel = data.package_format === "nemesis" ? "NEMESIS package" : "HMG-API mod";
+        const pkgDesc = [data.package_id || data.filename, data.package_version].filter(Boolean).join(" ");
+        this._adbOutput = `Installed (${fmtLabel}: ${pkgDesc}):\n${data.output || "OK"}`;
       } else {
         this._adbOutput = JSON.stringify(data, null, 2);
       }
@@ -410,7 +415,22 @@ class Gen5wGaragePanel extends HTMLElement {
         }
         .kpi-label { font-size: 12px; color: var(--secondary-text-color, #94a3b8); }
         .kpi-val { font-size: 22px; font-weight: 700; margin-top: 4px; }
-        .btn-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+        .btn-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; align-items: center; }
+        .keep-awake-group {
+          display: inline-flex;
+          align-items: center;
+          gap: 0;
+        }
+        .keep-awake-group select {
+          border-top-right-radius: 0;
+          border-bottom-right-radius: 0;
+          border-right: none;
+          padding-right: 8px;
+        }
+        .keep-awake-group button {
+          border-top-left-radius: 0;
+          border-bottom-left-radius: 0;
+        }
         button, .file-label, select {
           background: #1a2636;
           color: #f1f5f9;
@@ -596,7 +616,18 @@ class Gen5wGaragePanel extends HTMLElement {
         <button data-cmd="climate_stop">Stop Climate</button>
         <button data-cmd="wheel_heat" data-params='{"on":true}'>Wheel Heat On</button>
         <button data-cmd="sync_now">Flush & Sync Logs</button>
-        <button data-cmd="keep_awake" data-params='{"minutes":30}'>Keep Awake +30m</button>
+        <span class="keep-awake-group">
+          <select id="keep-awake-mins" title="Keep-awake hold duration (resets timer to selected duration)">
+            <option value="15" ${this._keepAwakeMins === "15" ? "selected" : ""}>15m</option>
+            <option value="30" ${this._keepAwakeMins === "30" ? "selected" : ""}>30m</option>
+            <option value="60" ${this._keepAwakeMins === "60" ? "selected" : ""}>1h</option>
+            <option value="90" ${this._keepAwakeMins === "90" ? "selected" : ""}>1.5h</option>
+            <option value="120" ${this._keepAwakeMins === "120" ? "selected" : ""}>2h</option>
+            <option value="180" ${this._keepAwakeMins === "180" ? "selected" : ""}>3h</option>
+            <option value="240" ${this._keepAwakeMins === "240" ? "selected" : ""}>4h</option>
+          </select>
+          <button id="btn-keep-awake" title="Hold car awake on Home Wi-Fi for the selected duration">Keep Awake</button>
+        </span>
         <button data-cmd="sleep_now">Allow Sleep</button>
       </div>
 
@@ -713,8 +744,8 @@ class Gen5wGaragePanel extends HTMLElement {
           <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
             <input id="adb-ip-input" type="text" placeholder="Car IP (e.g. 192.168.1.88)" value="${this._esc(v.car_ip || "")}" />
             <button id="btn-adb-bootstrap" class="primary">Wireless Bootstrap & Pair</button>
-            <label class="file-label">
-              Install Mod .zip
+            <label class="file-label" title="Auto-detects HMG-API (.hmgapi.zip) and NEMESIS (*-nemesis-package.zip) packages, including --update upgrades">
+              Install Mod / NEMESIS .zip
               <input id="mod-zip-input" type="file" accept=".zip" style="display:none;" />
             </label>
             <button id="btn-adb-report">Pull HMG-API Car Report</button>
@@ -750,6 +781,21 @@ class Gen5wGaragePanel extends HTMLElement {
     if (zipInput) {
       zipInput.onchange = (ev) => {
         if (ev.target.files && ev.target.files[0]) this._uploadModZip(ev.target.files[0]);
+      };
+    }
+
+    const keepMinsEl = this.shadowRoot.getElementById("keep-awake-mins");
+    if (keepMinsEl) {
+      keepMinsEl.onchange = (e) => {
+        this._keepAwakeMins = e.target.value;
+        this._writeSaved("gen5w_keep_awake_mins", this._keepAwakeMins);
+      };
+    }
+    const keepBtn = this.shadowRoot.getElementById("btn-keep-awake");
+    if (keepBtn) {
+      keepBtn.onclick = () => {
+        const mins = Math.max(1, Math.min(240, parseInt(this._keepAwakeMins, 10) || 30));
+        this._sendCommand("keep_awake", { minutes: mins });
       };
     }
 
