@@ -267,28 +267,32 @@ public final class HaService extends Service {
             @Override
             public void run() {
                 long lastPingMs = System.currentTimeMillis();
-                while (running && activeWs == client) {
-                    try {
-                        HomeWifiRoute.Snapshot wf = HomeWifiRoute.sample();
-                        if (!wf.homeWifiUp) {
-                            client.close();
+                try {
+                    while (running && activeWs == client) {
+                        try {
+                            HomeWifiRoute.Snapshot wf = HomeWifiRoute.sample();
+                            if (!wf.homeWifiUp) {
+                                break;
+                            }
+                            if (wsConnected) {
+                                pushLiveStateFrame(client, cfg, wf);
+                                drainSpoolOverHttp(client, cfg);
+                                long now = System.currentTimeMillis();
+                                if (now - lastPingMs >= 25_000L) {
+                                    client.sendPing();
+                                    lastPingMs = now;
+                                }
+                            }
+                            publishUiSnapshot(loadConfig(), wf);
+                            waitWake(forceImmediateSync ? 250L : 8000L);
+                            forceImmediateSync = false;
+                        } catch (Throwable t) {
+                            Log.w(TAG, "[hmgapi-homeassistant] session pump exit: " + shortErr(t));
                             break;
                         }
-                        if (wsConnected) {
-                            pushLiveStateFrame(client, cfg, wf);
-                            drainSpoolOverHttp(client, cfg);
-                            long now = System.currentTimeMillis();
-                            if (now - lastPingMs >= 25_000L) {
-                                client.sendPing();
-                                lastPingMs = now;
-                            }
-                        }
-                        publishUiSnapshot(loadConfig(), wf);
-                        waitWake(forceImmediateSync ? 250L : 8000L);
-                        forceImmediateSync = false;
-                    } catch (Throwable ignored) {
-                        break;
                     }
+                } finally {
+                    client.close();
                 }
             }
         };
