@@ -65,13 +65,19 @@ class AsyncGen5wAdbClient:
     async def connect(self) -> str:
         if not self.host:
             raise Gen5wAdbError("Car IP address is empty")
+        connect_timeout = min(self.timeout, 8.0)
         try:
             self._reader, self._writer = await asyncio.wait_for(
                 asyncio.open_connection(self.host, self.port),
-                timeout=min(self.timeout, 8.0),
+                timeout=connect_timeout,
             )
+        except asyncio.TimeoutError as err:
+            raise Gen5wAdbError(
+                f"Unable to connect to {self.host}:{self.port}: timed out after {connect_timeout:.0f}s"
+            ) from err
         except Exception as err:
-            raise Gen5wAdbError(f"Unable to connect to {self.host}:{self.port}: {err}") from err
+            detail = str(err) or type(err).__name__
+            raise Gen5wAdbError(f"Unable to connect to {self.host}:{self.port}: {detail}") from err
 
         await self._send(CMD_CNXN, ADB_VERSION, KITKAT_SAFE_MAXDATA, b"host::gen5w-ha\x00")
         cmd, _arg0, maxdata, data = await self._recv_packet()
