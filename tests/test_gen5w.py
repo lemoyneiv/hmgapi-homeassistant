@@ -767,6 +767,10 @@ class TestPackageAutoDetection(unittest.TestCase):
         with zipfile.ZipFile(mod_buf, "w") as zf:
             zf.writestr("mod.json", json.dumps({"id": "eq-engine", "version": "0.8.5"}))
 
+        core_buf = io.BytesIO()
+        with zipfile.ZipFile(core_buf, "w") as zf:
+            zf.writestr("NEMESIS.data", "[nemesis]\nid=hmgapi\npackage-version=1.97.8\n")
+
         ran_cmds: list[str] = []
 
         class FakeAdb:
@@ -793,15 +797,27 @@ class TestPackageAutoDetection(unittest.TestCase):
             res_mod = asyncio.run(
                 adb_manager.install_mod_zip_over_adb("192.168.1.44", 5555, "eq-engine.hmgapi.zip", mod_buf.getvalue())
             )
+            res_core = asyncio.run(
+                adb_manager.install_mod_zip_over_adb("192.168.1.44", 5555, "hmgapi-2.0.0-alpha.8-nemesis.zip", core_buf.getvalue())
+            )
 
         self.assertEqual(res_nem["package_format"], "nemesis")
         self.assertEqual(res_nem["package_id"], "hmgapi.light-vibes")
+        self.assertFalse(res_nem["reboot_recommended"])
+        self.assertIn("hmgapid", ran_cmds[0])
         self.assertIn("nemesis", ran_cmds[0])
         self.assertIn("--update", ran_cmds[0])
+        self.assertNotIn("HMGAPI_WITH_NEMESIS=1", ran_cmds[0])
 
         self.assertEqual(res_mod["package_format"], "hmgapi")
         self.assertEqual(res_mod["package_id"], "eq-engine")
         self.assertIn("engine install", ran_cmds[1])
+
+        self.assertEqual(res_core["package_format"], "nemesis")
+        self.assertEqual(res_core["package_id"], "hmgapi")
+        self.assertTrue(res_core["reboot_recommended"])
+        self.assertIn("HMGAPI_WITH_NEMESIS=1", ran_cmds[2])
+        self.assertIn('"$H" sh', ran_cmds[2])
 
 
 if __name__ == "__main__":

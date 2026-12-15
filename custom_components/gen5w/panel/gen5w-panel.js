@@ -294,7 +294,10 @@ class Gen5wGaragePanel extends HTMLElement {
       } else if (action === "install_zip") {
         const fmtLabel = data.package_format === "nemesis" ? "NEMESIS package" : "HMG-API mod";
         const pkgDesc = [data.package_id || data.filename, data.package_version].filter(Boolean).join(" ");
-        this._adbOutput = `Installed (${fmtLabel}: ${pkgDesc}):\n${data.output || "OK"}`;
+        const rebootNote = data.reboot_recommended
+          ? "\n\n⚠ Reboot the head unit so the updated HMG-API core runtime loads."
+          : "";
+        this._adbOutput = `Installed (${fmtLabel}: ${pkgDesc}):\n${data.output || "OK"}${rebootNote}`;
       } else {
         this._adbOutput = JSON.stringify(data, null, 2);
       }

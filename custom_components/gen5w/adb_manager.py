@@ -387,40 +387,49 @@ async def install_mod_zip_over_adb(
     remote_zip = f"/data/local/tmp/{safe_name}"
     meta = detect_mod_package_format(safe_name, zip_bytes)
     pkg_format = meta["format"]
+    is_hmgapi_core = meta["id"] == "hmgapi"
     is_self_mod = (
         MOD_ID in safe_name
         or safe_name == "mod-update.zip"
         or meta["id"] in (MOD_ID, f"hmgapi.{MOD_ID}")
     )
     restart_tail = (
-        f" && (H=/data/hmgapi/bin/hmgapid; [ -x \"$H\" ] || H=hmgapid; \"$H\" service-restart {MOD_ID} daemon 2>/dev/null || true)"
+        f" && (H=/system/bin/hmgapid; [ -x \"$H\" ] || H=/data/hmgapi/bin/hmgapid; [ -x \"$H\" ] || H=hmgapid; "
+        f"\"$H\" service-restart {MOD_ID} daemon 2>/dev/null || true)"
         " && (/system/bin/am startservice --user 0 -n dev.lemoyne.homeassistant/.HaService 2>/dev/null || true)"
         if is_self_mod
         else ""
     )
 
-    async with AsyncGen5wAdbClient(host, port, timeout=60.0) as adb:
+    shell_timeout = 180.0 if is_hmgapi_core else 90.0
+    async with AsyncGen5wAdbClient(host, port, timeout=shell_timeout) as adb:
         await adb.push_bytes(remote_zip, zip_bytes, mode=0o644)
         if pkg_format == "nemesis":
-            cmd = (
+            env_prefix = "HMGAPI_WITH_NEMESIS=1 " if is_hmgapi_core else ""
+            inner = (
                 "N=/system/xbin/nemesis; [ -x \"$N\" ] || N=nemesis; "
-                f"OUT=$(\"$N\" install {remote_zip} 2>&1); rc=$?; "
+                f"OUT=$({env_prefix}\"$N\" install {remote_zip} 2>&1); rc=$?; "
                 "case \"$OUT\" in "
                 "*\"already installed\"*|*\"pass --update\"*) "
                 "echo \"$OUT\"; "
-                f"\"$N\" install --update {remote_zip} 2>&1; rc=$? ;; "
+                f"{env_prefix}\"$N\" install --update {remote_zip} 2>&1; rc=$? ;; "
                 "*) echo \"$OUT\" ;; "
                 "esac; "
                 f"rm -f {remote_zip}; "
                 f"[ $rc -eq 0 ]{restart_tail}; exit $rc"
             )
+            inner_sq = inner.replace("'", "'\"'\"'")
+            cmd = (
+                "H=/system/bin/hmgapid; [ -x \"$H\" ] || H=/data/hmgapi/bin/hmgapid; "
+                f"if [ -x \"$H\" ]; then \"$H\" sh '{inner_sq}'; else {inner}; fi"
+            )
         else:
             cmd = (
-                "H=/data/hmgapi/bin/hmgapid; [ -x \"$H\" ] || H=hmgapid; "
+                "H=/system/bin/hmgapid; [ -x \"$H\" ] || H=/data/hmgapi/bin/hmgapid; [ -x \"$H\" ] || H=hmgapid; "
                 f"\"$H\" engine install {remote_zip}; rc=$?; rm -f {remote_zip}; "
                 f"[ $rc -eq 0 ] && \"$H\" engine apply && \"$H\" engine apps{restart_tail}; exit $rc"
             )
-        out = (await adb.shell(cmd, timeout=90.0)).strip()
+        out = (await adb.shell(cmd, timeout=shell_timeout)).strip()
     return {
         "ok": True,
         "filename": safe_name,
@@ -428,6 +437,7 @@ async def install_mod_zip_over_adb(
         "package_id": meta["id"],
         "package_name": meta["name"],
         "package_version": meta["version"],
+        "reboot_recommended": is_hmgapi_core,
         "output": out,
     }
 
