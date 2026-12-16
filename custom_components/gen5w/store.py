@@ -24,6 +24,59 @@ def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return 2 * r * math.asin(min(1.0, math.sqrt(a)))
 
 
+def _is_gps_teleport(p1: dict[str, float], p2: dict[str, float]) -> bool:
+    """Return True if p1 -> p2 is an impossible GPS jump (e.g. cold-boot OEM default HQ coordinate)."""
+    dist_km = _haversine_km(p1["lat"], p1["lon"], p2["lat"], p2["lon"])
+    if dist_km > 50.0:
+        return True
+    t1 = float(p1.get("t") or 0)
+    t2 = float(p2.get("t") or 0)
+    if t1 > 0 and t2 > t1:
+        dt_sec = (t2 - t1) / 1000.0
+        if dt_sec <= 30.0 and dist_km > 5.0:
+            return True
+    return False
+
+
+def _clean_gps_track(points: list[dict[str, float]]) -> list[dict[str, float]]:
+    """Filter cold-boot OEM default HQ jumps (e.g. Fountain Valley CA) and isolated teleports."""
+    if len(points) < 2:
+        return points
+
+    cleaned = list(points)
+    # Trim up to 5 leading cold-boot outlier fixes that teleport to the next fix
+    trimmed = 0
+    while len(cleaned) >= 2 and trimmed < 5:
+        if _is_gps_teleport(cleaned[0], cleaned[1]):
+            cleaned.pop(0)
+            trimmed += 1
+        else:
+            break
+
+    # Remove isolated single-point glitches mid-track that teleport away from both neighbors
+    if len(cleaned) >= 3:
+        filtered: list[dict[str, float]] = [cleaned[0]]
+        for i in range(1, len(cleaned) - 1):
+            prev_p = filtered[-1]
+            cur_p = cleaned[i]
+            next_p = cleaned[i + 1]
+            if (
+                _is_gps_teleport(prev_p, cur_p)
+                and _is_gps_teleport(cur_p, next_p)
+                and not _is_gps_teleport(prev_p, next_p)
+            ):
+                continue
+            filtered.append(cur_p)
+        filtered.append(cleaned[-1])
+        cleaned = filtered
+
+    # Trim trailing single-point teleport glitch if present
+    if len(cleaned) >= 2 and _is_gps_teleport(cleaned[-2], cleaned[-1]):
+        cleaned.pop()
+
+    return cleaned
+
+
 class Gen5wTelemetryStore:
     """Stores raw .tar.gz archives under /config/gen5w_data/<vehicle_id>/ with bounded disk retention."""
 
@@ -316,7 +369,7 @@ def parse_telemetry_archive(tar_gz_bytes: bytes, include_full_logs: bool = False
             pack_temps.append(pt)
 
         ot = _num(row, "outC", "outTempC")
-        if ot is not None and -50 <= ot <= 70:
+        if ot is not None and -39.5 < ot <= 70:
             outside_temps.append(ot)
 
         ckw = _num(row, "obcKw", "evseKw")
@@ -371,6 +424,7 @@ def parse_telemetry_archive(tar_gz_bytes: bytes, include_full_logs: bool = False
                 }
             )
 
+    gps_track = _clean_gps_track(gps_track)
     started_ms = int(summary.get("startedWallMs") or (min(timestamps) if timestamps else int(time.time() * 1000)))
     ended_ms = int(summary.get("endedWallMs") or (max(timestamps) if timestamps else started_ms))
     duration_sec = int(summary.get("durationSec") or max(0, round((ended_ms - started_ms) / 1000)))

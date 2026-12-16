@@ -113,10 +113,20 @@ class Gen5wGaragePanel extends HTMLElement {
         }
         const cur = this._currentVehicle();
         if (cur && cur.sessions && cur.sessions.length > 0) {
-          const validSid = cur.sessions.some((s) => s.id === this._selectedSessionId);
-          if (!this._selectedSessionId || !validSid) {
-            this._selectedSessionId = cur.sessions[0].id;
+          let requestedSid = "";
+          try {
+            const qp = new URLSearchParams(window.location.search || "");
+            requestedSid = qp.get("session") || "";
+          } catch (_) {}
+          if (requestedSid && cur.sessions.some((s) => s.id === requestedSid)) {
+            this._selectedSessionId = requestedSid;
             await this._loadSessionDetail(cur.vehicle_id, this._selectedSessionId, false);
+          } else {
+            const validSid = cur.sessions.some((s) => s.id === this._selectedSessionId);
+            if (!this._selectedSessionId || !validSid) {
+              this._selectedSessionId = cur.sessions[0].id;
+              await this._loadSessionDetail(cur.vehicle_id, this._selectedSessionId, false);
+            }
           }
         } else {
           this._selectedSessionId = "";

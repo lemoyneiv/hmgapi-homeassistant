@@ -23,6 +23,7 @@ from .adb_manager import (
     pull_diagnostic_logs_over_adb,
     pull_live_logcat_over_adb,
 )
+from .analytics import async_build_analytics_payload
 from .const import DOMAIN
 from .coordinator import Gen5wVehicleCoordinator
 from .github_upload import (
@@ -323,6 +324,29 @@ class Gen5wAdminAdbView(HomeAssistantView):
             return web.json_response({"ok": False, "error": str(err)}, status=500)
 
 
+class Gen5wAdminAnalyticsView(HomeAssistantView):
+    """HA-authenticated endpoint returning stitched trips, charge efficiency, cost, and health analytics."""
+
+    url = "/api/gen5w/admin/analytics/{vehicle_id}"
+    name = "api:gen5w:admin_analytics"
+    requires_auth = True
+
+    async def get(self, request: web.Request, vehicle_id: str) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        coord = _get_coordinator_by_vid(hass, vehicle_id)
+        if coord is None:
+            return web.json_response({"ok": False, "error": "unknown_vehicle"}, status=404)
+        range_key = str(request.query.get("range") or "30d").strip().lower()
+        include_short = str(request.query.get("include_short") or "0").strip().lower() in ("1", "true", "yes")
+        payload = await async_build_analytics_payload(
+            hass,
+            coord,
+            range_key=range_key,
+            include_short=include_short,
+        )
+        return web.json_response(payload)
+
+
 class Gen5wAdminGithubUploadView(HomeAssistantView):
     """HA-authenticated endpoint packaging telemetry & optional ADB logs and uploading to GitHub."""
 
@@ -426,6 +450,7 @@ def async_register_http_views(hass: HomeAssistant) -> None:
         Gen5wAdminCommandView(),
         Gen5wAdminScrubbedExportView(),
         Gen5wAdminAdbView(),
+        Gen5wAdminAnalyticsView(),
         Gen5wAdminGithubUploadView(),
     ):
         hass.http.register_view(view)

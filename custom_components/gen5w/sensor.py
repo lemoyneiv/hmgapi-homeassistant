@@ -214,6 +214,47 @@ SENSOR_SPECS: tuple[Gen5wSensorSpec, ...] = (
         None,
         SensorStateClass.MEASUREMENT,
         lambda c: (c.store.latest_drive() or {}).get("mi_per_kwh"),
+        precision=2,
+    ),
+    Gen5wSensorSpec(
+        "avg_efficiency_30d",
+        "30-Day Avg Efficiency",
+        "mdi:leaf-circle",
+        "mi/kWh",
+        None,
+        SensorStateClass.MEASUREMENT,
+        lambda c: c.rollup_metrics().get("avg_efficiency_30d_mi_kwh"),
+        precision=2,
+    ),
+    Gen5wSensorSpec(
+        "distance_30d_mi",
+        "30-Day Distance Driven",
+        "mdi:map-marker-path",
+        UnitOfLength.MILES,
+        SensorDeviceClass.DISTANCE,
+        SensorStateClass.MEASUREMENT,
+        lambda c: c.rollup_metrics().get("distance_30d_mi"),
+        precision=1,
+    ),
+    Gen5wSensorSpec(
+        "est_driving_cost_30d",
+        "30-Day Est. Driving Cost",
+        "mdi:currency-usd",
+        "USD",
+        SensorDeviceClass.MONETARY,
+        None,
+        lambda c: c.rollup_metrics().get("est_driving_cost_30d_usd"),
+        precision=2,
+    ),
+    Gen5wSensorSpec(
+        "min_12v_7d",
+        "7-Day 12V Aux Minimum",
+        "mdi:car-battery",
+        PERCENTAGE,
+        SensorDeviceClass.BATTERY,
+        SensorStateClass.MEASUREMENT,
+        lambda c: c.rollup_metrics().get("min_12v_7d_pct"),
+        precision=0,
     ),
 )
 
@@ -257,4 +298,20 @@ class Gen5wSensorEntity(Gen5wBaseEntity, SensorEntity):
             }
         if self._key == "queued_commands":
             return {"pending": [c.get("command") for c in self.coordinator.queued_commands]}
+        if self._key == "est_driving_cost_30d":
+            rm = self.coordinator.rollup_metrics()
+            return {
+                "cost_per_mile_cents": rm.get("est_cost_per_mile_cents"),
+                "effective_rate_cents": rm.get("effective_rate_cents"),
+                "delivery_cents": rm.get("delivery_cents"),
+                "energy_used_30d_kwh": rm.get("energy_used_30d_kwh"),
+                "trip_count_30d": rm.get("trip_count_30d"),
+            }
+        if self._key == "avg_efficiency_30d":
+            rm = self.coordinator.rollup_metrics()
+            return {
+                "trip_count_30d": rm.get("trip_count_30d"),
+                "distance_30d_mi": rm.get("distance_30d_mi"),
+                "energy_used_30d_kwh": rm.get("energy_used_30d_kwh"),
+            }
         return None

@@ -20,21 +20,29 @@ from .const import (
     CONF_ADB_PORT,
     CONF_CAR_IP,
     CONF_DISABLE_OPENLINK_ON_BOOTSTRAP,
+    CONF_ELECTRICITY_DELIVERY_CENTS,
     CONF_ENABLE_DEV_ADB,
+    CONF_EVSE_ENERGY_ENTITY,
     CONF_GITHUB_LOGS_BRANCH,
     CONF_GITHUB_LOGS_PREFIX,
     CONF_GITHUB_LOGS_REPO,
     CONF_GITHUB_LOGS_SCRUB,
     CONF_GITHUB_LOGS_TOKEN,
     CONF_HA_URL,
+    CONF_PRICE_ENTITY,
     CONF_QUICK_ACTIONS,
     CONF_SCOPED_TOKEN,
+    CONF_SECONDARY_EVSE_ENERGY_ENTITY,
     CONF_UNLOCK_PIN,
     CONF_VEHICLE_ID,
     CONF_VEHICLE_NAME,
     DEFAULT_ADB_PORT,
+    DEFAULT_ELECTRICITY_DELIVERY_CENTS,
+    DEFAULT_EVSE_ENERGY_ENTITY,
     DEFAULT_GITHUB_LOGS_BRANCH,
     DEFAULT_GITHUB_LOGS_PREFIX,
+    DEFAULT_PRICE_ENTITY,
+    DEFAULT_SECONDARY_EVSE_ENERGY_ENTITY,
     DEFAULT_VEHICLE_NAME,
     DOMAIN,
 )
@@ -206,6 +214,17 @@ class Gen5wOptionsFlow(config_entries.OptionsFlow):
                 str(merged.get(CONF_GITHUB_LOGS_PREFIX) or DEFAULT_GITHUB_LOGS_PREFIX).strip()
                 or DEFAULT_GITHUB_LOGS_PREFIX
             )
+            try:
+                merged[CONF_ELECTRICITY_DELIVERY_CENTS] = max(
+                    0.0, float(merged.get(CONF_ELECTRICITY_DELIVERY_CENTS, DEFAULT_ELECTRICITY_DELIVERY_CENTS))
+                )
+            except (TypeError, ValueError):
+                merged[CONF_ELECTRICITY_DELIVERY_CENTS] = DEFAULT_ELECTRICITY_DELIVERY_CENTS
+            merged[CONF_PRICE_ENTITY] = str(merged.get(CONF_PRICE_ENTITY) or "").strip()
+            merged[CONF_EVSE_ENERGY_ENTITY] = str(merged.get(CONF_EVSE_ENERGY_ENTITY) or "").strip()
+            merged[CONF_SECONDARY_EVSE_ENERGY_ENTITY] = str(
+                merged.get(CONF_SECONDARY_EVSE_ENERGY_ENTITY) or ""
+            ).strip()
             return self.async_create_entry(title="", data=merged)
 
         schema = vol.Schema(
@@ -227,6 +246,24 @@ class Gen5wOptionsFlow(config_entries.OptionsFlow):
                 ): str,
                 vol.Optional(CONF_GITHUB_LOGS_TOKEN, default=""): str,
                 vol.Optional(CONF_GITHUB_LOGS_SCRUB, default=bool(cur.get(CONF_GITHUB_LOGS_SCRUB, False))): bool,
+                vol.Optional(
+                    CONF_ELECTRICITY_DELIVERY_CENTS,
+                    default=float(cur.get(CONF_ELECTRICITY_DELIVERY_CENTS, DEFAULT_ELECTRICITY_DELIVERY_CENTS)),
+                ): vol.Coerce(float),
+                vol.Optional(
+                    CONF_PRICE_ENTITY,
+                    default=str(cur.get(CONF_PRICE_ENTITY, DEFAULT_PRICE_ENTITY)),
+                ): str,
+                vol.Optional(
+                    CONF_EVSE_ENERGY_ENTITY,
+                    default=str(cur.get(CONF_EVSE_ENERGY_ENTITY, DEFAULT_EVSE_ENERGY_ENTITY)),
+                ): str,
+                vol.Optional(
+                    CONF_SECONDARY_EVSE_ENERGY_ENTITY,
+                    default=str(
+                        cur.get(CONF_SECONDARY_EVSE_ENERGY_ENTITY, DEFAULT_SECONDARY_EVSE_ENERGY_ENTITY)
+                    ),
+                ): str,
             }
         )
         return self.async_show_form(step_id="init", data_schema=schema)

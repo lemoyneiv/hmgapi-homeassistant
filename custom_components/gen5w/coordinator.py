@@ -15,27 +15,36 @@ from .const import (
     COMMAND_QUEUE_TTL_SEC,
     CONF_ADB_PORT,
     CONF_CAR_IP,
+    CONF_ELECTRICITY_DELIVERY_CENTS,
     CONF_ENABLE_DEV_ADB,
+    CONF_EVSE_ENERGY_ENTITY,
     CONF_GITHUB_LOGS_BRANCH,
     CONF_GITHUB_LOGS_PREFIX,
     CONF_GITHUB_LOGS_REPO,
     CONF_GITHUB_LOGS_SCRUB,
     CONF_GITHUB_LOGS_TOKEN,
     CONF_HA_URL,
+    CONF_PRICE_ENTITY,
     CONF_QUICK_ACTIONS,
     CONF_SCOPED_TOKEN,
+    CONF_SECONDARY_EVSE_ENERGY_ENTITY,
     CONF_UNLOCK_PIN,
     CONF_VEHICLE_ID,
     CONF_VEHICLE_NAME,
     DEFAULT_ADB_PORT,
+    DEFAULT_ELECTRICITY_DELIVERY_CENTS,
+    DEFAULT_EVSE_ENERGY_ENTITY,
     DEFAULT_GITHUB_LOGS_BRANCH,
     DEFAULT_GITHUB_LOGS_PREFIX,
+    DEFAULT_PRICE_ENTITY,
+    DEFAULT_SECONDARY_EVSE_ENERGY_ENTITY,
     DOMAIN,
     EVENT_BUTTON_PRESSED,
     EVENT_COMMAND_ACK,
     EVENT_TRIP_UPLOADED,
     MAX_QUEUED_COMMANDS,
 )
+from .analytics import compute_rollup_metrics
 from .statistics import async_backfill_trip_statistics
 from .store import Gen5wTelemetryStore
 
@@ -156,6 +165,45 @@ class Gen5wVehicleCoordinator:
     @property
     def github_logs_configured(self) -> bool:
         return bool(self.github_logs_repo and self.github_logs_token)
+
+    @property
+    def electricity_delivery_cents(self) -> float:
+        raw = self.entry.options.get(CONF_ELECTRICITY_DELIVERY_CENTS, DEFAULT_ELECTRICITY_DELIVERY_CENTS)
+        try:
+            return max(0.0, float(raw))
+        except (TypeError, ValueError):
+            return DEFAULT_ELECTRICITY_DELIVERY_CENTS
+
+    @property
+    def price_entity(self) -> str:
+        return str(self.entry.options.get(CONF_PRICE_ENTITY, DEFAULT_PRICE_ENTITY) or "").strip()
+
+    @property
+    def evse_energy_entity(self) -> str:
+        return str(self.entry.options.get(CONF_EVSE_ENERGY_ENTITY, DEFAULT_EVSE_ENERGY_ENTITY) or "").strip()
+
+    @property
+    def secondary_evse_energy_entity(self) -> str:
+        return str(
+            self.entry.options.get(CONF_SECONDARY_EVSE_ENERGY_ENTITY, DEFAULT_SECONDARY_EVSE_ENERGY_ENTITY) or ""
+        ).strip()
+
+    def rollup_metrics(self) -> dict[str, Any]:
+        """Compute lightweight 30d/7d EV analytics rollups for HA rollup sensors."""
+        cur_supply: float | None = None
+        if self.hass is not None and self.price_entity:
+            st = self.hass.states.get(self.price_entity)
+            if st is not None and st.state not in (None, "", "unknown", "unavailable"):
+                try:
+                    cur_supply = float(st.state)
+                except (TypeError, ValueError):
+                    cur_supply = None
+        return compute_rollup_metrics(
+            self.store,
+            self.state,
+            delivery_cents=self.electricity_delivery_cents,
+            current_supply_cents=cur_supply,
+        )
 
     @property
     def quick_actions(self) -> list[dict[str, str]]:

@@ -820,5 +820,139 @@ class TestPackageAutoDetection(unittest.TestCase):
         self.assertIn('"$H" sh', ran_cmds[2])
 
 
+class TestEvAnalyticsAndDataCleanup(unittest.TestCase):
+    def test_gps_outlier_filter_and_minus40_sentinel(self) -> None:
+        from custom_components.gen5w import store
+
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            summary = json.dumps({"segmentId": "20261216-130537-test", "kind": "drive", "tripKm": 21.0, "durationSec": 1200}).encode()
+            ti = tarfile.TarInfo("summary.json")
+            ti.size = len(summary)
+            tf.addfile(ti, io.BytesIO(summary))
+
+            rows = [
+                # Cold-boot Fountain Valley CA default HQ + -40C CAN sentinel
+                {"k": "ev", "t": 1797424967000, "lat": 33.69, "lon": -117.8833, "outC": -40.0, "hvSoc": 80.0, "kwhSum": 50.0, "soc12v": 85},
+                # Real Illinois route points + real outside temp
+                {"k": "ev", "t": 1797424973000, "lat": 42.3951, "lon": -88.1609, "outC": -7.0, "hvSoc": 79.0, "kwhSum": 49.0, "soc12v": 83},
+                {"k": "ev", "t": 1797425000000, "lat": 42.4050, "lon": -88.1400, "outC": -6.0, "hvSoc": 77.0, "kwhSum": 47.5, "soc12v": 84},
+                {"k": "ev", "t": 1797425060000, "lat": 42.4688, "lon": -87.9993, "outC": -5.0, "hvSoc": 73.5, "kwhSum": 45.2, "soc12v": 83},
+            ]
+            nd = ("\n".join(json.dumps(r) for r in rows) + "\n").encode()
+            ti2 = tarfile.TarInfo("driving.ndjson")
+            ti2.size = len(nd)
+            tf.addfile(ti2, io.BytesIO(nd))
+
+        parsed = store.parse_telemetry_archive(buf.getvalue(), include_full_logs=False)
+        self.assertEqual(len(parsed["gps_track"]), 3)
+        self.assertAlmostEqual(parsed["gps_track"][0]["lat"], 42.3951, places=3)
+        self.assertAlmostEqual(parsed["avg_outside_temp_c"], -6.0, places=1)
+
+    def test_stitching_midnight_meter_and_rollups(self) -> None:
+        from custom_components.gen5w import analytics, store
+
+        now_s = 1797440000.0
+        base_ms = int((now_s - 3600 * 10) * 1000)
+        records = [
+            {
+                "id": "drv-1",
+                "kind": "drive",
+                "started_ms": base_ms,
+                "ended_ms": base_ms + 1800_000,
+                "duration_sec": 1800,
+                "distance_km": 16.0,
+                "distance_mi": 9.94,
+                "energy_used_kwh": 4.0,
+                "hv_soc_start": 80.0,
+                "hv_soc_end": 72.0,
+                "max_speed_kmh": 100.0,
+                "avg_outside_temp_c": 2.0,
+                "pack_temp_min_c": 4.0,
+                "min_12v_soc": 84,
+            },
+            {
+                "id": "drv-2",
+                "kind": "drive",
+                "started_ms": base_ms + 1805_000,
+                "ended_ms": base_ms + 2205_000,
+                "duration_sec": 400,
+                "distance_km": 4.0,
+                "distance_mi": 2.49,
+                "energy_used_kwh": 1.0,
+                "hv_soc_start": 72.0,
+                "hv_soc_end": 70.0,
+                "max_speed_kmh": 70.0,
+                "avg_outside_temp_c": 2.0,
+                "pack_temp_min_c": 5.0,
+                "min_12v_soc": 86,
+            },
+            {
+                "id": "chg-1",
+                "kind": "charge",
+                "started_ms": base_ms + 5000_000,
+                "ended_ms": base_ms + 12200_000,
+                "duration_sec": 7200,
+                "energy_added_kwh": 15.0,
+                "max_charge_kw": 9.5,
+                "hv_soc_start": 40.0,
+                "hv_soc_end": 60.0,
+                "avg_outside_temp_c": -2.0,
+                "min_12v_soc": 86,
+            },
+            {
+                "id": "chg-2",
+                "kind": "charge",
+                "started_ms": base_ms + 12210_000,
+                "ended_ms": base_ms + 15810_000,
+                "duration_sec": 3600,
+                "energy_added_kwh": 10.0,
+                "max_charge_kw": 9.5,
+                "hv_soc_start": 60.0,
+                "hv_soc_end": 75.0,
+                "avg_outside_temp_c": -2.0,
+                "min_12v_soc": 88,
+            },
+        ]
+
+        trips = analytics.stitch_drive_sessions(records)
+        self.assertEqual(len(trips), 1)
+        self.assertEqual(trips[0]["segment_count"], 2)
+        self.assertAlmostEqual(trips[0]["distance_km"], 20.0, places=2)
+        self.assertAlmostEqual(trips[0]["energy_used_kwh"], 5.0, places=2)
+        self.assertEqual(trips[0]["hv_soc_start"], 80.0)
+        self.assertEqual(trips[0]["hv_soc_end"], 70.0)
+        self.assertEqual(trips[0]["speed_class"], "highway")
+
+        charges = analytics.stitch_charge_sessions(records)
+        self.assertEqual(len(charges), 1)
+        self.assertEqual(charges[0]["segment_count"], 2)
+        self.assertAlmostEqual(charges[0]["energy_added_kwh"], 25.0, places=2)
+        self.assertEqual(charges[0]["hv_soc_start"], 40.0)
+        self.assertEqual(charges[0]["hv_soc_end"], 75.0)
+
+        # Midnight reset energy integration: 5.0 -> 12.0 (+7.0), midnight reset to 0.0 -> 8.5 (+8.5) = 15.5 kWh
+        pts = [(100.0, 5.0), (200.0, 12.0), (300.0, 0.0), (400.0, 8.5)]
+        delta = analytics._integrate_monotonic_energy_delta(pts, 100.0, 400.0)
+        self.assertAlmostEqual(delta, 15.5, places=2)
+
+        class FakeStore:
+            def list_sessions(self, limit: int = 500):
+                return list(reversed(records))
+
+        rm = analytics.compute_rollup_metrics(
+            FakeStore(),
+            {"vehicle": {"soc_12v": 81}},
+            delivery_cents=7.5,
+            current_supply_cents=2.5,
+            now_ts=now_s,
+        )
+        self.assertAlmostEqual(rm["distance_30d_mi"], 12.4, places=1)
+        self.assertAlmostEqual(rm["avg_efficiency_30d_mi_kwh"], 2.49, places=2)
+        self.assertEqual(rm["effective_rate_cents"], 10.0)
+        self.assertEqual(rm["min_12v_7d_pct"], 81)
+        self.assertGreater(rm["est_driving_cost_30d_usd"], 0.5)
+
+
 if __name__ == "__main__":
     unittest.main()

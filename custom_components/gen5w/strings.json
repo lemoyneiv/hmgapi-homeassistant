@@ -39,7 +39,11 @@
           "github_logs_branch": "GitHub Logs Branch",
           "github_logs_prefix": "GitHub Logs Folder Prefix (e.g. probes)",
           "github_logs_token": "GitHub Personal Access Token (leave blank to keep saved; enter CLEAR to remove)",
-          "github_logs_scrub": "Scrub GPS/PII by default when uploading to GitHub"
+          "github_logs_scrub": "Scrub GPS/PII by default when uploading to GitHub",
+          "electricity_delivery_cents": "Electricity Delivery & Taxes Adder (¢/kWh added to supply rate)",
+          "price_entity": "Hourly Electricity Supply Price Sensor (¢/kWh)",
+          "evse_energy_entity": "Primary EVSE Daily Energy Sensor (kWh, for wall-to-pack efficiency)",
+          "secondary_evse_energy_entity": "Secondary EVSE Daily Energy Sensor (optional, for household charging chart)"
         }
       }
     }

@@ -23,11 +23,19 @@ CONF_GITHUB_LOGS_BRANCH = "github_logs_branch"
 CONF_GITHUB_LOGS_PREFIX = "github_logs_prefix"
 CONF_GITHUB_LOGS_TOKEN = "github_logs_token"
 CONF_GITHUB_LOGS_SCRUB = "github_logs_scrub"
+CONF_ELECTRICITY_DELIVERY_CENTS = "electricity_delivery_cents"
+CONF_PRICE_ENTITY = "price_entity"
+CONF_EVSE_ENERGY_ENTITY = "evse_energy_entity"
+CONF_SECONDARY_EVSE_ENERGY_ENTITY = "secondary_evse_energy_entity"
 
 DEFAULT_ADB_PORT = 5555
 DEFAULT_VEHICLE_NAME = "Ioniq 5"
 DEFAULT_GITHUB_LOGS_BRANCH = "main"
 DEFAULT_GITHUB_LOGS_PREFIX = "probes"
+DEFAULT_ELECTRICITY_DELIVERY_CENTS = 7.5
+DEFAULT_PRICE_ENTITY = "sensor.comed_current_hour_average_price"
+DEFAULT_EVSE_ENERGY_ENTITY = "sensor.front_room_black_energy_today"
+DEFAULT_SECONDARY_EVSE_ENERGY_ENTITY = "sensor.front_room_white_energy_today"
 COMMAND_QUEUE_TTL_SEC = 12 * 3600
 MAX_QUEUED_COMMANDS = 25
 
