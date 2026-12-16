@@ -515,6 +515,23 @@ async def async_build_analytics_payload(
         if val is not None:
             current_supply_cents = val
 
+    # Query HA Recorder using its dedicated DB executor (required by HA 2026+ frame helper)
+    hist_days = min(days if days is not None else 30, 35)
+    end_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
+    start_dt = end_dt - timedelta(days=hist_days)
+    rec_series: dict[str, list[tuple[float, float]]] = {}
+    rec_entity_ids = [e for e in (price_entity, evse_primary, evse_secondary) if e]
+    if hass is not None and rec_entity_ids:
+        try:
+            from homeassistant.components.recorder import get_instance as get_recorder_instance
+
+            rec_instance = get_recorder_instance(hass)
+            rec_series = await rec_instance.async_add_executor_job(
+                _fetch_recorder_series_sync, hass, rec_entity_ids, start_dt, end_dt
+            )
+        except Exception as err:
+            _LOGGER.debug("Gen5W analytics recorder executor fetch skipped: %s", err)
+
     def _compute_sync() -> dict[str, Any]:
         all_records = coord.store.list_sessions(limit=500)
         trips_all = stitch_drive_sessions(all_records, store=coord.store, include_short=include_short)
@@ -523,13 +540,6 @@ async def async_build_analytics_payload(
         trips = [t for t in trips_all if t["started_ms"] >= cutoff_ms]
         charges = [c for c in charges_all if c["started_ms"] >= cutoff_ms]
 
-        # Query HA Recorder for Emporia & ComEd history covering our timeframe (capped at 35d for speed)
-        hist_days = min(days if days is not None else 30, 35)
-        end_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
-        start_dt = end_dt - timedelta(days=hist_days)
-        rec_series = _fetch_recorder_series_sync(
-            hass, [price_entity, evse_primary, evse_secondary], start_dt, end_dt
-        )
         price_pts = rec_series.get(price_entity, [])
         primary_pts = rec_series.get(evse_primary, [])
         secondary_pts = rec_series.get(evse_secondary, [])
