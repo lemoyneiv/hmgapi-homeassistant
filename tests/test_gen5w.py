@@ -931,8 +931,8 @@ class TestEvAnalyticsAndDataCleanup(unittest.TestCase):
         self.assertEqual(charges[0]["hv_soc_start"], 40.0)
         self.assertEqual(charges[0]["hv_soc_end"], 75.0)
 
-        # Midnight reset energy integration: 5.0 -> 12.0 (+7.0), midnight reset to 0.0 -> 8.5 (+8.5) = 15.5 kWh
-        pts = [(100.0, 5.0), (200.0, 12.0), (300.0, 0.0), (400.0, 8.5)]
+        # Midnight reset + Emporia rounding jitter: 5.0 -> 12.0 -> 11.98 (jitter ignored) -> 0.0 -> 8.5 = 15.5 kWh
+        pts = [(100.0, 5.0), (200.0, 12.0), (250.0, 11.98), (300.0, 0.0), (400.0, 8.5)]
         delta = analytics._integrate_monotonic_energy_delta(pts, 100.0, 400.0)
         self.assertAlmostEqual(delta, 15.5, places=2)
 

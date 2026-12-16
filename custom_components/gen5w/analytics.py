@@ -349,10 +349,14 @@ def _integrate_monotonic_energy_delta(
         if cur_prev is not None:
             if val >= cur_prev:
                 total += val - cur_prev
-            elif val > 0.0:
-                # Midnight reset (energy_today rolled back to 0)
+                cur_prev = val
+            elif cur_prev >= 1.0 and val < (cur_prev * 0.35):
+                # Genuine midnight reset (energy_today rolled back near 0)
                 total += val
-        cur_prev = val
+                cur_prev = val
+            # Otherwise ignore minor meter rounding/jitter dips and hold high-water mark
+        else:
+            cur_prev = val
     return round(total, 3) if total > 0.0 else None
 
 
@@ -551,7 +555,7 @@ async def async_build_analytics_payload(
             pack_kwh = float(chg.get("energy_added_kwh") or 0.0)
             if wall_kwh is not None and wall_kwh >= 0.4 and pack_kwh > 0.1:
                 eff_pct = round((pack_kwh / wall_kwh) * 100.0, 1)
-                if 45.0 <= eff_pct <= 115.0:
+                if 70.0 <= eff_pct <= 105.0:
                     chg["wall_kwh"] = round(wall_kwh, 2)
                     chg["wall_to_pack_pct"] = eff_pct
                     matched_wall_kwh += wall_kwh
