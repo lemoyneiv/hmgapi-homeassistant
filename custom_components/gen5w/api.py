@@ -153,13 +153,16 @@ class Gen5wAdminVehiclesView(HomeAssistantView):
         hass: HomeAssistant = request.app["hass"]
         coordinators: dict[str, Gen5wVehicleCoordinator] = hass.data.get(DOMAIN, {}).get("coordinators", {})
         vehicles: list[dict[str, Any]] = []
+        now = time.time()
         for coord in coordinators.values():
+            keep_until = coord.keep_awake_until_ts if coord.keep_awake_until_ts > now else 0.0
             vehicles.append(
                 {
                     "vehicle_id": coord.vehicle_id,
                     "vehicle_name": coord.vehicle_name,
                     "online": coord.online,
                     "last_seen_ts": coord.last_seen_ts,
+                    "keep_awake_until_ts": keep_until,
                     "car_ip": coord.car_ip,
                     "adb_port": coord.adb_port,
                     "dev_adb_enabled": coord.dev_adb_enabled,
@@ -172,6 +175,7 @@ class Gen5wAdminVehiclesView(HomeAssistantView):
                     },
                     "state": coord.state,
                     "queued_commands": coord.queued_commands,
+                    "action_log": list(reversed(coord.action_log[-80:])),
                     "last_command_result": coord.last_command_result,
                     "sessions": coord.store.list_sessions(limit=40),
                 }
@@ -215,8 +219,66 @@ class Gen5wAdminCommandView(HomeAssistantView):
         if cmd == "unlock" and coord.unlock_pin:
             if str(body.get("pin") or "") != coord.unlock_pin:
                 return web.json_response({"ok": False, "error": "Invalid unlock PIN"}, status=403)
-        res = await coord.async_send_or_queue_command(cmd, params=params)
+        res = await coord.async_send_or_queue_command(cmd, params=params, source="Sidebar")
         return web.json_response({"ok": True, **res})
+
+
+class Gen5wAdminQueueCancelView(HomeAssistantView):
+    """HA-authenticated endpoint to cancel a pending wake-queued command."""
+
+    url = "/api/gen5w/admin/queue/{vehicle_id}/{command_id}"
+    name = "api:gen5w:admin_queue_cancel"
+    requires_auth = True
+
+    async def delete(self, request: web.Request, vehicle_id: str, command_id: str) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        coord = _get_coordinator_by_vid(hass, vehicle_id)
+        if coord is None:
+            return web.json_response({"ok": False, "error": "unknown_vehicle"}, status=404)
+        cancelled = await coord.async_cancel_queued_command(command_id)
+        if not cancelled:
+            return web.json_response({"ok": False, "error": "queued_command_not_found"}, status=404)
+        return web.json_response({"ok": True, "cancelled_id": command_id})
+
+
+class Gen5wAdminActionLogClearView(HomeAssistantView):
+    """HA-authenticated endpoint to clear a vehicle's persisted Activity Log."""
+
+    url = "/api/gen5w/admin/action_log/{vehicle_id}"
+    name = "api:gen5w:admin_action_log_clear"
+    requires_auth = True
+
+    async def delete(self, request: web.Request, vehicle_id: str) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        coord = _get_coordinator_by_vid(hass, vehicle_id)
+        if coord is None:
+            return web.json_response({"ok": False, "error": "unknown_vehicle"}, status=404)
+        await coord.async_clear_action_log()
+        return web.json_response({"ok": True})
+
+
+class Gen5wAdminSessionDownloadView(HomeAssistantView):
+    """HA-authenticated endpoint downloading the raw .tar.gz archive for a single session."""
+
+    url = "/api/gen5w/admin/session_download/{vehicle_id}/{session_id}"
+    name = "api:gen5w:admin_session_download"
+    requires_auth = True
+
+    async def get(self, request: web.Request, vehicle_id: str, session_id: str) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        coord = _get_coordinator_by_vid(hass, vehicle_id)
+        if coord is None:
+            return web.json_response({"ok": False, "error": "unknown_vehicle"}, status=404)
+        found = await hass.async_add_executor_job(coord.store.get_session_archive_path, session_id)
+        if found is None:
+            return web.json_response({"ok": False, "error": "session_not_found"}, status=404)
+        path, fname = found
+        raw = await hass.async_add_executor_job(path.read_bytes)
+        return web.Response(
+            body=raw,
+            content_type="application/gzip",
+            headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+        )
 
 
 class Gen5wAdminScrubbedExportView(HomeAssistantView):
@@ -285,6 +347,14 @@ class Gen5wAdminAdbView(HomeAssistantView):
                     mod_zip_bytes=zip_bytes,
                     disable_openlink=bool(body.get("disable_openlink", True)),
                 )
+                await coord.async_log_activity(
+                    "adb",
+                    "ADB",
+                    "bootstrap",
+                    f"Wireless ADB Bootstrap ({host}:{port})",
+                    status="ok" if res.get("ok") else "error",
+                    detail=f"{len(res.get('steps') or [])} steps completed",
+                )
                 return web.json_response(res)
 
             if action == "install_zip":
@@ -293,14 +363,46 @@ class Gen5wAdminAdbView(HomeAssistantView):
                 if not zip_b64:
                     return web.json_response({"ok": False, "error": "Missing zip_b64 payload"}, status=400)
                 res = await install_mod_zip_over_adb(host, port, filename, base64.b64decode(zip_b64))
+                pkg_label = " ".join(
+                    p for p in (res.get("package_id") or filename, res.get("package_version")) if p
+                )
+                await coord.async_log_activity(
+                    "adb",
+                    "ADB",
+                    "install_zip",
+                    f"Installed {pkg_label}",
+                    status="ok" if res.get("ok") else "error",
+                    detail=(
+                        f"{res.get('package_format', 'mod')} • reboot recommended"
+                        if res.get("reboot_recommended")
+                        else str(res.get("package_format") or "mod")
+                    ),
+                )
                 return web.json_response(res)
 
             if action == "car_report":
                 res = await pull_car_report_over_adb(host, port)
+                await coord.async_log_activity(
+                    "adb",
+                    "ADB",
+                    "car_report",
+                    "Pulled HMG-API Car Report",
+                    status="ok" if res.get("ok") else "error",
+                    detail=str(res.get("filename") or ""),
+                )
                 return web.json_response(res)
 
             if action == "logcat":
                 text = await pull_live_logcat_over_adb(host, port, int(body.get("lines") or 500))
+                line_cnt = len(text.splitlines()) if text else 0
+                await coord.async_log_activity(
+                    "adb",
+                    "ADB",
+                    "logcat",
+                    "Pulled Live Logcat over ADB",
+                    status="ok",
+                    detail=f"{line_cnt} lines from {host}:{port}",
+                )
                 return web.json_response({"ok": True, "logcat": text})
 
             if action == "shell":
@@ -314,13 +416,36 @@ class Gen5wAdminAdbView(HomeAssistantView):
                     return web.json_response({"ok": False, "error": "Empty command"}, status=400)
                 async with AsyncGen5wAdbClient(host, port, timeout=30.0) as adb:
                     out = await adb.shell(cmd, timeout=30.0)
+                await coord.async_log_activity(
+                    "adb",
+                    "ADB",
+                    "shell",
+                    f"ADB shell: {cmd[:60]}",
+                    status="ok",
+                )
                 return web.json_response({"ok": True, "output": out})
 
             return web.json_response({"ok": False, "error": f"Unknown ADB action: {action}"}, status=400)
         except Gen5wAdbError as err:
+            await coord.async_log_activity(
+                "adb",
+                "ADB",
+                action or "adb",
+                f"Wireless ADB {action} failed",
+                status="error",
+                detail=str(err)[:200],
+            )
             return web.json_response({"ok": False, "error": str(err)}, status=502)
         except Exception as err:
             _LOGGER.exception("Gen5W Wireless ADB action '%s' failed", action)
+            await coord.async_log_activity(
+                "adb",
+                "ADB",
+                action or "adb",
+                f"Wireless ADB {action} failed",
+                status="error",
+                detail=str(err)[:200],
+            )
             return web.json_response({"ok": False, "error": str(err)}, status=500)
 
 
@@ -428,11 +553,35 @@ class Gen5wAdminGithubUploadView(HomeAssistantView):
 
         try:
             res = await hass.async_add_executor_job(_package_and_upload_sync)
+            await coord.async_log_activity(
+                "github",
+                "GitHub",
+                "upload_github",
+                f"Uploaded {scope} logs to {coord.github_logs_repo}",
+                status="ok",
+                detail=f"{res.get('archive_count', 0)} archive(s), {res.get('adb_file_count', 0)} ADB file(s) • {res.get('commit_sha', '')}",
+            )
             return web.json_response(res)
         except Gen5wGithubUploadError as err:
+            await coord.async_log_activity(
+                "github",
+                "GitHub",
+                "upload_github",
+                f"GitHub log upload ({scope}) failed",
+                status="error",
+                detail=str(err)[:200],
+            )
             return web.json_response({"ok": False, "error": str(err)}, status=400)
         except Exception as err:
             _LOGGER.exception("Gen5W GitHub diagnostic upload failed")
+            await coord.async_log_activity(
+                "github",
+                "GitHub",
+                "upload_github",
+                f"GitHub log upload ({scope}) failed",
+                status="error",
+                detail=str(err)[:200],
+            )
             return web.json_response({"ok": False, "error": str(err)}, status=500)
 
 
@@ -447,7 +596,10 @@ def async_register_http_views(hass: HomeAssistant) -> None:
         Gen5wCarEventView(),
         Gen5wAdminVehiclesView(),
         Gen5wAdminSessionDetailView(),
+        Gen5wAdminSessionDownloadView(),
         Gen5wAdminCommandView(),
+        Gen5wAdminQueueCancelView(),
+        Gen5wAdminActionLogClearView(),
         Gen5wAdminScrubbedExportView(),
         Gen5wAdminAdbView(),
         Gen5wAdminAnalyticsView(),

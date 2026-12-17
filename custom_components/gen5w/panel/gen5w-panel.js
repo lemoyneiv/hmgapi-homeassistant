@@ -1,6 +1,8 @@
 /**
  * Built-in Home Assistant Sidebar Panel (<gen5w-garage-panel>) for Hyundai / Kia / Genesis Gen5W.
- * Multi-vehicle switcher, HA US/Metric unit auto-detection, 1 Hz charts, GPS route map, log viewer & Wireless ADB OTA.
+ * Multi-vehicle switcher, HA US/Metric unit auto-detection, live Keep-Awake countdown,
+ * scaled & interactive 1 Hz charts, true-aspect GPS route with scale bar,
+ * persistent Activity Log, tabbed Session Logs, GitHub Uploader & Wireless ADB OTA.
  */
 class Gen5wGaragePanel extends HTMLElement {
   constructor() {
@@ -11,9 +13,16 @@ class Gen5wGaragePanel extends HTMLElement {
     this._selectedVid = this._readSaved("gen5w_selected_vid", "");
     this._unitOverride = this._readSaved("gen5w_unit_override", "auto"); // "auto" | "us" | "metric"
     this._keepAwakeMins = this._readSaved("gen5w_keep_awake_mins", "30");
+    this._socZoomed = this._readSaved("gen5w_soc_zoomed", "1") !== "0";
     this._selectedSessionId = "";
     this._sessionDetail = null;
+    this._sessionFilter = "all"; // "all" | "drive" | "charge" | "crash"
+    this._drawerTab = "activity"; // "activity" | "logs" | "digest"
+    this._drawerManual = false;
+    this._activityFilter = "all"; // "all" | "command" | "car" | "tools"
+    this._logPreset = "all"; // "all" | "crashes" | "errors" | "hmgha" | "wifi"
     this._logFilter = "";
+    this._toast = null; // { kind: "ok"|"info"|"err", text: string }
     this._adbOutput = "";
     this._busy = false;
     this._ghScope = "24h";
@@ -24,7 +33,34 @@ class Gen5wGaragePanel extends HTMLElement {
     this._ghStatus = "";
     this._ghResult = null;
     this._ghError = "";
+    this._chartMeta = {};
     this._initialized = false;
+    this._pollTimer = null;
+    this._tickTimer = null;
+  }
+
+  connectedCallback() {
+    if (!this._tickTimer) {
+      this._tickTimer = window.setInterval(() => this._tickLiveBadges(), 1000);
+    }
+    if (!this._pollTimer) {
+      this._pollTimer = window.setInterval(() => {
+        if (document.visibilityState === "visible" && !this._busy && !this._ghBusy) {
+          this._loadVehicles(true);
+        }
+      }, 15000);
+    }
+  }
+
+  disconnectedCallback() {
+    if (this._tickTimer) {
+      window.clearInterval(this._tickTimer);
+      this._tickTimer = null;
+    }
+    if (this._pollTimer) {
+      window.clearInterval(this._pollTimer);
+      this._pollTimer = null;
+    }
   }
 
   _readSaved(key, fallback) {
@@ -46,7 +82,7 @@ class Gen5wGaragePanel extends HTMLElement {
     if (!this._initialized && hass) {
       this._initialized = true;
       this._renderShell();
-      this._loadVehicles();
+      this._loadVehicles(false);
     }
   }
 
@@ -91,6 +127,92 @@ class Gen5wGaragePanel extends HTMLElement {
     return `${n.toFixed(digits)} km/h`;
   }
 
+  _fmtTimeShort(ms) {
+    if (!ms || Number.isNaN(Number(ms))) return "";
+    return new Date(Number(ms)).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  }
+
+  _fmtTimePrecise(ms) {
+    if (!ms || Number.isNaN(Number(ms))) return "";
+    return new Date(Number(ms)).toLocaleTimeString([], {
+      hour: "numeric",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+  }
+
+  _fmtDateTimeCompact(ms) {
+    if (!ms || Number.isNaN(Number(ms))) return "—";
+    const d = new Date(Number(ms));
+    const now = new Date();
+    const sameDay =
+      d.getFullYear() === now.getFullYear() &&
+      d.getMonth() === now.getMonth() &&
+      d.getDate() === now.getDate();
+    if (sameDay) {
+      return `Today, ${d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`;
+    }
+    return d.toLocaleString([], {
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+    });
+  }
+
+  _fmtDuration(sec) {
+    const s = Math.max(0, Math.round(Number(sec) || 0));
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    if (m < 60) return rem > 0 ? `${m}m ${rem}s` : `${m}m`;
+    const h = Math.floor(m / 60);
+    const rm = m % 60;
+    return rm > 0 ? `${h}h ${rm}m` : `${h}h`;
+  }
+
+  _fmtCountdown(sec) {
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m ${String(r).padStart(2, "0")}s`;
+    return `${m}m ${String(r).padStart(2, "0")}s`;
+  }
+
+  _fmtPowerMode(mode) {
+    const map = {
+      dark_standby: "Dark Standby",
+      driving: "Driving",
+      charging: "Charging",
+      parked: "Parked",
+      accessory: "Accessory",
+      asleep: "Asleep",
+    };
+    const key = String(mode || "").toLowerCase();
+    return map[key] || (key ? key.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()) : "");
+  }
+
+  _hasFocusedInput() {
+    const ae = this.shadowRoot && this.shadowRoot.activeElement;
+    if (!ae) return false;
+    const tag = (ae.tagName || "").toUpperCase();
+    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+  }
+
+  _setToast(kind, text) {
+    this._toast = { kind, text };
+  }
+
+  _navigateSpa(path) {
+    try {
+      window.history.pushState(null, "", path);
+      window.dispatchEvent(new CustomEvent("location-changed", { detail: { replace: false } }));
+    } catch (_) {
+      window.location.href = path;
+    }
+  }
+
   async _apiFetch(path, options = {}) {
     if (this._hass && typeof this._hass.fetchWithAuth === "function") {
       return this._hass.fetchWithAuth(path, options);
@@ -98,7 +220,7 @@ class Gen5wGaragePanel extends HTMLElement {
     return fetch(path, options);
   }
 
-  async _loadVehicles() {
+  async _loadVehicles(silent = false) {
     try {
       const res = await this._apiFetch("/api/gen5w/admin/vehicles");
       const data = await res.json();
@@ -114,10 +236,12 @@ class Gen5wGaragePanel extends HTMLElement {
         const cur = this._currentVehicle();
         if (cur && cur.sessions && cur.sessions.length > 0) {
           let requestedSid = "";
-          try {
-            const qp = new URLSearchParams(window.location.search || "");
-            requestedSid = qp.get("session") || "";
-          } catch (_) {}
+          if (!silent && !this._selectedSessionId) {
+            try {
+              const qp = new URLSearchParams(window.location.search || "");
+              requestedSid = qp.get("session") || "";
+            } catch (_) {}
+          }
           if (requestedSid && cur.sessions.some((s) => s.id === requestedSid)) {
             this._selectedSessionId = requestedSid;
             await this._loadSessionDetail(cur.vehicle_id, this._selectedSessionId, false);
@@ -132,11 +256,17 @@ class Gen5wGaragePanel extends HTMLElement {
           this._selectedSessionId = "";
           this._sessionDetail = null;
         }
+        if (silent && this._hasFocusedInput()) {
+          this._tickLiveBadges();
+          return;
+        }
         this._updateView();
       }
     } catch (err) {
-      this._adbOutput = "Error loading Gen5W vehicles: " + err;
-      this._updateView();
+      if (!silent) {
+        this._setToast("err", "Error loading Gen5W vehicles: " + err);
+        this._updateView();
+      }
     }
   }
 
@@ -147,11 +277,13 @@ class Gen5wGaragePanel extends HTMLElement {
     this._selectedSessionId = "";
     this._sessionDetail = null;
     this._adbOutput = "";
+    this._toast = null;
     this._ghIncludeAdb = null;
     this._ghScrub = null;
     this._ghStatus = "";
     this._ghResult = null;
     this._ghError = "";
+    this._drawerManual = false;
     const cur = this._currentVehicle();
     if (cur && cur.sessions && cur.sessions.length > 0) {
       this._selectedSessionId = cur.sessions[0].id;
@@ -169,9 +301,17 @@ class Gen5wGaragePanel extends HTMLElement {
       const data = await res.json();
       if (data && data.ok) {
         this._sessionDetail = data.detail;
+        const crashes = Object.keys((data.detail && data.detail.crashes) || {}).length;
+        const logLines = (data.detail && data.detail.logcat_line_count) || 0;
+        if (crashes > 0) {
+          this._drawerTab = "logs";
+          this._logPreset = "crashes";
+        } else if (!this._drawerManual) {
+          this._drawerTab = logLines > 0 ? "logs" : "activity";
+        }
       }
     } catch (err) {
-      this._adbOutput = "Failed loading session detail: " + err;
+      this._setToast("err", "Failed loading session detail: " + err);
     }
     if (rerender) this._updateView();
   }
@@ -186,20 +326,88 @@ class Gen5wGaragePanel extends HTMLElement {
         body: JSON.stringify({ command: cmd, params }),
       });
       const data = await res.json();
-      this._adbOutput = data.ok
-        ? `Command '${cmd}' -> ${data.dispatched} (${data.id})`
-        : `Command error: ${data.error}`;
-      setTimeout(() => this._loadVehicles(), 900);
+      if (data.ok) {
+        const mode = data.dispatched === "live" ? "Sent live to car" : "Queued for next Wi-Fi wake";
+        this._setToast("ok", `${cmd.replace(/_/g, " ")} — ${mode}`);
+      } else {
+        this._setToast("err", `Command error: ${data.error || "failed"}`);
+      }
+      await this._loadVehicles(true);
+      setTimeout(() => this._loadVehicles(true), 1800);
     } catch (err) {
-      this._adbOutput = `Command failed: ${err}`;
+      this._setToast("err", `Command failed: ${err}`);
+      this._updateView();
     }
-    this._updateView();
+  }
+
+  async _cancelQueuedCommand(cmdId) {
+    const v = this._currentVehicle();
+    if (!v || !cmdId) return;
+    try {
+      const res = await this._apiFetch(
+        `/api/gen5w/admin/queue/${encodeURIComponent(v.vehicle_id)}/${encodeURIComponent(cmdId)}`,
+        { method: "DELETE" }
+      );
+      const data = await res.json();
+      if (data && data.ok) {
+        this._setToast("info", "Cancelled queued wake command.");
+      } else {
+        this._setToast("err", `Cancel failed: ${(data && data.error) || "not found"}`);
+      }
+      await this._loadVehicles(false);
+    } catch (err) {
+      this._setToast("err", `Cancel failed: ${err}`);
+      this._updateView();
+    }
+  }
+
+  async _clearActionLog() {
+    const v = this._currentVehicle();
+    if (!v) return;
+    try {
+      const res = await this._apiFetch(`/api/gen5w/admin/action_log/${encodeURIComponent(v.vehicle_id)}`, {
+        method: "DELETE",
+      });
+      const data = await res.json();
+      if (data && data.ok) {
+        this._setToast("info", "Activity log cleared.");
+        await this._loadVehicles(false);
+      }
+    } catch (err) {
+      this._setToast("err", `Clear log failed: ${err}`);
+      this._updateView();
+    }
+  }
+
+  async _downloadRawSession() {
+    const v = this._currentVehicle();
+    const det = this._sessionDetail;
+    const rec = (det && det.record) || {};
+    if (!v || !rec.id) return;
+    try {
+      const res = await this._apiFetch(
+        `/api/gen5w/admin/session_download/${encodeURIComponent(v.vehicle_id)}/${encodeURIComponent(rec.id)}`
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = rec.filename || `${rec.id}.tar.gz`;
+      a.click();
+      URL.revokeObjectURL(url);
+      this._setToast("ok", `Downloaded ${a.download}`);
+      this._updateView();
+    } catch (err) {
+      this._setToast("err", `Session download failed: ${err}`);
+      this._updateView();
+    }
   }
 
   async _downloadScrubbedBundle() {
     const v = this._currentVehicle();
     if (!v) return;
-    this._adbOutput = "Building PII/GPS-scrubbed diagnostic bundle...";
+    this._setToast("info", "Building PII/GPS-scrubbed diagnostic bundle...");
     this._updateView();
     try {
       const res = await this._apiFetch(
@@ -213,9 +421,19 @@ class Gen5wGaragePanel extends HTMLElement {
       a.download = `gen5w-scrubbed-${v.vehicle_id}.tar.gz`;
       a.click();
       URL.revokeObjectURL(url);
-      this._adbOutput = "Downloaded scrubbed diagnostic bundle (GPS, IPs, MACs, SSIDs, & tokens stripped).";
+      this._setToast("ok", "Downloaded scrubbed diagnostic bundle (GPS, IPs, MACs, SSIDs & tokens stripped).");
     } catch (err) {
-      this._adbOutput = "Scrubbed bundle export failed: " + err;
+      this._setToast("err", "Scrubbed bundle export failed: " + err);
+    }
+    this._updateView();
+  }
+
+  async _copyText(text, label = "Copied to clipboard") {
+    try {
+      await navigator.clipboard.writeText(text || "");
+      this._setToast("ok", label);
+    } catch (_) {
+      this._setToast("err", "Clipboard copy blocked by browser.");
     }
     this._updateView();
   }
@@ -269,6 +487,7 @@ class Gen5wGaragePanel extends HTMLElement {
         this._ghResult = data;
         this._ghStatus = "";
       }
+      await this._loadVehicles(true);
     } catch (err) {
       this._ghError = `GitHub upload request failed: ${err}`;
       this._ghStatus = "";
@@ -311,7 +530,7 @@ class Gen5wGaragePanel extends HTMLElement {
       } else {
         this._adbOutput = JSON.stringify(data, null, 2);
       }
-      await this._loadVehicles();
+      await this._loadVehicles(true);
     } catch (err) {
       this._adbOutput = `ADB request failed: ${err}`;
     } finally {
@@ -341,6 +560,45 @@ class Gen5wGaragePanel extends HTMLElement {
     this._unitOverride = next;
     this._writeSaved("gen5w_unit_override", next);
     this._updateView();
+  }
+
+  _awakeBadgeInfo(v) {
+    if (!v || !v.online) return null;
+    const veh = (v.state && v.state.vehicle) || {};
+    const nowSec = Date.now() / 1000;
+    const until = Number(v.keep_awake_until_ts || 0);
+    if (until > nowSec) {
+      const rem = Math.max(0, Math.floor(until - nowSec));
+      const untilStr = this._fmtTimeShort(until * 1000);
+      return {
+        cls: "awake",
+        text: `⏱ Awake Hold: ${this._fmtCountdown(rem)} (until ${untilStr})`,
+        title: "Keep-Awake timer tracked from your last Keep Awake command",
+      };
+    }
+    if (veh.pwrkeep_held) {
+      return {
+        cls: "awake-untracked",
+        text: "⏱ Awake Hold Active",
+        title: "Head unit reports pwrkeep held (timer started outside HA or before restart). Click Keep Awake to set a tracked countdown.",
+      };
+    }
+    return null;
+  }
+
+  _tickLiveBadges() {
+    const pill = this.shadowRoot && this.shadowRoot.getElementById("keep-awake-pill");
+    if (!pill) return;
+    const v = this._currentVehicle();
+    const info = this._awakeBadgeInfo(v);
+    if (!info) {
+      pill.style.display = "none";
+      return;
+    }
+    pill.style.display = "inline-flex";
+    pill.className = `pill ${info.cls}`;
+    pill.textContent = info.text;
+    pill.title = info.title;
   }
 
   _renderShell() {
@@ -390,7 +648,7 @@ class Gen5wGaragePanel extends HTMLElement {
           align-items: center;
           justify-content: space-between;
           gap: 12px;
-          margin-bottom: 18px;
+          margin-bottom: 14px;
         }
         .title-group h1 {
           margin: 0;
@@ -399,26 +657,35 @@ class Gen5wGaragePanel extends HTMLElement {
           letter-spacing: -0.01em;
         }
         .subtitle {
-          font-size: 13px;
+          font-size: 12.5px;
           color: var(--secondary-text-color, #94a3b8);
           margin-top: 3px;
+          display: flex;
+          flex-wrap: wrap;
+          align-items: center;
+          gap: 6px;
         }
         .pill {
           display: inline-flex;
           align-items: center;
           gap: 6px;
-          padding: 5px 12px;
+          padding: 5px 11px;
           border-radius: 999px;
           font-size: 12px;
           font-weight: 600;
+          white-space: nowrap;
         }
         .pill.online { background: rgba(34,197,94,0.16); color: #4ade80; border: 1px solid rgba(34,197,94,0.4); }
         .pill.offline { background: rgba(148,163,184,0.12); color: #94a3b8; border: 1px solid rgba(148,163,184,0.28); }
+        .pill.awake { background: rgba(245,158,11,0.18); color: #fbbf24; border: 1px solid rgba(245,158,11,0.45); font-variant-numeric: tabular-nums; }
+        .pill.awake-untracked { background: rgba(245,158,11,0.13); color: #fcd34d; border: 1px dashed rgba(245,158,11,0.45); }
+        .pill.mode { background: rgba(56,189,248,0.12); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.3); }
+        .pill.ldc { background: rgba(168,85,247,0.14); color: #d8b4fe; border: 1px solid rgba(168,85,247,0.35); }
         .kpi-grid {
           display: grid;
-          grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-          gap: 12px;
-          margin-bottom: 16px;
+          grid-template-columns: repeat(auto-fit, minmax(148px, 1fr));
+          gap: 10px;
+          margin-bottom: 14px;
         }
         .card {
           background: var(--card-background-color, #131c27);
@@ -427,8 +694,8 @@ class Gen5wGaragePanel extends HTMLElement {
           padding: 14px 16px;
         }
         .kpi-label { font-size: 12px; color: var(--secondary-text-color, #94a3b8); }
-        .kpi-val { font-size: 22px; font-weight: 700; margin-top: 4px; }
-        .btn-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; align-items: center; }
+        .kpi-val { font-size: 21px; font-weight: 700; margin-top: 3px; font-variant-numeric: tabular-nums; }
+        .btn-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; align-items: center; }
         .keep-awake-group {
           display: inline-flex;
           align-items: center;
@@ -447,10 +714,10 @@ class Gen5wGaragePanel extends HTMLElement {
         button, .file-label, select {
           background: #1a2636;
           color: #f1f5f9;
-          border: 1px solid rgba(56,189,248,0.35);
+          border: 1px solid rgba(56,189,248,0.32);
           border-radius: 8px;
-          padding: 8px 13px;
-          font-size: 13px;
+          padding: 7px 12px;
+          font-size: 12.5px;
           font-weight: 600;
           cursor: pointer;
           display: inline-flex;
@@ -458,8 +725,48 @@ class Gen5wGaragePanel extends HTMLElement {
           gap: 6px;
         }
         button.primary { background: #0284c7; border-color: #38bdf8; color: #fff; }
+        button.ghost {
+          background: rgba(15,23,42,0.5);
+          border-color: rgba(148,163,184,0.25);
+          color: #cbd5e1;
+          padding: 4px 9px;
+          font-size: 11.5px;
+        }
+        button.ghost.active {
+          background: rgba(2,132,199,0.22);
+          border-color: #38bdf8;
+          color: #f8fafc;
+        }
+        button.danger-sm {
+          background: rgba(239,68,68,0.14);
+          border-color: rgba(239,68,68,0.4);
+          color: #fca5a5;
+          padding: 3px 8px;
+          font-size: 11px;
+        }
         button:disabled { opacity: 0.55; cursor: not-allowed; }
         button:hover:not(:disabled), .file-label:hover { filter: brightness(1.12); }
+        .toast {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+          padding: 8px 12px;
+          border-radius: 8px;
+          font-size: 12.5px;
+          margin-bottom: 14px;
+        }
+        .toast.ok { background: rgba(34,197,94,0.13); border: 1px solid rgba(34,197,94,0.4); color: #bbf7d0; }
+        .toast.info { background: rgba(56,189,248,0.12); border: 1px solid rgba(56,189,248,0.35); color: #bae6fd; }
+        .toast.err { background: rgba(239,68,68,0.15); border: 1px solid rgba(239,68,68,0.45); color: #fecaca; }
+        .toast-close {
+          background: transparent;
+          border: none;
+          color: inherit;
+          font-size: 16px;
+          padding: 0 4px;
+          opacity: 0.8;
+        }
         .check-label {
           display: inline-flex;
           align-items: center;
@@ -476,68 +783,235 @@ class Gen5wGaragePanel extends HTMLElement {
           font-size: 13px;
           line-height: 1.45;
         }
-        .gh-banner.ok {
-          background: rgba(34,197,94,0.12);
-          border: 1px solid rgba(34,197,94,0.4);
-          color: #bbf7d0;
-        }
-        .gh-banner.err {
-          background: rgba(239,68,68,0.14);
-          border: 1px solid rgba(239,68,68,0.45);
-          color: #fecaca;
-        }
-        .gh-banner.info {
-          background: rgba(56,189,248,0.12);
-          border: 1px solid rgba(56,189,248,0.35);
-          color: #bae6fd;
-        }
-        .gh-banner a {
-          color: #38bdf8;
-          font-weight: 600;
-          text-decoration: underline;
-        }
+        .gh-banner.ok { background: rgba(34,197,94,0.12); border: 1px solid rgba(34,197,94,0.4); color: #bbf7d0; }
+        .gh-banner.err { background: rgba(239,68,68,0.14); border: 1px solid rgba(239,68,68,0.45); color: #fecaca; }
+        .gh-banner.info { background: rgba(56,189,248,0.12); border: 1px solid rgba(56,189,248,0.35); color: #bae6fd; }
+        .gh-banner a { color: #38bdf8; font-weight: 600; text-decoration: underline; }
         .split {
           display: grid;
-          grid-template-columns: 320px 1fr;
+          grid-template-columns: 315px 1fr;
           gap: 16px;
           margin-bottom: 16px;
+          align-items: start;
         }
-        @media (max-width: 960px) { .split { grid-template-columns: 1fr; } }
-        .session-list { max-height: 560px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
+        @media (max-width: 1020px) { .split { grid-template-columns: 1fr; } }
+        .filter-row {
+          display: flex;
+          flex-wrap: wrap;
+          gap: 5px;
+          margin-bottom: 10px;
+        }
+        .session-list { max-height: 580px; overflow-y: auto; display: flex; flex-direction: column; gap: 7px; padding-right: 2px; }
         .session-item {
-          padding: 10px 12px;
+          padding: 9px 11px;
           border-radius: 9px;
-          border: 1px solid rgba(148,163,184,0.16);
+          border: 1px solid rgba(148,163,184,0.15);
           cursor: pointer;
           background: rgba(15,23,42,0.45);
+          transition: border-color 0.12s ease, background 0.12s ease;
         }
-        .session-item.active { border-color: #38bdf8; background: rgba(2,132,199,0.18); }
+        .session-item:hover { border-color: rgba(56,189,248,0.45); }
+        .session-item.active { border-color: #38bdf8; background: rgba(2,132,199,0.2); }
+        .kind-tag {
+          display: inline-block;
+          font-size: 10px;
+          font-weight: 700;
+          letter-spacing: 0.04em;
+          padding: 1.5px 6px;
+          border-radius: 5px;
+          text-transform: uppercase;
+        }
+        .kind-drive { background: rgba(56,189,248,0.16); color: #7dd3fc; }
+        .kind-charge { background: rgba(34,197,94,0.16); color: #4ade80; }
+        .kind-park { background: rgba(148,163,184,0.16); color: #cbd5e1; }
+        .meta-chips {
+          display: flex;
+          flex-wrap: wrap;
+          gap: 6px;
+          margin: 8px 0 12px;
+        }
+        .meta-chip {
+          background: rgba(15,23,42,0.7);
+          border: 1px solid rgba(148,163,184,0.18);
+          border-radius: 7px;
+          padding: 4px 9px;
+          font-size: 11.5px;
+          color: #cbd5e1;
+          display: inline-flex;
+          align-items: center;
+          gap: 5px;
+        }
+        .meta-chip b { color: #f8fafc; font-weight: 600; }
+        .meta-chip.warn { border-color: rgba(239,68,68,0.45); background: rgba(239,68,68,0.12); color: #fca5a5; }
         .chart-grid {
           display: grid;
-          grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+          grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
           gap: 12px;
-          margin-bottom: 12px;
+          margin-bottom: 14px;
         }
-        svg.chart { width: 100%; height: 185px; background: rgba(10,15,22,0.55); border-radius: 8px; }
+        .chart-box {
+          background: rgba(9,14,22,0.68);
+          border: 1px solid rgba(148,163,184,0.14);
+          border-radius: 10px;
+          padding: 10px 10px 8px;
+          position: relative;
+        }
+        .chart-head {
+          display: flex;
+          justify-content: space-between;
+          align-items: center;
+          gap: 6px;
+          margin-bottom: 6px;
+          min-height: 22px;
+        }
+        .chart-title { font-size: 12px; font-weight: 600; color: #e2e8f0; }
+        .chart-sub { font-size: 11px; color: #94a3b8; font-variant-numeric: tabular-nums; }
+        svg.chart { width: 100%; height: 195px; display: block; overflow: visible; cursor: crosshair; }
+        .chart-tip {
+          position: absolute;
+          top: 34px;
+          right: 12px;
+          background: rgba(15,23,42,0.94);
+          border: 1px solid rgba(56,189,248,0.45);
+          border-radius: 7px;
+          padding: 4px 8px;
+          font-size: 11px;
+          color: #f8fafc;
+          pointer-events: none;
+          display: none;
+          font-variant-numeric: tabular-nums;
+          box-shadow: 0 4px 12px rgba(0,0,0,0.45);
+          z-index: 4;
+        }
+        .drawer {
+          border-top: 1px solid rgba(148,163,184,0.16);
+          padding-top: 12px;
+          margin-top: 4px;
+        }
+        .drawer-tabs {
+          display: flex;
+          flex-wrap: wrap;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+          margin-bottom: 10px;
+        }
+        .tab-strip { display: flex; flex-wrap: wrap; gap: 6px; }
+        .tab-btn {
+          background: rgba(15,23,42,0.55);
+          border: 1px solid rgba(148,163,184,0.22);
+          color: #94a3b8;
+          border-radius: 8px;
+          padding: 6px 11px;
+          font-size: 12px;
+          font-weight: 600;
+        }
+        .tab-btn.active {
+          background: rgba(2,132,199,0.2);
+          border-color: #38bdf8;
+          color: #fff;
+        }
+        .badge-cnt {
+          background: rgba(148,163,184,0.2);
+          color: #e2e8f0;
+          border-radius: 999px;
+          padding: 1px 6px;
+          font-size: 10.5px;
+        }
+        .badge-cnt.err { background: rgba(239,68,68,0.28); color: #fecaca; }
+        .queued-box {
+          background: rgba(245,158,11,0.1);
+          border: 1px solid rgba(245,158,11,0.35);
+          border-radius: 8px;
+          padding: 8px 10px;
+          margin-bottom: 8px;
+        }
+        .queued-row {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+          padding: 4px 0;
+          font-size: 12px;
+        }
+        .activity-list {
+          max-height: 235px;
+          overflow-y: auto;
+          display: flex;
+          flex-direction: column;
+          gap: 5px;
+        }
+        .act-row {
+          display: grid;
+          grid-template-columns: 76px 66px 1fr auto;
+          align-items: center;
+          gap: 8px;
+          padding: 6px 9px;
+          border-radius: 7px;
+          background: rgba(9,13,19,0.65);
+          border: 1px solid rgba(148,163,184,0.1);
+          font-size: 12px;
+        }
+        @media (max-width: 720px) {
+          .act-row { grid-template-columns: 1fr auto; }
+        }
+        .act-ts { color: #64748b; font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+        .src-chip {
+          font-size: 10.5px;
+          font-weight: 700;
+          padding: 2px 6px;
+          border-radius: 5px;
+          text-align: center;
+          background: rgba(148,163,184,0.14);
+          color: #cbd5e1;
+        }
+        .src-Sidebar { background: rgba(56,189,248,0.16); color: #7dd3fc; }
+        .src-HA { background: rgba(99,102,241,0.2); color: #a5b4fc; }
+        .src-Car { background: rgba(34,197,94,0.15); color: #86efac; }
+        .src-ADB { background: rgba(245,158,11,0.16); color: #fcd34d; }
+        .src-GitHub { background: rgba(168,85,247,0.16); color: #d8b4fe; }
+        .st-pill {
+          font-size: 10.5px;
+          font-weight: 700;
+          padding: 2px 7px;
+          border-radius: 999px;
+          white-space: nowrap;
+        }
+        .st-ok { background: rgba(34,197,94,0.16); color: #4ade80; }
+        .st-sent { background: rgba(56,189,248,0.16); color: #38bdf8; }
+        .st-queued { background: rgba(245,158,11,0.18); color: #fbbf24; }
+        .st-error { background: rgba(239,68,68,0.18); color: #f87171; }
+        .st-cancelled { background: rgba(148,163,184,0.16); color: #94a3b8; }
+        .st-info { background: rgba(148,163,184,0.13); color: #cbd5e1; }
+        .empty-note {
+          background: rgba(9,13,19,0.55);
+          border: 1px dashed rgba(148,163,184,0.22);
+          border-radius: 8px;
+          padding: 12px 14px;
+          font-size: 12.5px;
+          color: #94a3b8;
+          line-height: 1.5;
+        }
         pre.logbox {
           background: #090d13;
           color: #cbd5e1;
-          padding: 12px;
+          padding: 11px;
           border-radius: 8px;
-          font-size: 12px;
-          max-height: 280px;
+          font-size: 11.5px;
+          max-height: 240px;
           overflow: auto;
           white-space: pre-wrap;
           word-break: break-word;
           margin: 8px 0 0;
+          border: 1px solid rgba(148,163,184,0.12);
         }
         input[type="text"] {
           background: #0b1119;
           color: #f1f5f9;
           border: 1px solid rgba(148,163,184,0.3);
           border-radius: 7px;
-          padding: 7px 10px;
-          font-size: 13px;
+          padding: 6px 10px;
+          font-size: 12.5px;
         }
       </style>
       <div id="content">Loading Gen5W integration...</div>
@@ -556,7 +1030,7 @@ class Gen5wGaragePanel extends HTMLElement {
     const veh = (v.state && v.state.vehicle) || {};
     const net = (v.state && v.state.network) || {};
     const fmt = (val, suf = "") => (val !== undefined && val !== null ? `${val}${suf}` : "—");
-    const sessions = v.sessions || [];
+    const allSessions = v.sessions || [];
     const det = this._sessionDetail;
     const isImp = this._useImperialLength();
     const isF = this._useFahrenheit();
@@ -567,6 +1041,21 @@ class Gen5wGaragePanel extends HTMLElement {
 
     const climateLabelNormal = isF ? "Start Climate (71°F)" : "Start Climate (21.5°C)";
     const climateLabelDefrost = isF ? "Climate + Defrost (73°F)" : "Climate + Defrost (23.0°C)";
+
+    const driveCnt = allSessions.filter((s) => s.kind === "drive").length;
+    const chargeCnt = allSessions.filter((s) => s.kind === "charge").length;
+    const crashSessCnt = allSessions.filter((s) => Number(s.crash_count || 0) > 0).length;
+    const filteredSessions = allSessions.filter((s) => {
+      if (this._sessionFilter === "drive") return s.kind === "drive";
+      if (this._sessionFilter === "charge") return s.kind === "charge";
+      if (this._sessionFilter === "crash") return Number(s.crash_count || 0) > 0;
+      return true;
+    });
+
+    const awakeInfo = this._awakeBadgeInfo(v);
+    const powerModeLabel = v.online ? this._fmtPowerMode(veh.power_mode) : "";
+    const rssiStr = v.online && net.wifi_rssi != null ? ` (${net.wifi_rssi} dBm)` : "";
+    const queuedCnt = (v.queued_commands || []).length;
 
     const switcherHtml =
       this._vehicles.length > 1
@@ -590,6 +1079,8 @@ class Gen5wGaragePanel extends HTMLElement {
       </div>`
         : "";
 
+    this._chartMeta = {};
+
     root.innerHTML = `
       ${switcherHtml}
 
@@ -597,16 +1088,29 @@ class Gen5wGaragePanel extends HTMLElement {
         <div class="title-group">
           <h1>${this._esc(v.vehicle_name)} — Gen5W Garage & Telemetry</h1>
           <div class="subtitle">
-            ID: <code>${this._esc(v.vehicle_id)}</code> •
-            Wi-Fi: ${this._esc(net.wifi_ip || v.car_ip || "offline")} •
-            Wireless ADB: ${this._esc(net.adb_endpoint || (v.car_ip ? v.car_ip + ":" + v.adb_port : "closed"))} •
-            Queued Wake Jobs: ${v.queued_commands ? v.queued_commands.length : 0}
+            <span>ID: <code>${this._esc(v.vehicle_id)}</code></span> •
+            <span>Wi-Fi: ${this._esc(net.wifi_ip || v.car_ip || "offline")}${this._esc(rssiStr)}</span> •
+            <span>ADB: ${this._esc(net.adb_endpoint || (v.car_ip ? v.car_ip + ":" + v.adb_port : "closed"))}</span>
+            ${
+              queuedCnt > 0
+                ? `• <span style="color:#fbbf24;font-weight:600;">Queued Wake Jobs: ${queuedCnt}</span>`
+                : `• <span>Queued: 0</span>`
+            }
           </div>
         </div>
-        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+        <div style="display:flex;flex-wrap:wrap;gap:7px;align-items:center;">
           <span class="pill ${v.online ? "online" : "offline"}">
-            ${v.online ? "● Connected on Home Wi-Fi" : "○ Asleep / Away (Commands Queue for Wake)"}
+            ${v.online ? "● Connected on Home Wi-Fi" : "○ Asleep / Away"}
           </span>
+          <span
+            id="keep-awake-pill"
+            class="pill ${awakeInfo ? awakeInfo.cls : "awake"}"
+            style="display:${awakeInfo ? "inline-flex" : "none"};"
+            title="${this._esc((awakeInfo && awakeInfo.title) || "")}"
+          >${this._esc((awakeInfo && awakeInfo.text) || "")}</span>
+          ${powerModeLabel ? `<span class="pill mode">${this._esc(powerModeLabel)}</span>` : ""}
+          ${v.online && veh.ldc_12v_charging ? `<span class="pill ldc">⚡ 12V LDC Charging</span>` : ""}
+          <button id="btn-analytics" title="Open the full EV Analytics dashboard tab">EV Analytics →</button>
           <button id="btn-units" title="Toggle US / Metric / HA default units">${this._esc(unitBadge)}</button>
           <button id="btn-refresh">Refresh</button>
           <button id="btn-scrub" class="primary">Download Scrubbed Bundle</button>
@@ -644,20 +1148,43 @@ class Gen5wGaragePanel extends HTMLElement {
         <button data-cmd="sleep_now">Allow Sleep</button>
       </div>
 
+      ${
+        this._toast
+          ? `<div class="toast ${this._toast.kind}">
+              <span>${this._esc(this._toast.text)}</span>
+              <button class="toast-close" id="btn-toast-close" title="Dismiss">×</button>
+            </div>`
+          : ""
+      }
+
       <div class="split">
         <div class="card">
-          <div style="font-weight:700;margin-bottom:10px;">Recorded Trips & Parked Sessions (${sessions.length})</div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+            <span style="font-weight:700;font-size:14px;">Sessions (${allSessions.length})</span>
+          </div>
+          <div class="filter-row">
+            <button class="ghost ${this._sessionFilter === "all" ? "active" : ""}" data-sfilt="all">All (${allSessions.length})</button>
+            <button class="ghost ${this._sessionFilter === "drive" ? "active" : ""}" data-sfilt="drive">Drives (${driveCnt})</button>
+            <button class="ghost ${this._sessionFilter === "charge" ? "active" : ""}" data-sfilt="charge">Charges (${chargeCnt})</button>
+            <button class="ghost ${this._sessionFilter === "crash" ? "active" : ""}" data-sfilt="crash">Crashes (${crashSessCnt})</button>
+          </div>
           <div class="session-list">
             ${
-              sessions.length === 0
-                ? `<div style="color:#94a3b8;font-size:13px;">No telemetry archives uploaded yet. Archives drain automatically within seconds of connecting to Home Wi-Fi.</div>`
-                : sessions
+              filteredSessions.length === 0
+                ? `<div style="color:#94a3b8;font-size:12.5px;padding:8px 2px;">${
+                    allSessions.length === 0
+                      ? "No telemetry archives uploaded yet. Archives drain automatically within seconds of connecting to Home Wi-Fi."
+                      : "No sessions match this filter."
+                  }</div>`
+                : filteredSessions
                     .map((s) => {
+                      const kind = (s.kind || "park").toLowerCase();
+                      const kindCls = kind === "drive" ? "kind-drive" : kind === "charge" ? "kind-charge" : "kind-park";
                       const distLabel = s.distance_km
                         ? this._fmtDistFromKm(s.distance_km, 1)
                         : s.energy_added_kwh
                         ? `+${Number(s.energy_added_kwh).toFixed(1)} kWh`
-                        : `${Math.round((s.duration_sec || 0) / 60)}m`;
+                        : this._fmtDuration(s.duration_sec || 0);
                       const effLabel = s.mi_per_kwh
                         ? isImp
                           ? `${s.mi_per_kwh} mi/kWh • `
@@ -667,15 +1194,23 @@ class Gen5wGaragePanel extends HTMLElement {
                         : "";
                       return `
                 <div class="session-item ${s.id === this._selectedSessionId ? "active" : ""}" data-sid="${this._esc(s.id)}">
-                  <div style="display:flex;justify-content:space-between;font-weight:600;font-size:13px;">
-                    <span>${this._esc((s.kind || "session").toUpperCase())} • ${new Date(s.started_ms || s.ingested_at * 1000).toLocaleString()}</span>
-                    <span>${distLabel}</span>
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;font-weight:600;font-size:12.5px;">
+                    <span style="display:inline-flex;align-items:center;gap:6px;min-width:0;">
+                      <span class="kind-tag ${kindCls}">${this._esc(kind)}</span>
+                      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${this._esc(this._fmtDateTimeCompact(s.started_ms || s.ingested_at * 1000))}</span>
+                    </span>
+                    <span style="white-space:nowrap;font-variant-numeric:tabular-nums;">${this._esc(distLabel)}</span>
                   </div>
-                  <div style="font-size:12px;color:#94a3b8;margin-top:4px;">
-                    ${effLabel}
-                    ${s.hv_soc_start != null ? `SoC ${s.hv_soc_start}%→${s.hv_soc_end}% • ` : ""}
-                    ${s.min_12v_soc != null ? `12V ${s.min_12v_soc}% • ` : ""}
-                    ${s.crash_count ? `<span style="color:#f87171;">${s.crash_count} crash</span>` : `${s.logcat_lines || 0} log lines`}
+                  <div style="font-size:11.5px;color:#94a3b8;margin-top:4px;">
+                    ${effLabel}${s.hv_soc_start != null ? `SoC ${s.hv_soc_start}%→${s.hv_soc_end}%` : ""}${
+                        s.min_12v_soc != null ? ` • 12V ${s.min_12v_soc}%` : ""
+                      }${
+                        s.crash_count
+                          ? ` • <span style="color:#f87171;font-weight:600;">${s.crash_count} crash</span>`
+                          : s.logcat_lines
+                          ? ` • ${s.logcat_lines} logs`
+                          : ""
+                      }
                   </div>
                 </div>`;
                     })
@@ -685,7 +1220,7 @@ class Gen5wGaragePanel extends HTMLElement {
         </div>
 
         <div class="card">
-          ${det ? this._renderSessionDetail(det) : `<div style="color:#94a3b8;">Select a trip or parked session on the left to inspect 1 Hz curves, GPS route map, and system logs.</div>`}
+          ${this._renderRightPane(v, det)}
         </div>
       </div>
 
@@ -755,7 +1290,7 @@ class Gen5wGaragePanel extends HTMLElement {
             <div class="subtitle">Works automatically whenever Home Wi-Fi is connected with HMG-API ADB over TCP enabled.</div>
           </div>
           <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
-            <input id="adb-ip-input" type="text" placeholder="Car IP (e.g. 192.168.1.88)" value="${this._esc(v.car_ip || "")}" />
+            <input id="adb-ip-input" type="text" placeholder="Car IP (e.g. 192.168.1.44)" value="${this._esc(v.car_ip || "")}" />
             <button id="btn-adb-bootstrap" class="primary">Wireless Bootstrap & Pair</button>
             <label class="file-label" title="Auto-detects HMG-API (.hmgapi.zip) and NEMESIS (*-nemesis-package.zip) packages, including --update upgrades">
               Install Mod / NEMESIS .zip
@@ -769,12 +1304,29 @@ class Gen5wGaragePanel extends HTMLElement {
       </div>
     `;
 
+    this._bindEvents(v, det);
+  }
+
+  _bindEvents(v, det) {
     this.shadowRoot.querySelectorAll("[data-vid]").forEach((tab) => {
       tab.onclick = () => this._selectVehicle(tab.dataset.vid);
     });
-    this.shadowRoot.getElementById("btn-units").onclick = () => this._cycleUnits();
-    this.shadowRoot.getElementById("btn-refresh").onclick = () => this._loadVehicles();
-    this.shadowRoot.getElementById("btn-scrub").onclick = () => this._downloadScrubbedBundle();
+    const btnAnalytics = this.shadowRoot.getElementById("btn-analytics");
+    if (btnAnalytics) btnAnalytics.onclick = () => this._navigateSpa("/energy-homelab/ev-analytics");
+    const btnUnits = this.shadowRoot.getElementById("btn-units");
+    if (btnUnits) btnUnits.onclick = () => this._cycleUnits();
+    const btnRefresh = this.shadowRoot.getElementById("btn-refresh");
+    if (btnRefresh) btnRefresh.onclick = () => this._loadVehicles(false);
+    const btnScrub = this.shadowRoot.getElementById("btn-scrub");
+    if (btnScrub) btnScrub.onclick = () => this._downloadScrubbedBundle();
+    const btnToastClose = this.shadowRoot.getElementById("btn-toast-close");
+    if (btnToastClose) {
+      btnToastClose.onclick = () => {
+        this._toast = null;
+        this._updateView();
+      };
+    }
+
     const ghScopeEl = this.shadowRoot.getElementById("gh-scope");
     if (ghScopeEl) ghScopeEl.onchange = (e) => { this._ghScope = e.target.value; };
     const ghNoteEl = this.shadowRoot.getElementById("gh-note");
@@ -785,10 +1337,13 @@ class Gen5wGaragePanel extends HTMLElement {
     if (ghScrubEl) ghScrubEl.onchange = (e) => { this._ghScrub = !!e.target.checked; };
     const ghBtn = this.shadowRoot.getElementById("btn-gh-upload");
     if (ghBtn) ghBtn.onclick = () => this._uploadLogsToGithub();
-    this.shadowRoot.getElementById("btn-adb-bootstrap").onclick = () =>
-      this._runAdbAction("bootstrap", { disable_openlink: true });
-    this.shadowRoot.getElementById("btn-adb-report").onclick = () => this._runAdbAction("car_report");
-    this.shadowRoot.getElementById("btn-adb-logcat").onclick = () => this._runAdbAction("logcat", { lines: 500 });
+
+    const btnBoot = this.shadowRoot.getElementById("btn-adb-bootstrap");
+    if (btnBoot) btnBoot.onclick = () => this._runAdbAction("bootstrap", { disable_openlink: true });
+    const btnReport = this.shadowRoot.getElementById("btn-adb-report");
+    if (btnReport) btnReport.onclick = () => this._runAdbAction("car_report");
+    const btnLogcat = this.shadowRoot.getElementById("btn-adb-logcat");
+    if (btnLogcat) btnLogcat.onclick = () => this._runAdbAction("logcat", { lines: 500 });
 
     const zipInput = this.shadowRoot.getElementById("mod-zip-input");
     if (zipInput) {
@@ -819,8 +1374,53 @@ class Gen5wGaragePanel extends HTMLElement {
       };
     });
 
+    this.shadowRoot.querySelectorAll("[data-sfilt]").forEach((btn) => {
+      btn.onclick = () => {
+        this._sessionFilter = btn.dataset.sfilt;
+        this._updateView();
+      };
+    });
+
     this.shadowRoot.querySelectorAll("[data-sid]").forEach((el) => {
       el.onclick = () => this._loadSessionDetail(v.vehicle_id, el.dataset.sid);
+    });
+
+    const socZoomBtn = this.shadowRoot.getElementById("btn-soc-zoom");
+    if (socZoomBtn) {
+      socZoomBtn.onclick = () => {
+        this._socZoomed = !this._socZoomed;
+        this._writeSaved("gen5w_soc_zoomed", this._socZoomed ? "1" : "0");
+        this._updateView();
+      };
+    }
+
+    this.shadowRoot.querySelectorAll("[data-dtab]").forEach((btn) => {
+      btn.onclick = () => {
+        this._drawerTab = btn.dataset.dtab;
+        this._drawerManual = true;
+        this._updateView();
+      };
+    });
+
+    this.shadowRoot.querySelectorAll("[data-afilt]").forEach((btn) => {
+      btn.onclick = () => {
+        this._activityFilter = btn.dataset.afilt;
+        this._updateView();
+      };
+    });
+
+    this.shadowRoot.querySelectorAll("[data-cancel-qid]").forEach((btn) => {
+      btn.onclick = () => this._cancelQueuedCommand(btn.dataset.cancelQid);
+    });
+
+    const btnClearLog = this.shadowRoot.getElementById("btn-clear-act");
+    if (btnClearLog) btnClearLog.onclick = () => this._clearActionLog();
+
+    this.shadowRoot.querySelectorAll("[data-lpreset]").forEach((btn) => {
+      btn.onclick = () => {
+        this._logPreset = btn.dataset.lpreset;
+        this._updateView();
+      };
     });
 
     const logInput = this.shadowRoot.getElementById("log-filter-input");
@@ -831,151 +1431,774 @@ class Gen5wGaragePanel extends HTMLElement {
         if (box && det) box.textContent = this._filteredLogs(det);
       };
     }
+
+    const btnCopyLogs = this.shadowRoot.getElementById("btn-copy-logs");
+    if (btnCopyLogs && det) {
+      btnCopyLogs.onclick = () => this._copyText(this._filteredLogs(det), "Session logs copied");
+    }
+    const btnDlRaw = this.shadowRoot.getElementById("btn-dl-session");
+    if (btnDlRaw) btnDlRaw.onclick = () => this._downloadRawSession();
+
+    const btnCopyDigest = this.shadowRoot.getElementById("btn-copy-digest");
+    if (btnCopyDigest && det) {
+      btnCopyDigest.onclick = () => this._copyText(det.summary_md || "", "Segment digest copied");
+    }
+
+    this._bindChartHover();
   }
 
-  _renderSessionDetail(det) {
+  _renderRightPane(v, det) {
+    if (!det) {
+      return `
+        <div style="color:#94a3b8;font-size:13px;margin-bottom:14px;">
+          Select a trip or charging session on the left to inspect scaled 1 Hz curves, GPS route map, and diagnostic logs.
+        </div>
+        ${this._renderLowerDrawer(v, null)}
+      `;
+    }
+
     const rec = det.record || {};
+    const sum = det.summary || {};
     const series = det.series || [];
     const gps = det.gps_track || [];
     const isImp = this._useImperialLength();
+    const kind = (rec.kind || "session").toLowerCase();
+    const kindLabel = kind === "drive" ? "Drive" : kind === "charge" ? "Charge" : "Park";
+
+    const startMs = rec.started_ms || det.started_ms || 0;
+    const endMs = rec.ended_ms || det.ended_ms || startMs + (rec.duration_sec || 0) * 1000;
+    const headerTime = startMs
+      ? `${new Date(startMs).toLocaleDateString([], { month: "short", day: "numeric" })}, ${this._fmtTimeShort(startMs)}${endMs > startMs ? ` – ${this._fmtTimeShort(endMs)}` : ""}`
+      : rec.id || "";
+
+    const daemonVer = sum.daemonVersion || sum.modVersion || "";
+    const crashCnt = Object.keys(det.crashes || {}).length;
+    const avgOutC = rec.avg_outside_temp_c != null ? rec.avg_outside_temp_c : det.avg_outside_temp_c;
+    const packMinC = rec.pack_temp_min_c != null ? rec.pack_temp_min_c : det.pack_temp_min_c;
+
+    const chips = [
+      { k: "Duration", v: this._fmtDuration(rec.duration_sec || det.duration_sec || 0) },
+    ];
+    if (kind === "drive" || Number(rec.distance_km || 0) > 0) {
+      chips.push({ k: "Distance", v: this._fmtDistFromKm(rec.distance_km || 0, 2) });
+      chips.push({ k: "Max Speed", v: this._fmtSpeedFromKmh(det.max_speed_kmh || rec.max_speed_kmh || 0, 1) });
+      if (rec.mi_per_kwh) {
+        chips.push({
+          k: "Efficiency",
+          v: isImp ? `${rec.mi_per_kwh} mi/kWh` : `${(rec.mi_per_kwh / 0.621371192).toFixed(2)} km/kWh`,
+        });
+      }
+    } else if (kind === "charge") {
+      chips.push({ k: "Energy Added", v: `+${Number(rec.energy_added_kwh || det.energy_added_kwh || 0).toFixed(2)} kWh` });
+      if (rec.max_charge_kw || det.max_charge_kw) {
+        chips.push({ k: "Peak Power", v: `${Number(rec.max_charge_kw || det.max_charge_kw).toFixed(1)} kW` });
+      }
+    }
+    if (avgOutC != null && avgOutC > -39.5) {
+      chips.push({ k: "Outside", v: this._fmtTempFromC(avgOutC, 0) });
+    }
+    if (packMinC != null) {
+      chips.push({ k: "Pack Min", v: this._fmtTempFromC(packMinC, 1) });
+    }
+    if (daemonVer) {
+      chips.push({ k: "Daemon", v: String(daemonVer) });
+    }
+    chips.push({
+      k: "Crashes",
+      v: String(crashCnt),
+      warn: crashCnt > 0,
+    });
+
+    // Build Chart 1 (Charge Power kW for charge sessions, else Speed)
+    const chgPts = this._normalizeTimeSeries(
+      series.filter((p) => p.chg_kw !== undefined && Number(p.chg_kw) >= 0),
+      "chg_kw",
+      1,
+      startMs,
+      endMs
+    );
     const spdScale = isImp ? 0.621371192 : 1.0;
     const spdUnit = isImp ? "mph" : "km/h";
-    const spdPts = series
-      .filter((p) => p.spd !== undefined)
-      .map((p) => ({ spd: Number(p.spd) * spdScale }));
-    const socPts = series.filter((p) => p.soc !== undefined);
-    const s12Pts = series.filter((p) => p.s12 !== undefined);
-    const effStr = rec.mi_per_kwh
-      ? isImp
-        ? ` • ${rec.mi_per_kwh} mi/kWh`
-        : ` • ${(rec.mi_per_kwh / 0.621371192).toFixed(2)} km/kWh`
+    const spdPts = this._normalizeTimeSeries(
+      series.filter((p) => p.spd !== undefined),
+      "spd",
+      spdScale,
+      startMs,
+      endMs
+    );
+    const useChargeChart = kind === "charge" && chgPts.length >= 2;
+
+    const socPts = this._normalizeTimeSeries(
+      series.filter((p) => p.soc !== undefined),
+      "soc",
+      1,
+      startMs,
+      endMs
+    );
+    const s12Pts = this._normalizeTimeSeries(
+      series.filter((p) => p.s12 !== undefined),
+      "s12",
+      1,
+      startMs,
+      endMs
+    );
+
+    const socStart = socPts.length ? socPts[0].v : rec.hv_soc_start;
+    const socEnd = socPts.length ? socPts[socPts.length - 1].v : rec.hv_soc_end;
+    const socDelta =
+      socStart != null && socEnd != null ? Number((socEnd - socStart).toFixed(1)) : null;
+    const s12Start = s12Pts.length ? s12Pts[0].v : null;
+    const s12End = s12Pts.length ? s12Pts[s12Pts.length - 1].v : null;
+
+    const c1Title = useChargeChart ? "Charge Power (kW)" : `Speed (${spdUnit}) — 1 Hz Dynamics`;
+    const c1Sub = useChargeChart
+      ? `Peak ${Math.max(...chgPts.map((p) => p.v)).toFixed(1)} kW • Avg ${(chgPts.reduce((a, b) => a + b.v, 0) / chgPts.length).toFixed(1)} kW`
+      : spdPts.length
+      ? `Max ${Math.max(...spdPts.map((p) => p.v)).toFixed(1)} • Avg ${(spdPts.reduce((a, b) => a + b.v, 0) / spdPts.length).toFixed(1)} ${spdUnit}`
       : "";
 
+    const socSummaryParts = [];
+    if (socStart != null && socEnd != null) {
+      const sign = socDelta > 0 ? "+" : "";
+      socSummaryParts.push(`HV ${socStart}%→${socEnd}% (${sign}${socDelta}%)`);
+    }
+    if (s12Start != null && s12End != null) {
+      socSummaryParts.push(`12V ${s12Start}%→${s12End}%`);
+    }
+
+    const gpsTimeSpan =
+      gps.length >= 2 && gps[0].t && gps[gps.length - 1].t
+        ? `${this._fmtTimeShort(gps[0].t)} → ${this._fmtTimeShort(gps[gps.length - 1].t)}`
+        : `${gps.length} fixes`;
+
     return `
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:8px;">
         <div>
-          <span style="font-weight:700;font-size:16px;">${this._esc(rec.filename || rec.id)}</span>
-          <span style="color:#94a3b8;font-size:13px;margin-left:8px;">
-            ${this._fmtDistFromKm(rec.distance_km || 0, 2)} • Max ${this._fmtSpeedFromKmh(det.max_speed_kmh || 0, 1)}${effStr}
-          </span>
+          <span class="kind-tag ${kind === "drive" ? "kind-drive" : kind === "charge" ? "kind-charge" : "kind-park"}" style="vertical-align:2px;margin-right:6px;">${kindLabel}</span>
+          <span style="font-weight:700;font-size:16px;">${this._esc(headerTime)}</span>
         </div>
+        <code style="font-size:11px;color:#64748b;">${this._esc(rec.filename || rec.id)}</code>
+      </div>
+
+      <div class="meta-chips">
+        ${chips
+          .map(
+            (c) => `<span class="meta-chip ${c.warn ? "warn" : ""}">${this._esc(c.k)}: <b>${this._esc(c.v)}</b></span>`
+          )
+          .join("")}
       </div>
 
       <div class="chart-grid">
-        <div>
-          <div class="kpi-label" style="margin-bottom:4px;">Speed (${spdUnit}) — 1 Hz Dynamics</div>
-          ${this._renderLineSvg(spdPts, "spd", "#38bdf8", spdUnit)}
+        <div class="chart-box">
+          <div class="chart-head">
+            <span class="chart-title">${this._esc(c1Title)}</span>
+            <span class="chart-sub">${this._esc(c1Sub)}</span>
+          </div>
+          <div class="chart-tip" id="tip-c1"></div>
+          ${
+            useChargeChart
+              ? this._renderLineSvg("c1", chgPts, "#22c55e", "kW", startMs, endMs)
+              : this._renderLineSvg("c1", spdPts, "#38bdf8", spdUnit, startMs, endMs)
+          }
         </div>
-        <div>
-          <div class="kpi-label" style="margin-bottom:4px;">HV Battery SoC (%) & 12V Aux (%)</div>
-          ${this._renderDualSvg(socPts, "soc", "#4ade80", s12Pts, "s12", "#f59e0b")}
+
+        <div class="chart-box">
+          <div class="chart-head">
+            <span class="chart-title">HV SoC & 12V Aux (%)</span>
+            <span style="display:inline-flex;align-items:center;gap:6px;">
+              <span class="chart-sub">${this._esc(socSummaryParts.join(" • "))}</span>
+              <button id="btn-soc-zoom" class="ghost" style="padding:2px 7px;font-size:10.5px;" title="Toggle auto-zoomed scale vs full 0–100% scale">
+                ${this._socZoomed ? "Zoomed" : "0–100%"}
+              </button>
+            </span>
+          </div>
+          <div class="chart-tip" id="tip-c2"></div>
+          ${this._renderDualSvg("c2", socPts, "#4ade80", s12Pts, "#f59e0b", startMs, endMs)}
         </div>
-        <div>
-          <div class="kpi-label" style="margin-bottom:4px;">Local GPS Trip Route (${gps.length} fixes)</div>
-          ${this._renderGpsSvg(gps)}
+
+        <div class="chart-box">
+          <div class="chart-head">
+            <span class="chart-title">Local GPS Route</span>
+            <span class="chart-sub">${this._esc(gpsTimeSpan)}</span>
+          </div>
+          <div class="chart-tip" id="tip-c3"></div>
+          ${this._renderGpsSvg("c3", gps, isImp)}
         </div>
       </div>
 
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;">
-        <div class="kpi-label">Diagnostic Logs & Crash Capture (${det.logcat_line_count || 0} lines)</div>
-        <input id="log-filter-input" type="text" placeholder="Filter logcat (e.g. HmgHa, HMG-API, Wifi)..." value="${this._esc(this._logFilter)}" />
+      ${this._renderLowerDrawer(v, det)}
+    `;
+  }
+
+  _renderLowerDrawer(v, det) {
+    const actionLog = v.action_log || [];
+    const queued = v.queued_commands || [];
+    const crashCnt = det ? Object.keys(det.crashes || {}).length : 0;
+    const logCnt = det ? Number(det.logcat_line_count || 0) : 0;
+    const wifiLines = det && det.wifi_log ? det.wifi_log.split("\n").filter(Boolean).length : 0;
+    const totalSessionLogItems = crashCnt + logCnt + wifiLines;
+
+    let bodyHtml = "";
+    if (this._drawerTab === "activity") {
+      const filteredAct = actionLog.filter((item) => {
+        if (this._activityFilter === "command") return item.category === "command";
+        if (this._activityFilter === "car") return item.category === "car";
+        if (this._activityFilter === "tools") return item.category === "adb" || item.category === "github";
+        return true;
+      });
+      const queuedHtml =
+        queued.length > 0
+          ? `<div class="queued-box">
+              <div style="font-size:11.5px;font-weight:700;color:#fbbf24;margin-bottom:4px;">Queued for Next Home Wi-Fi Wake (${queued.length})</div>
+              ${queued
+                .map(
+                  (q) => `<div class="queued-row">
+                    <span><b>${this._esc(q.command)}</b> ${q.params && Object.keys(q.params).length ? `<span style="color:#cbd5e1;">${this._esc(JSON.stringify(q.params))}</span>` : ""} <span style="color:#94a3b8;">• queued ${this._esc(this._fmtTimeShort((q.queued_at || 0) * 1000))}</span></span>
+                    <button class="danger-sm" data-cancel-qid="${this._esc(q.id)}">Cancel</button>
+                  </div>`
+                )
+                .join("")}
+            </div>`
+          : "";
+
+      bodyHtml = `
+        ${queuedHtml}
+        <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
+          <div style="display:flex;flex-wrap:wrap;gap:5px;">
+            <button class="ghost ${this._activityFilter === "all" ? "active" : ""}" data-afilt="all">All (${actionLog.length})</button>
+            <button class="ghost ${this._activityFilter === "command" ? "active" : ""}" data-afilt="command">Commands</button>
+            <button class="ghost ${this._activityFilter === "car" ? "active" : ""}" data-afilt="car">Car Events</button>
+            <button class="ghost ${this._activityFilter === "tools" ? "active" : ""}" data-afilt="tools">ADB & GitHub</button>
+          </div>
+          ${actionLog.length > 0 ? `<button id="btn-clear-act" class="ghost" title="Clear persisted activity history">Clear Log</button>` : ""}
+        </div>
+        ${
+          filteredAct.length === 0
+            ? `<div class="empty-note">No activity recorded yet for this filter. Commands you send from HA or this sidebar, car Wi-Fi check-ins, trip uploads, ADB installs, and GitHub uploads will appear here with live ACK status.</div>`
+            : `<div class="activity-list">
+                ${filteredAct
+                  .map((item) => {
+                    const st = item.status || "info";
+                    const stLabel =
+                      st === "ok"
+                        ? "ACK OK"
+                        : st === "sent"
+                        ? "Sent"
+                        : st === "queued"
+                        ? "Queued"
+                        : st === "error"
+                        ? "Error"
+                        : st === "cancelled"
+                        ? "Cancelled"
+                        : "Info";
+                    return `
+                    <div class="act-row">
+                      <span class="act-ts" title="${this._esc(new Date(item.ts || 0).toLocaleString())}">${this._esc(this._fmtTimeShort(item.ts))}</span>
+                      <span class="src-chip src-${this._esc(item.source || "HA")}">${this._esc(item.source || "HA")}</span>
+                      <div style="min-width:0;">
+                        <span style="font-weight:600;color:#f1f5f9;">${this._esc(item.summary || item.action)}</span>
+                        ${item.detail ? `<span style="color:#94a3b8;margin-left:6px;font-size:11.5px;">— ${this._esc(item.detail)}</span>` : ""}
+                      </div>
+                      <span class="st-pill st-${this._esc(st)}">${this._esc(stLabel)}</span>
+                    </div>`;
+                  })
+                  .join("")}
+              </div>`
+        }
+      `;
+    } else if (this._drawerTab === "logs") {
+      if (!det) {
+        bodyHtml = `<div class="empty-note">Select a session on the left to inspect its crash captures, logcat, and Wi-Fi session logs.</div>`;
+      } else if (totalSessionLogItems === 0) {
+        bodyHtml = `
+          <div style="display:flex;justify-content:flex-end;margin-bottom:8px;">
+            <button id="btn-dl-session" class="ghost">Download raw .tar.gz</button>
+          </div>
+          <div class="empty-note">
+            <b>No crashes or diagnostic logcat lines were recorded in this segment</b> — this is normal for healthy standard drives.<br/>
+            If you want live head-unit logs right now while connected on Home Wi-Fi, click <b>Pull Live Logcat</b> in the Wireless ADB bar below.
+          </div>
+        `;
+      } else {
+        bodyHtml = `
+          <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">
+            <div style="display:flex;flex-wrap:wrap;gap:5px;">
+              <button class="ghost ${this._logPreset === "all" ? "active" : ""}" data-lpreset="all">All</button>
+              ${crashCnt > 0 ? `<button class="ghost ${this._logPreset === "crashes" ? "active" : ""}" data-lpreset="crashes">Crashes (${crashCnt})</button>` : ""}
+              <button class="ghost ${this._logPreset === "errors" ? "active" : ""}" data-lpreset="errors">Errors/Warn</button>
+              <button class="ghost ${this._logPreset === "hmgha" ? "active" : ""}" data-lpreset="hmgha">HmgHa</button>
+              ${wifiLines > 0 ? `<button class="ghost ${this._logPreset === "wifi" ? "active" : ""}" data-lpreset="wifi">Wi-Fi (${wifiLines})</button>` : ""}
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
+              <input id="log-filter-input" type="text" placeholder="Search logs..." value="${this._esc(this._logFilter)}" style="width:180px;" />
+              <button id="btn-copy-logs" class="ghost">Copy</button>
+              <button id="btn-dl-session" class="ghost">Download .tar.gz</button>
+            </div>
+          </div>
+          <pre id="session-log-pre" class="logbox">${this._esc(this._filteredLogs(det))}</pre>
+        `;
+      }
+    } else {
+      const md = (det && det.summary_md) || "(no raw summary digest in this segment)";
+      bodyHtml = `
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+          <span class="kpi-label">Raw archive summary.md</span>
+          <div style="display:flex;gap:6px;">
+            <button id="btn-copy-digest" class="ghost">Copy Digest</button>
+            ${det ? `<button id="btn-dl-session" class="ghost">Download .tar.gz</button>` : ""}
+          </div>
+        </div>
+        <pre class="logbox" style="max-height:190px;">${this._esc(md)}</pre>
+      `;
+    }
+
+    return `
+      <div class="drawer">
+        <div class="drawer-tabs">
+          <div class="tab-strip">
+            <button class="tab-btn ${this._drawerTab === "activity" ? "active" : ""}" data-dtab="activity">
+              Activity Log <span class="badge-cnt">${actionLog.length}</span>
+            </button>
+            <button class="tab-btn ${this._drawerTab === "logs" ? "active" : ""}" data-dtab="logs">
+              Session Logs & Crashes <span class="badge-cnt ${crashCnt > 0 ? "err" : ""}">${crashCnt > 0 ? `${crashCnt} crash` : totalSessionLogItems}</span>
+            </button>
+            <button class="tab-btn ${this._drawerTab === "digest" ? "active" : ""}" data-dtab="digest">
+              Raw Digest
+            </button>
+          </div>
+        </div>
+        ${bodyHtml}
       </div>
-      <pre id="session-log-pre" class="logbox">${this._esc(this._filteredLogs(det))}</pre>
     `;
   }
 
   _filteredLogs(det) {
     const crashes = det.crashes || {};
     let combined = "";
-    Object.keys(crashes).forEach((k) => {
-      combined += `=== CRASH: ${k} ===\n${crashes[k]}\n\n`;
-    });
-    if (det.summary_md) combined += det.summary_md + "\n\n";
-    if (det.logcat) combined += det.logcat;
-    if (!combined) return "(no logcat lines in this segment)";
+    if (this._logPreset === "crashes") {
+      Object.keys(crashes).forEach((k) => {
+        combined += `=== CRASH: ${k} ===\n${crashes[k]}\n\n`;
+      });
+      if (!combined) return "(no crash captures in this segment)";
+    } else if (this._logPreset === "wifi") {
+      combined = det.wifi_log || "(no wifi-session.log in this segment)";
+    } else {
+      Object.keys(crashes).forEach((k) => {
+        combined += `=== CRASH: ${k} ===\n${crashes[k]}\n\n`;
+      });
+      if (det.logcat) combined += det.logcat;
+      if (det.wifi_log && !det.logcat) combined += det.wifi_log;
+      if (!combined) return "(no logcat lines in this segment)";
+    }
+
+    let lines = combined.split("\n");
+    if (this._logPreset === "errors") {
+      lines = lines.filter((l) => /\b(E|W|ERR|ERROR|WARN|FATAL|CRASH|Exception)\b/i.test(l));
+    } else if (this._logPreset === "hmgha") {
+      lines = lines.filter((l) => /HmgHa|HaService|HaDaemon|HMG-API|gen5w/i.test(l));
+    }
+
     const q = (this._logFilter || "").trim().toLowerCase();
-    if (!q) return combined.slice(-18000);
-    return combined
-      .split("\n")
-      .filter((l) => l.toLowerCase().includes(q))
-      .slice(-600)
-      .join("\n");
+    if (q) {
+      lines = lines.filter((l) => l.toLowerCase().includes(q));
+    }
+    const out = lines.slice(-600).join("\n").trim();
+    return out || "(no lines match the current filter)";
   }
 
-  _renderLineSvg(pts, key, color, unit) {
+  _normalizeTimeSeries(rows, key, scale, fallbackStartMs, fallbackEndMs) {
+    if (!rows || rows.length === 0) return [];
+    const n = rows.length;
+    const span = Math.max(1000, (fallbackEndMs || 0) - (fallbackStartMs || 0));
+    return rows.map((p, i) => {
+      const rawT = Number(p.t || 0);
+      const t = rawT > 1e12 ? rawT : (fallbackStartMs || 0) + (n > 1 ? (i / (n - 1)) * span : 0);
+      return { t, v: Number(p[key]) * scale };
+    });
+  }
+
+  _niceStep(range, targetTicks = 4) {
+    if (range <= 0) return 1;
+    const rough = range / targetTicks;
+    const mag = Math.pow(10, Math.floor(Math.log10(rough)));
+    const norm = rough / mag;
+    let step = 1;
+    if (norm <= 1.5) step = 1;
+    else if (norm <= 3) step = 2;
+    else if (norm <= 7) step = 5;
+    else step = 10;
+    return step * mag;
+  }
+
+  _renderLineSvg(id, pts, color, unit, startMs, endMs) {
+    const W = 400, H = 195;
+    const PL = 42, PR = 12, PT = 14, PB = 26;
+    const PW = W - PL - PR;
+    const PH = H - PT - PB;
+
     if (!pts || pts.length < 2) {
-      return `<svg class="chart" viewBox="0 0 400 160"><text x="200" y="85" fill="#64748b" font-size="12" text-anchor="middle">No ${unit} samples in segment</text></svg>`;
+      return `<svg class="chart" viewBox="0 0 ${W} ${H}"><text x="${W / 2}" y="${H / 2}" fill="#64748b" font-size="12" text-anchor="middle">No ${this._esc(unit)} samples in segment</text></svg>`;
     }
-    const vals = pts.map((p) => Number(p[key]) || 0);
-    const minV = Math.min(...vals);
-    const maxV = Math.max(minV + 1, ...vals);
-    const poly = vals
-      .map((v, i) => {
-        const x = 16 + (i / (vals.length - 1)) * 368;
-        const y = 140 - ((v - minV) / (maxV - minV)) * 116;
-        return `${x.toFixed(1)},${y.toFixed(1)}`;
-      })
-      .join(" ");
-    return `
-      <svg class="chart" viewBox="0 0 400 160">
-        <polyline fill="none" stroke="${color}" stroke-width="2" points="${poly}" />
-        <text x="14" y="18" fill="${color}" font-size="11">Max ${maxV.toFixed(1)} ${unit}</text>
-        <text x="14" y="152" fill="#94a3b8" font-size="11">Min ${minV.toFixed(1)} ${unit}</text>
-      </svg>`;
-  }
 
-  _renderDualSvg(ptsA, keyA, colorA, ptsB, keyB, colorB) {
-    if ((!ptsA || ptsA.length < 2) && (!ptsB || ptsB.length < 2)) {
-      return `<svg class="chart" viewBox="0 0 400 160"><text x="200" y="85" fill="#64748b" font-size="12" text-anchor="middle">No battery samples in segment</text></svg>`;
+    const rawMax = Math.max(...pts.map((p) => p.v), 0);
+    const step = this._niceStep(Math.max(rawMax, 1), 4);
+    const yMax = Math.max(step, Math.ceil(rawMax / step) * step);
+    const yMin = 0;
+
+    const t0 = pts[0].t || startMs || 0;
+    const t1 = Math.max(t0 + 1, pts[pts.length - 1].t || endMs || t0 + 1);
+    const mapX = (t) => PL + ((t - t0) / (t1 - t0)) * PW;
+    const mapY = (v) => PT + PH - ((v - yMin) / (yMax - yMin)) * PH;
+
+    const gridLines = [];
+    for (let gv = yMin; gv <= yMax + 1e-6; gv += step) {
+      const y = mapY(gv);
+      const lbl = step < 1 ? gv.toFixed(1) : Math.round(gv).toString();
+      gridLines.push(
+        `<line x1="${PL}" y1="${y.toFixed(1)}" x2="${W - PR}" y2="${y.toFixed(1)}" stroke="rgba(148,163,184,0.14)" stroke-width="1" />` +
+          `<text x="${PL - 6}" y="${(y + 3.5).toFixed(1)}" fill="#94a3b8" font-size="10" text-anchor="end">${lbl}</text>`
+      );
     }
-    const mkPoly = (arr, k) => {
-      if (!arr || arr.length < 2) return "";
-      return arr
-        .map((p, i) => {
-          const v = Math.max(0, Math.min(100, Number(p[k]) || 0));
-          const x = 16 + (i / (arr.length - 1)) * 368;
-          const y = 142 - (v / 100) * 118;
-          return `${x.toFixed(1)},${y.toFixed(1)}`;
-        })
-        .join(" ");
+
+    // Downsample SVG polyline if huge while preserving peaks
+    const coords = pts.map((p) => [mapX(p.t), mapY(p.v)]);
+    const poly = coords.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
+    const area = `${PL},${(PT + PH).toFixed(1)} ${poly} ${coords[coords.length - 1][0].toFixed(1)},${(PT + PH).toFixed(1)}`;
+    const tMid = t0 + (t1 - t0) / 2;
+
+    this._chartMeta[id] = {
+      type: "line",
+      pts,
+      t0,
+      t1,
+      yMin,
+      yMax,
+      PL,
+      PR,
+      PT,
+      PB,
+      PW,
+      PH,
+      W,
+      H,
+      unit,
+      color,
     };
-    const pA = mkPoly(ptsA, keyA);
-    const pB = mkPoly(ptsB, keyB);
+
     return `
-      <svg class="chart" viewBox="0 0 400 160">
-        ${pA ? `<polyline fill="none" stroke="${colorA}" stroke-width="2.2" points="${pA}" />` : ""}
-        ${pB ? `<polyline fill="none" stroke="${colorB}" stroke-width="1.8" stroke-dasharray="4 3" points="${pB}" />` : ""}
-        <text x="14" y="18" fill="${colorA}" font-size="11">HV SoC %</text>
-        <text x="90" y="18" fill="${colorB}" font-size="11">12V Aux % (dashed)</text>
+      <svg class="chart" data-chart="${id}" viewBox="0 0 ${W} ${H}">
+        <defs>
+          <linearGradient id="grad-${id}" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="${color}" stop-opacity="0.28" />
+            <stop offset="100%" stop-color="${color}" stop-opacity="0.02" />
+          </linearGradient>
+        </defs>
+        ${gridLines.join("")}
+        <polygon fill="url(#grad-${id})" points="${area}" />
+        <polyline fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" points="${poly}" />
+        <text x="${PL}" y="${H - 7}" fill="#94a3b8" font-size="10" text-anchor="start">${this._esc(this._fmtTimeShort(t0))}</text>
+        <text x="${(PL + PW / 2).toFixed(1)}" y="${H - 7}" fill="#64748b" font-size="10" text-anchor="middle">${this._esc(this._fmtTimeShort(tMid))}</text>
+        <text x="${W - PR}" y="${H - 7}" fill="#94a3b8" font-size="10" text-anchor="end">${this._esc(this._fmtTimeShort(t1))}</text>
+        <line class="hover-x" x1="0" y1="${PT}" x2="0" y2="${PT + PH}" stroke="rgba(226,232,240,0.45)" stroke-dasharray="3 3" style="display:none;" />
+        <circle class="hover-dot" cx="0" cy="0" r="3.8" fill="${color}" stroke="#0b1017" stroke-width="1.5" style="display:none;" />
       </svg>`;
   }
 
-  _renderGpsSvg(gps) {
-    if (!gps || gps.length < 2) {
-      return `<svg class="chart" viewBox="0 0 400 160"><text x="200" y="85" fill="#64748b" font-size="12" text-anchor="middle">No GPS route points (stationary / parked)</text></svg>`;
+  _renderDualSvg(id, ptsA, colorA, ptsB, colorB, startMs, endMs) {
+    const W = 400, H = 195;
+    const PL = 42, PR = 12, PT = 14, PB = 26;
+    const PW = W - PL - PR;
+    const PH = H - PT - PB;
+
+    if ((!ptsA || ptsA.length < 2) && (!ptsB || ptsB.length < 2)) {
+      return `<svg class="chart" viewBox="0 0 ${W} ${H}"><text x="${W / 2}" y="${H / 2}" fill="#64748b" font-size="12" text-anchor="middle">No battery samples in segment</text></svg>`;
     }
-    const lats = gps.map((p) => p.lat);
-    const lons = gps.map((p) => p.lon);
+
+    const allVals = [...(ptsA || []).map((p) => p.v), ...(ptsB || []).map((p) => p.v)];
+    let yMin = 0;
+    let yMax = 100;
+    let step = 25;
+    if (this._socZoomed && allVals.length) {
+      const lo = Math.min(...allVals);
+      const hi = Math.max(...allVals);
+      const pad = Math.max(4, (hi - lo) * 0.12);
+      yMin = Math.max(0, Math.floor((lo - pad) / 5) * 5);
+      yMax = Math.min(100, Math.ceil((hi + pad) / 5) * 5);
+      if (yMax - yMin < 15) {
+        const mid = (yMin + yMax) / 2;
+        yMin = Math.max(0, Math.floor((mid - 8) / 5) * 5);
+        yMax = Math.min(100, Math.ceil((mid + 8) / 5) * 5);
+      }
+      step = this._niceStep(yMax - yMin, 4);
+      yMin = Math.max(0, Math.floor(yMin / step) * step);
+      yMax = Math.min(100, Math.ceil(yMax / step) * step);
+    }
+
+    const allTs = [...(ptsA || []).map((p) => p.t), ...(ptsB || []).map((p) => p.t)];
+    const t0 = Math.min(...allTs) || startMs || 0;
+    const t1 = Math.max(t0 + 1, Math.max(...allTs) || endMs || t0 + 1);
+    const mapX = (t) => PL + ((t - t0) / (t1 - t0)) * PW;
+    const mapY = (v) => PT + PH - ((Math.max(yMin, Math.min(yMax, v)) - yMin) / Math.max(1, yMax - yMin)) * PH;
+
+    const gridLines = [];
+    for (let gv = yMin; gv <= yMax + 1e-6; gv += step) {
+      const y = mapY(gv);
+      gridLines.push(
+        `<line x1="${PL}" y1="${y.toFixed(1)}" x2="${W - PR}" y2="${y.toFixed(1)}" stroke="rgba(148,163,184,0.14)" stroke-width="1" />` +
+          `<text x="${PL - 6}" y="${(y + 3.5).toFixed(1)}" fill="#94a3b8" font-size="10" text-anchor="end">${Math.round(gv)}%</text>`
+      );
+    }
+
+    const mkPoly = (arr) =>
+      arr && arr.length >= 2
+        ? arr.map((p) => `${mapX(p.t).toFixed(1)},${mapY(p.v).toFixed(1)}`).join(" ")
+        : "";
+    const pA = mkPoly(ptsA);
+    const pB = mkPoly(ptsB);
+    const tMid = t0 + (t1 - t0) / 2;
+
+    this._chartMeta[id] = {
+      type: "dual",
+      ptsA,
+      ptsB,
+      t0,
+      t1,
+      yMin,
+      yMax,
+      PL,
+      PR,
+      PT,
+      PB,
+      PW,
+      PH,
+      W,
+      H,
+    };
+
+    return `
+      <svg class="chart" data-chart="${id}" viewBox="0 0 ${W} ${H}">
+        ${gridLines.join("")}
+        ${pA ? `<polyline fill="none" stroke="${colorA}" stroke-width="2.2" points="${pA}" />` : ""}
+        ${pB ? `<polyline fill="none" stroke="${colorB}" stroke-width="1.9" stroke-dasharray="4 3" points="${pB}" />` : ""}
+        <g font-size="10">
+          <rect x="${PL + 4}" y="${PT + 2}" width="10" height="3" rx="1" fill="${colorA}" />
+          <text x="${PL + 18}" y="${PT + 7}" fill="${colorA}">HV SoC</text>
+          <line x1="${PL + 70}" y1="${PT + 3.5}" x2="${PL + 82}" y2="${PT + 3.5}" stroke="${colorB}" stroke-width="2" stroke-dasharray="3 2" />
+          <text x="${PL + 86}" y="${PT + 7}" fill="${colorB}">12V Aux</text>
+        </g>
+        <text x="${PL}" y="${H - 7}" fill="#94a3b8" font-size="10" text-anchor="start">${this._esc(this._fmtTimeShort(t0))}</text>
+        <text x="${(PL + PW / 2).toFixed(1)}" y="${H - 7}" fill="#64748b" font-size="10" text-anchor="middle">${this._esc(this._fmtTimeShort(tMid))}</text>
+        <text x="${W - PR}" y="${H - 7}" fill="#94a3b8" font-size="10" text-anchor="end">${this._esc(this._fmtTimeShort(t1))}</text>
+        <line class="hover-x" x1="0" y1="${PT}" x2="0" y2="${PT + PH}" stroke="rgba(226,232,240,0.45)" stroke-dasharray="3 3" style="display:none;" />
+        <circle class="hover-dot-a" cx="0" cy="0" r="3.6" fill="${colorA}" stroke="#0b1017" stroke-width="1.5" style="display:none;" />
+        <circle class="hover-dot-b" cx="0" cy="0" r="3.4" fill="${colorB}" stroke="#0b1017" stroke-width="1.5" style="display:none;" />
+      </svg>`;
+  }
+
+  _renderGpsSvg(id, gps, isImp) {
+    const W = 400, H = 195;
+    if (!gps || gps.length < 2) {
+      return `<svg class="chart" viewBox="0 0 ${W} ${H}"><text x="${W / 2}" y="${H / 2}" fill="#64748b" font-size="12" text-anchor="middle">No GPS route points (stationary / parked)</text></svg>`;
+    }
+
+    const padX = 24, padTop = 20, padBot = 28;
+    const boxW = W - padX * 2;
+    const boxH = H - padTop - padBot;
+
+    const lats = gps.map((p) => Number(p.lat));
+    const lons = gps.map((p) => Number(p.lon));
     const minLat = Math.min(...lats), maxLat = Math.max(...lats);
     const minLon = Math.min(...lons), maxLon = Math.max(...lons);
-    const dLat = Math.max(0.0002, maxLat - minLat);
-    const dLon = Math.max(0.0002, maxLon - minLon);
-    const pts = gps.map((p) => {
-      const x = 24 + ((p.lon - minLon) / dLon) * 352;
-      const y = 138 - ((p.lat - minLat) / dLat) * 114;
-      return [x, y];
+    const meanLat = (minLat + maxLat) / 2;
+    const cosLat = Math.max(0.1, Math.cos((meanLat * Math.PI) / 180));
+
+    // Convert to local planar kilometers to preserve true geographic aspect ratio
+    const kmPerDegLat = 111.32;
+    const kmPerDegLon = 111.32 * cosLat;
+    const spanKmX = Math.max(0.05, (maxLon - minLon) * kmPerDegLon);
+    const spanKmY = Math.max(0.05, (maxLat - minLat) * kmPerDegLat);
+    const pxPerKm = Math.min(boxW / spanKmX, boxH / spanKmY);
+    const usedW = spanKmX * pxPerKm;
+    const usedH = spanKmY * pxPerKm;
+    const offX = padX + (boxW - usedW) / 2;
+    const offY = padTop + (boxH - usedH) / 2;
+
+    const proj = gps.map((p) => {
+      const x = offX + (Number(p.lon) - minLon) * kmPerDegLon * pxPerKm;
+      const y = offY + (maxLat - Number(p.lat)) * kmPerDegLat * pxPerKm;
+      return { x, y, t: p.t, spd: Number(p.spd || 0), lat: Number(p.lat), lon: Number(p.lon) };
     });
-    const poly = pts.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
-    const [sx, sy] = pts[0];
-    const [ex, ey] = pts[pts.length - 1];
+
+    const poly = proj.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
+    const startP = proj[0];
+    const endP = proj[proj.length - 1];
+
+    // Pick a crisp distance scale bar (~50..115 px wide)
+    const candidates = isImp
+      ? [
+          { label: "0.1 mi", km: 0.160934 },
+          { label: "0.25 mi", km: 0.402336 },
+          { label: "0.5 mi", km: 0.804672 },
+          { label: "1 mi", km: 1.60934 },
+          { label: "2 mi", km: 3.21869 },
+          { label: "5 mi", km: 8.04672 },
+          { label: "10 mi", km: 16.0934 },
+          { label: "25 mi", km: 40.2336 },
+        ]
+      : [
+          { label: "200 m", km: 0.2 },
+          { label: "500 m", km: 0.5 },
+          { label: "1 km", km: 1 },
+          { label: "2 km", km: 2 },
+          { label: "5 km", km: 5 },
+          { label: "10 km", km: 10 },
+          { label: "20 km", km: 20 },
+          { label: "50 km", km: 50 },
+        ];
+    let bestBar = candidates[0];
+    let bestErr = Infinity;
+    for (const c of candidates) {
+      const px = c.km * pxPerKm;
+      if (px >= 34 && px <= 135) {
+        const err = Math.abs(px - 75);
+        if (err < bestErr) {
+          bestErr = err;
+          bestBar = c;
+        }
+      }
+    }
+    const barPx = Math.max(24, Math.min(135, bestBar.km * pxPerKm));
+    const barX = 14;
+    const barY = H - 12;
+
+    this._chartMeta[id] = {
+      type: "gps",
+      pts: proj,
+      W,
+      H,
+      isImp,
+    };
+
     return `
-      <svg class="chart" viewBox="0 0 400 160">
+      <svg class="chart" data-chart="${id}" viewBox="0 0 ${W} ${H}">
+        <polyline fill="none" stroke="rgba(56,189,248,0.22)" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" points="${poly}" />
         <polyline fill="none" stroke="#38bdf8" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" points="${poly}" />
-        <circle cx="${sx.toFixed(1)}" cy="${sy.toFixed(1)}" r="4.5" fill="#22c55e" />
-        <circle cx="${ex.toFixed(1)}" cy="${ey.toFixed(1)}" r="4.5" fill="#f43f5e" />
-        <text x="14" y="18" fill="#22c55e" font-size="11">● Start</text>
-        <text x="70" y="18" fill="#f43f5e" font-size="11">● End</text>
+        <circle cx="${startP.x.toFixed(1)}" cy="${startP.y.toFixed(1)}" r="4.5" fill="#22c55e" stroke="#0b1017" stroke-width="1.5" />
+        <circle cx="${endP.x.toFixed(1)}" cy="${endP.y.toFixed(1)}" r="4.5" fill="#f43f5e" stroke="#0b1017" stroke-width="1.5" />
+        <g font-size="10">
+          <circle cx="16" cy="12" r="3" fill="#22c55e" />
+          <text x="23" y="15.5" fill="#86efac">Start</text>
+          <circle cx="60" cy="12" r="3" fill="#f43f5e" />
+          <text x="67" y="15.5" fill="#fda4af">End</text>
+        </g>
+        <g transform="translate(${W - 22}, 14)" font-size="10" fill="#94a3b8" text-anchor="middle">
+          <text x="0" y="0" font-weight="700">N</text>
+          <path d="M0 3 L-3 10 L0 8 L3 10 Z" fill="#94a3b8" />
+        </g>
+        <g>
+          <line x1="${barX}" y1="${barY}" x2="${(barX + barPx).toFixed(1)}" y2="${barY}" stroke="#94a3b8" stroke-width="1.6" />
+          <line x1="${barX}" y1="${barY - 4}" x2="${barX}" y2="${barY + 2}" stroke="#94a3b8" stroke-width="1.4" />
+          <line x1="${(barX + barPx).toFixed(1)}" y1="${barY - 4}" x2="${(barX + barPx).toFixed(1)}" y2="${barY + 2}" stroke="#94a3b8" stroke-width="1.4" />
+          <text x="${(barX + barPx + 6).toFixed(1)}" y="${barY + 2.5}" fill="#94a3b8" font-size="10">${this._esc(bestBar.label)}</text>
+        </g>
+        <circle class="hover-dot" cx="0" cy="0" r="4.5" fill="#fde047" stroke="#0b1017" stroke-width="1.5" style="display:none;" />
       </svg>`;
+  }
+
+  _bindChartHover() {
+    this.shadowRoot.querySelectorAll("svg[data-chart]").forEach((svg) => {
+      const id = svg.dataset.chart;
+      const meta = this._chartMeta[id];
+      const tip = this.shadowRoot.getElementById(`tip-${id}`);
+      if (!meta || !tip) return;
+
+      const nearestByTime = (arr, targetT) => {
+        if (!arr || !arr.length) return null;
+        let lo = 0, hi = arr.length - 1;
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1;
+          if (arr[mid].t < targetT) lo = mid + 1;
+          else hi = mid;
+        }
+        if (lo > 0 && Math.abs(arr[lo - 1].t - targetT) < Math.abs(arr[lo].t - targetT)) {
+          return arr[lo - 1];
+        }
+        return arr[lo];
+      };
+
+      svg.onmousemove = (ev) => {
+        const rect = svg.getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
+        const sx = ((ev.clientX - rect.left) / rect.width) * meta.W;
+        const sy = ((ev.clientY - rect.top) / rect.height) * meta.H;
+
+        if (meta.type === "line") {
+          const frac = Math.max(0, Math.min(1, (sx - meta.PL) / meta.PW));
+          const targetT = meta.t0 + frac * (meta.t1 - meta.t0);
+          const p = nearestByTime(meta.pts, targetT);
+          if (!p) return;
+          const x = meta.PL + ((p.t - meta.t0) / (meta.t1 - meta.t0)) * meta.PW;
+          const y = meta.PT + meta.PH - ((p.v - meta.yMin) / (meta.yMax - meta.yMin)) * meta.PH;
+          const lx = svg.querySelector(".hover-x");
+          const dot = svg.querySelector(".hover-dot");
+          if (lx) { lx.setAttribute("x1", x.toFixed(1)); lx.setAttribute("x2", x.toFixed(1)); lx.style.display = ""; }
+          if (dot) { dot.setAttribute("cx", x.toFixed(1)); dot.setAttribute("cy", y.toFixed(1)); dot.style.display = ""; }
+          tip.textContent = `${this._fmtTimePrecise(p.t)} • ${p.v.toFixed(1)} ${meta.unit}`;
+          tip.style.display = "block";
+        } else if (meta.type === "dual") {
+          const frac = Math.max(0, Math.min(1, (sx - meta.PL) / meta.PW));
+          const targetT = meta.t0 + frac * (meta.t1 - meta.t0);
+          const pA = nearestByTime(meta.ptsA, targetT);
+          const pB = nearestByTime(meta.ptsB, targetT);
+          const refT = (pA && pA.t) || (pB && pB.t) || targetT;
+          const x = meta.PL + ((refT - meta.t0) / (meta.t1 - meta.t0)) * meta.PW;
+          const lx = svg.querySelector(".hover-x");
+          if (lx) { lx.setAttribute("x1", x.toFixed(1)); lx.setAttribute("x2", x.toFixed(1)); lx.style.display = ""; }
+          const parts = [this._fmtTimePrecise(refT)];
+          const dotA = svg.querySelector(".hover-dot-a");
+          if (pA && dotA) {
+            const yA = meta.PT + meta.PH - ((Math.max(meta.yMin, Math.min(meta.yMax, pA.v)) - meta.yMin) / Math.max(1, meta.yMax - meta.yMin)) * meta.PH;
+            dotA.setAttribute("cx", (meta.PL + ((pA.t - meta.t0) / (meta.t1 - meta.t0)) * meta.PW).toFixed(1));
+            dotA.setAttribute("cy", yA.toFixed(1));
+            dotA.style.display = "";
+            parts.push(`HV ${pA.v.toFixed(1)}%`);
+          }
+          const dotB = svg.querySelector(".hover-dot-b");
+          if (pB && dotB) {
+            const yB = meta.PT + meta.PH - ((Math.max(meta.yMin, Math.min(meta.yMax, pB.v)) - meta.yMin) / Math.max(1, meta.yMax - meta.yMin)) * meta.PH;
+            dotB.setAttribute("cx", (meta.PL + ((pB.t - meta.t0) / (meta.t1 - meta.t0)) * meta.PW).toFixed(1));
+            dotB.setAttribute("cy", yB.toFixed(1));
+            dotB.style.display = "";
+            parts.push(`12V ${Math.round(pB.v)}%`);
+          }
+          tip.textContent = parts.join(" • ");
+          tip.style.display = "block";
+        } else if (meta.type === "gps") {
+          let best = null;
+          let bestD2 = Infinity;
+          for (const p of meta.pts) {
+            const d2 = (p.x - sx) * (p.x - sx) + (p.y - sy) * (p.y - sy);
+            if (d2 < bestD2) {
+              bestD2 = d2;
+              best = p;
+            }
+          }
+          if (!best) return;
+          const dot = svg.querySelector(".hover-dot");
+          if (dot) { dot.setAttribute("cx", best.x.toFixed(1)); dot.setAttribute("cy", best.y.toFixed(1)); dot.style.display = ""; }
+          const spd = meta.isImp ? `${(best.spd * 0.621371192).toFixed(1)} mph` : `${best.spd.toFixed(1)} km/h`;
+          tip.textContent = `${best.t ? this._fmtTimePrecise(best.t) + " • " : ""}${spd}`;
+          tip.style.display = "block";
+        }
+      };
+
+      svg.onmouseleave = () => {
+        tip.style.display = "none";
+        svg.querySelectorAll(".hover-x, .hover-dot, .hover-dot-a, .hover-dot-b").forEach((el) => {
+          el.style.display = "none";
+        });
+      };
+    });
   }
 
   _esc(s) {

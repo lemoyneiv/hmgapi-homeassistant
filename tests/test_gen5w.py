@@ -953,6 +953,65 @@ class TestEvAnalyticsAndDataCleanup(unittest.TestCase):
         self.assertEqual(rm["min_12v_7d_pct"], 81)
         self.assertGreater(rm["est_driving_cost_30d_usd"], 0.5)
 
+    def test_keep_awake_timer_and_persistent_action_log(self) -> None:
+        import time
+
+        async def _scenario() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                hass = _FakeHass()
+                entry = _FakeEntry(
+                    {
+                        CONF_VEHICLE_ID: "ioniq5-polish",
+                        CONF_VEHICLE_NAME: "Ioniq 5",
+                        CONF_HA_URL: "https://ha.home.example.com",
+                        CONF_SCOPED_TOKEN: "gha1_polishtok",
+                    }
+                )
+                coord = coordinator.Gen5wVehicleCoordinator(hass, entry, Path(tmp))
+
+                # Queue a command while asleep, then cancel it
+                q1 = await coord.async_send_or_queue_command("lock", source="Sidebar")
+                self.assertEqual(q1["dispatched"], "queued_for_next_wake")
+                self.assertEqual(len(coord.queued_commands), 1)
+                self.assertTrue(await coord.async_cancel_queued_command(q1["id"]))
+                self.assertEqual(len(coord.queued_commands), 0)
+                self.assertEqual(coord.action_log[-1]["status"], "cancelled")
+
+                # Queue keep_awake(45m), connect car, receive ACK -> starts keep_awake_until_ts
+                q2 = await coord.async_send_or_queue_command("keep_awake", {"minutes": 45}, source="Sidebar")
+                ws = _FakeWs()
+                await coord.attach_websocket(ws)
+                self.assertTrue(any(e["action"] == "wifi_connected" for e in coord.action_log))
+
+                await coord.handle_ws_message({"type": "command_ack", "id": q2["id"], "ok": True, "message": "Held 45m"})
+                self.assertGreater(coord.keep_awake_until_ts, time.time() + 40 * 60)
+                matched = [e for e in coord.action_log if e.get("command_id") == q2["id"]]
+                self.assertEqual(matched[-1]["status"], "ok")
+                self.assertEqual(matched[-1]["detail"], "Held 45m")
+
+                # Reload coordinator from disk -> persists action_log & keep_awake_until_ts
+                coord2 = coordinator.Gen5wVehicleCoordinator(hass, entry, Path(tmp))
+                self.assertGreater(coord2.keep_awake_until_ts, time.time() + 40 * 60)
+                self.assertGreaterEqual(len(coord2.action_log), 3)
+
+                # sleep_now clears timer live
+                await coord.async_send_or_queue_command("sleep_now", source="Sidebar")
+                self.assertEqual(coord.keep_awake_until_ts, 0.0)
+
+                # Disconnect logs wifi_disconnected
+                coord.detach_websocket(ws)
+                self.assertEqual(coord.action_log[-1]["action"], "wifi_disconnected")
+
+        asyncio.run(_scenario())
+
+        panel_js = (REPO_ROOT / "custom_components" / "gen5w" / "panel" / "gen5w-panel.js").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("keep-awake-pill", panel_js)
+        self.assertIn("_bindChartHover", panel_js)
+        self.assertIn("btn-soc-zoom", panel_js)
+        self.assertIn("data-cancel-qid", panel_js)
+
 
 if __name__ == "__main__":
     unittest.main()

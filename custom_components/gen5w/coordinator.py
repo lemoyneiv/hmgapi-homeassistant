@@ -50,6 +50,58 @@ from .store import Gen5wTelemetryStore
 
 _LOGGER = logging.getLogger(__name__)
 
+MAX_ACTION_LOG_ENTRIES = 100
+
+
+def _format_command_summary(command: str, params: dict[str, Any] | None = None) -> str:
+    """Build a concise human-readable label for a vehicle command in the Activity Log."""
+    p = params or {}
+    if command == "keep_awake":
+        mins = int(p.get("minutes") or 30)
+        if mins >= 60 and mins % 60 == 0:
+            dur = f"{mins // 60}h"
+        elif mins > 60:
+            dur = f"{mins // 60}h {mins % 60}m"
+        else:
+            dur = f"{mins}m"
+        return f"Keep Awake ({dur})"
+    if command == "sleep_now":
+        return "Allow Sleep (release wake hold)"
+    if command == "climate_start":
+        temp_c = p.get("temp_c")
+        defrost = bool(p.get("defrost"))
+        temp_str = f"{temp_c}°C" if temp_c is not None else ""
+        if temp_c is not None:
+            try:
+                tf = round(float(temp_c) * 9.0 / 5.0 + 32.0)
+                temp_str = f"{tf}°F / {temp_c}°C"
+            except (TypeError, ValueError):
+                pass
+        label = "Start Climate + Defrost" if defrost else "Start Climate"
+        return f"{label} ({temp_str})" if temp_str else label
+    if command == "climate_stop":
+        return "Stop Climate"
+    if command == "lock":
+        return "Lock Doors"
+    if command == "unlock":
+        return "Unlock Doors"
+    if command == "wheel_heat":
+        return f"Steering Wheel Heat {'On' if p.get('on', True) else 'Off'}"
+    if command == "seat_heat":
+        seat = str(p.get("seat") or "driver").title()
+        lvl = p.get("level")
+        return f"{seat} Seat Heat → {lvl}" if lvl is not None else f"{seat} Seat Heat"
+    if command == "seat_vent":
+        seat = str(p.get("seat") or "driver").title()
+        lvl = p.get("level")
+        return f"{seat} Seat Vent → {lvl}" if lvl is not None else f"{seat} Seat Vent"
+    if command == "sync_now":
+        return "Flush & Sync Logs"
+    if p:
+        parts = ", ".join(f"{k}={v}" for k, v in list(p.items())[:3])
+        return f"{command} ({parts})"
+    return command
+
 
 def parse_quick_actions_text(raw: str) -> list[dict[str, str]]:
     """Parse newline-separated 'entity_id|Label|Subtitle' quick-action lines (max 4)."""
@@ -85,11 +137,15 @@ class Gen5wVehicleCoordinator:
 
         self._state_file = self.store.vehicle_dir / "latest_state.json"
         self._queue_file = self.store.vehicle_dir / "command_queue.json"
+        self._action_log_file = self.store.vehicle_dir / "action_log.json"
 
         self.state: dict[str, Any] = {}
         self.queued_commands: list[dict[str, Any]] = []
+        self.action_log: list[dict[str, Any]] = []
         self.online: bool = False
         self.last_seen_ts: float = 0.0
+        self.keep_awake_until_ts: float = 0.0
+        self._keep_awake_set_at: float = 0.0
         self.last_command_result: dict[str, Any] = {}
         self.latest_github_release: dict[str, Any] | None = None
 
@@ -105,7 +161,11 @@ class Gen5wVehicleCoordinator:
         self.state = loaded_state if isinstance(loaded_state, dict) else {}
         loaded_queue = self._load_json(self._queue_file, [])
         self.queued_commands = loaded_queue if isinstance(loaded_queue, list) else []
+        loaded_log = self._load_json(self._action_log_file, [])
+        self.action_log = loaded_log[-MAX_ACTION_LOG_ENTRIES:] if isinstance(loaded_log, list) else []
         self.last_seen_ts = float(self.state.get("last_seen_ts") or 0.0)
+        saved_until = float(self.state.get("_keep_awake_until_ts") or 0.0)
+        self.keep_awake_until_ts = saved_until if saved_until > time.time() else 0.0
 
     async def async_initialize(self) -> None:
         """Load persisted state, command queue, and archive index on an executor thread."""
@@ -262,16 +322,142 @@ class Gen5wVehicleCoordinator:
             "queued_commands": list(self.queued_commands),
         }
         await ws.send_str(json.dumps(welcome))
+        q_cnt = len(self.queued_commands)
+        detail = f"Delivering {q_cnt} queued job(s)" if q_cnt else (self.car_ip or "")
+        await self.async_log_activity(
+            "car",
+            "Car",
+            "wifi_connected",
+            "Connected on Home Wi-Fi",
+            status="info",
+            detail=detail,
+            notify=False,
+        )
         self.notify_listeners()
 
     def detach_websocket(self, ws: Any) -> None:
         if self._active_ws is ws:
             self._active_ws = None
             self.online = False
+            self.keep_awake_until_ts = 0.0
+            self.state.pop("_keep_awake_until_ts", None)
             veh = self.state.setdefault("vehicle", {})
             if veh.get("power_mode") != "driving":
                 veh["power_mode"] = "asleep"
+            entry = self._append_action_log_entry(
+                "car",
+                "Car",
+                "wifi_disconnected",
+                "Disconnected / Asleep",
+                status="info",
+                detail="",
+            )
+            if self.hass is not None and hasattr(self.hass, "async_create_task"):
+                self.hass.async_create_task(self._save_json_async(self._action_log_file, self.action_log))
+            else:
+                try:
+                    self._write_atomic_sync(self._action_log_file, json.dumps(self.action_log, indent=2))
+                except Exception:
+                    pass
+            _ = entry
             self.notify_listeners()
+
+    def _append_action_log_entry(
+        self,
+        category: str,
+        source: str,
+        action: str,
+        summary: str,
+        *,
+        status: str = "info",
+        detail: str = "",
+        params: dict[str, Any] | None = None,
+        command_id: str = "",
+    ) -> dict[str, Any]:
+        entry: dict[str, Any] = {
+            "id": uuid.uuid4().hex[:10],
+            "ts": int(time.time() * 1000),
+            "category": category,
+            "source": source,
+            "action": action,
+            "summary": summary,
+            "status": status,
+            "detail": detail,
+        }
+        if params:
+            entry["params"] = params
+        if command_id:
+            entry["command_id"] = command_id
+        self.action_log.append(entry)
+        if len(self.action_log) > MAX_ACTION_LOG_ENTRIES:
+            self.action_log = self.action_log[-MAX_ACTION_LOG_ENTRIES:]
+        return entry
+
+    async def async_log_activity(
+        self,
+        category: str,
+        source: str,
+        action: str,
+        summary: str,
+        *,
+        status: str = "info",
+        detail: str = "",
+        params: dict[str, Any] | None = None,
+        command_id: str = "",
+        notify: bool = True,
+    ) -> dict[str, Any]:
+        """Append a persistent entry to the per-vehicle Activity Log."""
+        entry = self._append_action_log_entry(
+            category,
+            source,
+            action,
+            summary,
+            status=status,
+            detail=detail,
+            params=params,
+            command_id=command_id,
+        )
+        await self._save_json_async(self._action_log_file, self.action_log)
+        if notify:
+            self.notify_listeners()
+        return entry
+
+    async def async_cancel_queued_command(self, cmd_id: str) -> bool:
+        """Cancel a pending wake-queued command before it executes."""
+        before = len(self.queued_commands)
+        removed = next((c for c in self.queued_commands if c.get("id") == cmd_id), None)
+        if removed is None:
+            return False
+        self.queued_commands = [c for c in self.queued_commands if c.get("id") != cmd_id]
+        if len(self.queued_commands) == before:
+            return False
+        await self._save_json_async(self._queue_file, self.queued_commands)
+        updated = False
+        for item in reversed(self.action_log):
+            if item.get("command_id") == cmd_id:
+                item["status"] = "cancelled"
+                item["detail"] = "Cancelled before wake"
+                updated = True
+                break
+        if not updated:
+            self._append_action_log_entry(
+                "command",
+                "Sidebar",
+                str(removed.get("command") or "command"),
+                _format_command_summary(str(removed.get("command") or ""), removed.get("params")),
+                status="cancelled",
+                detail="Cancelled before wake",
+                command_id=cmd_id,
+            )
+        await self._save_json_async(self._action_log_file, self.action_log)
+        self.notify_listeners()
+        return True
+
+    async def async_clear_action_log(self) -> None:
+        """Clear the persisted Activity Log."""
+        self.action_log = []
+        await self._save_json_async(self._action_log_file, self.action_log)
+        self.notify_listeners()
 
     async def push_quick_actions_update(self) -> None:
         if self._active_ws is not None and self.online:
@@ -292,16 +478,83 @@ class Gen5wVehicleCoordinator:
             prev_gps = self.state.get("gps")
             if "gps" not in payload and prev_gps:
                 payload["gps"] = prev_gps
+            # Reconcile tracked keep-awake timer with car's live pwrkeep_held flag
+            veh = payload.get("vehicle") if isinstance(payload.get("vehicle"), dict) else {}
+            if self.keep_awake_until_ts > 0:
+                if self.keep_awake_until_ts <= self.last_seen_ts:
+                    self.keep_awake_until_ts = 0.0
+                elif (
+                    veh.get("pwrkeep_held") is False
+                    and (self.last_seen_ts - self._keep_awake_set_at) > 8.0
+                ):
+                    self.keep_awake_until_ts = 0.0
+            if self.keep_awake_until_ts > self.last_seen_ts:
+                payload["_keep_awake_until_ts"] = self.keep_awake_until_ts
             self.state = payload
             await self._save_json_async(self._state_file, self.state)
             self.notify_listeners()
 
         elif msg_type == "command_ack":
             cmd_id = str(payload.get("id") or "")
+            matched_queued = next((c for c in self.queued_commands if c.get("id") == cmd_id), None)
             if cmd_id:
                 self.queued_commands = [c for c in self.queued_commands if c.get("id") != cmd_id]
                 await self._save_json_async(self._queue_file, self.queued_commands)
             self.last_command_result = payload
+
+            ack_ok = payload.get("ok")
+            if ack_ok is None:
+                ack_ok = str(payload.get("status") or "").lower() not in ("error", "failed", "denied")
+            ack_ok = bool(ack_ok)
+            ack_msg = str(
+                payload.get("message")
+                or payload.get("error")
+                or payload.get("detail")
+                or payload.get("result")
+                or ("Acknowledged by car" if ack_ok else "Command failed on car")
+            )
+
+            matched_log = None
+            if cmd_id:
+                for item in reversed(self.action_log):
+                    if item.get("command_id") == cmd_id:
+                        matched_log = item
+                        break
+
+            ack_cmd = str(
+                payload.get("command")
+                or (matched_queued or {}).get("command")
+                or (matched_log or {}).get("action")
+                or ""
+            )
+            ack_params = (matched_queued or {}).get("params") or (matched_log or {}).get("params") or {}
+            if ack_ok and ack_cmd == "keep_awake":
+                mins = max(1, min(240, int(ack_params.get("minutes") or 30)))
+                self.keep_awake_until_ts = time.time() + mins * 60.0
+                self._keep_awake_set_at = time.time()
+                self.state["_keep_awake_until_ts"] = self.keep_awake_until_ts
+                await self._save_json_async(self._state_file, self.state)
+            elif ack_ok and ack_cmd == "sleep_now":
+                self.keep_awake_until_ts = 0.0
+                self.state.pop("_keep_awake_until_ts", None)
+                await self._save_json_async(self._state_file, self.state)
+
+            if matched_log is not None:
+                matched_log["status"] = "ok" if ack_ok else "error"
+                matched_log["detail"] = ack_msg
+                matched_log["ack_ts"] = int(time.time() * 1000)
+            else:
+                self._append_action_log_entry(
+                    "command",
+                    "Car",
+                    ack_cmd or "command_ack",
+                    _format_command_summary(ack_cmd or "command_ack", ack_params),
+                    status="ok" if ack_ok else "error",
+                    detail=ack_msg,
+                    command_id=cmd_id,
+                )
+            await self._save_json_async(self._action_log_file, self.action_log)
+
             if self.hass is not None:
                 self.hass.bus.async_fire(
                     EVENT_COMMAND_ACK,
@@ -336,8 +589,32 @@ class Gen5wVehicleCoordinator:
                     action_id,
                     self.vehicle_id,
                 )
+                await self.async_log_activity(
+                    "car",
+                    "Car",
+                    "quick_action",
+                    f"Blocked quick action ({action_id})",
+                    status="error",
+                    detail="Not on allowlist",
+                )
                 return
             await self._invoke_allowlisted_entity(action_id)
+            await self.async_log_activity(
+                "car",
+                "Car",
+                "quick_action",
+                f"In-car quick action: {action_id}",
+                status="ok",
+            )
+        else:
+            await self.async_log_activity(
+                "car",
+                "Car",
+                event_kind,
+                "In-car CONNECT button pressed" if event_kind == "connect_hold" else f"Car button: {event_kind}",
+                status="info",
+                detail=action_id,
+            )
 
     async def _invoke_allowlisted_entity(self, entity_id: str) -> None:
         domain = entity_id.split(".", 1)[0]
@@ -366,23 +643,56 @@ class Gen5wVehicleCoordinator:
         command: str,
         params: dict[str, Any] | None = None,
         queue_if_asleep: bool = True,
+        source: str = "HA",
     ) -> dict[str, Any]:
         """Dispatch command immediately over WebSocket if online, else enqueue for next check-in."""
+        cmd_params = dict(params or {})
         cmd_entry = {
             "type": "command",
             "id": uuid.uuid4().hex[:12],
             "command": command,
-            "params": params or {},
+            "params": cmd_params,
             "queued_at": int(time.time()),
         }
+        summary = _format_command_summary(command, cmd_params)
         if self.online and self._active_ws is not None:
             try:
                 await self._active_ws.send_str(json.dumps(cmd_entry))
+                now = time.time()
+                if command == "keep_awake":
+                    mins = max(1, min(240, int(cmd_params.get("minutes") or 30)))
+                    self.keep_awake_until_ts = now + mins * 60.0
+                    self._keep_awake_set_at = now
+                    self.state["_keep_awake_until_ts"] = self.keep_awake_until_ts
+                    await self._save_json_async(self._state_file, self.state)
+                elif command == "sleep_now":
+                    self.keep_awake_until_ts = 0.0
+                    self.state.pop("_keep_awake_until_ts", None)
+                    await self._save_json_async(self._state_file, self.state)
+                await self.async_log_activity(
+                    "command",
+                    source,
+                    command,
+                    summary,
+                    status="sent",
+                    detail="Sent live over Home Wi-Fi",
+                    params=cmd_params,
+                    command_id=cmd_entry["id"],
+                )
                 return {"dispatched": "live", "id": cmd_entry["id"]}
             except Exception:
                 self.online = False
 
         if not queue_if_asleep:
+            await self.async_log_activity(
+                "command",
+                source,
+                command,
+                summary,
+                status="error",
+                detail="Vehicle asleep / offline",
+                params=cmd_params,
+            )
             raise RuntimeError(f"{self.vehicle_name} is currently asleep / offline")
 
         self._prune_expired_commands()
@@ -392,7 +702,16 @@ class Gen5wVehicleCoordinator:
         if len(self.queued_commands) > MAX_QUEUED_COMMANDS:
             self.queued_commands = self.queued_commands[-MAX_QUEUED_COMMANDS:]
         await self._save_json_async(self._queue_file, self.queued_commands)
-        self.notify_listeners()
+        await self.async_log_activity(
+            "command",
+            source,
+            command,
+            summary,
+            status="queued",
+            detail="Queued for next Home Wi-Fi wake",
+            params=cmd_params,
+            command_id=cmd_entry["id"],
+        )
         return {"dispatched": "queued_for_next_wake", "id": cmd_entry["id"]}
 
     async def handle_uploaded_archive(self, filename: str, kind: str, body: bytes) -> dict[str, Any]:
@@ -412,6 +731,30 @@ class Gen5wVehicleCoordinator:
             )
 
         rec = ingested["record"]
+        rec_kind = str(rec.get("kind") or "session")
+        if rec_kind == "drive":
+            eff = f", {rec['mi_per_kwh']} mi/kWh" if rec.get("mi_per_kwh") else ""
+            sum_txt = f"Uploaded drive — {rec.get('distance_mi', 0):.1f} mi{eff}"
+        elif rec_kind == "charge":
+            soc_txt = (
+                f" ({rec['hv_soc_start']}%→{rec['hv_soc_end']}%)"
+                if rec.get("hv_soc_start") is not None and rec.get("hv_soc_end") is not None
+                else ""
+            )
+            sum_txt = f"Uploaded charge — +{float(rec.get('energy_added_kwh') or 0):.1f} kWh{soc_txt}"
+        else:
+            mins = max(1, round(int(rec.get("duration_sec") or 0) / 60))
+            sum_txt = f"Uploaded {rec_kind} segment ({mins}m)"
+        crashes = int(rec.get("crash_count") or 0)
+        await self.async_log_activity(
+            "car",
+            "Car",
+            "archive_uploaded",
+            sum_txt,
+            status="error" if crashes > 0 else "info",
+            detail=f"{crashes} crash(es) • {filename}" if crashes else filename,
+            notify=False,
+        )
         self.hass.bus.async_fire(
             EVENT_TRIP_UPLOADED,
             {"vehicle_id": self.vehicle_id, "vehicle_name": self.vehicle_name, **rec},

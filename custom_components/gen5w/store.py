@@ -259,6 +259,20 @@ class Gen5wTelemetryStore:
                     paths.append(p)
         return paths
 
+    def get_session_archive_path(self, session_id_or_filename: str) -> tuple[Path, str] | None:
+        """Return (archive_path, filename) for a recorded session, or None if missing."""
+        match = None
+        for rec in reversed(self._index):
+            if rec.get("id") == session_id_or_filename or rec.get("filename") == session_id_or_filename:
+                match = rec
+                break
+        if not match:
+            return None
+        path = self.archives_dir / str(match.get("rel_path", ""))
+        if not path.is_file():
+            return None
+        return path, str(match.get("filename") or path.name)
+
     def get_session_detail(self, session_id_or_filename: str) -> dict[str, Any] | None:
         match = None
         for rec in reversed(self._index):
