@@ -107,6 +107,17 @@ public class JSONObject {
         return fallback;
     }
 
+    public double optDouble(String key, double fallback) {
+        Object v = map.get(key);
+        if (v instanceof Number) return ((Number) v).doubleValue();
+        if (v instanceof String) {
+            try {
+                return Double.parseDouble((String) v);
+            } catch (NumberFormatException ignored) {}
+        }
+        return fallback;
+    }
+
     public JSONObject optJSONObject(String key) {
         Object v = map.get(key);
         return v instanceof JSONObject ? (JSONObject) v : null;

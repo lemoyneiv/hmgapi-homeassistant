@@ -350,11 +350,16 @@ def parse_telemetry_archive(tar_gz_bytes: bytes, include_full_logs: bool = False
     series: list[dict[str, Any]] = []
     stat_samples: list[dict[str, Any]] = []
 
-    timestamps: list[int] = [int(e["t"]) for e in events if isinstance(e.get("t"), (int, float)) and e["t"] > 1_000_000_000_000]
+    min_rtc_ms = 1_577_836_800_000  # 2020-01-01T00:00:00Z
+    timestamps: list[int] = [
+        int(e["t"])
+        for e in events
+        if isinstance(e.get("t"), (int, float)) and e["t"] >= min_rtc_ms
+    ]
 
     for row in driving_rows:
         ts = int(row.get("t") or 0)
-        if ts > 1_000_000_000_000:
+        if ts >= min_rtc_ms:
             timestamps.append(ts)
         kind = row.get("k") or ("ev" if ("soc" in row or "hvSoc" in row or "lat" in row) else "dyn")
 
@@ -416,6 +421,9 @@ def parse_telemetry_archive(tar_gz_bytes: bytes, include_full_logs: bool = False
             ("drvKw", "kw"),
             ("dtKw", "kw"),
             ("drivetrainKw", "kw"),
+            ("acW", "ac_w"),
+            ("htrW", "htr_w"),
+            ("auxW", "aux_w"),
             ("obcKw", "chg_kw"),
             ("evseKw", "chg_kw"),
             ("outC", "out_c"),
@@ -426,7 +434,7 @@ def parse_telemetry_archive(tar_gz_bytes: bytes, include_full_logs: bool = False
         if len(point) > 2:
             series.append(point)
 
-        if ts > 1_000_000_000_000 and (soc is not None or s12 is not None or pt is not None or odo is not None):
+        if ts >= min_rtc_ms and (soc is not None or s12 is not None or pt is not None or odo is not None):
             stat_samples.append(
                 {
                     "timestamp_ms": ts,
@@ -439,11 +447,22 @@ def parse_telemetry_archive(tar_gz_bytes: bytes, include_full_logs: bool = False
             )
 
     gps_track = _clean_gps_track(gps_track)
-    started_ms = int(summary.get("startedWallMs") or (min(timestamps) if timestamps else int(time.time() * 1000)))
-    ended_ms = int(summary.get("endedWallMs") or (max(timestamps) if timestamps else started_ms))
-    duration_sec = int(summary.get("durationSec") or max(0, round((ended_ms - started_ms) / 1000)))
+    raw_started_ms = int(summary.get("startedWallMs") or 0)
+    raw_ended_ms = int(summary.get("endedWallMs") or 0)
+    ended_ms = raw_ended_ms if raw_ended_ms >= min_rtc_ms else (max(timestamps) if timestamps else (raw_ended_ms or int(time.time() * 1000)))
+    raw_dur_sec = int(summary.get("durationSec") or 0)
+    if raw_started_ms >= min_rtc_ms:
+        started_ms = raw_started_ms
+    elif ended_ms >= min_rtc_ms and raw_dur_sec > 0:
+        started_ms = ended_ms - (raw_dur_sec * 1000)
+    elif timestamps:
+        started_ms = min(timestamps)
+    else:
+        started_ms = raw_started_ms or ended_ms
+    duration_sec = raw_dur_sec or max(0, round((ended_ms - started_ms) / 1000))
 
-    distance_km = float(summary.get("tripKm") or 0.0)
+    digest = summary.get("driveDigest") if isinstance(summary.get("driveDigest"), dict) else {}
+    distance_km = float(summary.get("tripKm") or digest.get("tripKm") or 0.0)
     if distance_km <= 0.0 and len(odos) >= 2 and odos[-1] >= odos[0]:
         distance_km = round(odos[-1] - odos[0], 2)
     if distance_km <= 0.0 and len(gps_track) >= 2:
@@ -459,12 +478,14 @@ def parse_telemetry_archive(tar_gz_bytes: bytes, include_full_logs: bool = False
                 dist += step
         distance_km = round(dist, 2)
 
-    hv_soc_start = socs[0] if socs else _num(summary, "hvSocStart")
-    hv_soc_end = socs[-1] if socs else _num(summary, "hvSocEnd")
+    hv_soc_start = socs[0] if socs else _num(summary, "hvSocStart") or _num(digest, "hvSocStart")
+    hv_soc_end = socs[-1] if socs else _num(summary, "hvSocEnd") or _num(digest, "hvSocEnd")
 
     energy_used_kwh = 0.0
     if len(kwhs) >= 2 and kwhs[0] > kwhs[-1]:
         energy_used_kwh = round(kwhs[0] - kwhs[-1], 3)
+    elif _num(digest, "energyUsedKwh") is not None and (_num(digest, "energyUsedKwh") or 0.0) > 0.0:
+        energy_used_kwh = round(float(digest["energyUsedKwh"]), 3)
     elif hv_soc_start is not None and hv_soc_end is not None and hv_soc_start > hv_soc_end:
         energy_used_kwh = round(((hv_soc_start - hv_soc_end) / 100.0) * 74.0, 3)
 
@@ -491,7 +512,7 @@ def parse_telemetry_archive(tar_gz_bytes: bytes, include_full_logs: bool = False
         "ended_ms": ended_ms,
         "duration_sec": duration_sec,
         "distance_km": round(distance_km, 2),
-        "max_speed_kmh": round(max(speeds), 1) if speeds else float(summary.get("maxSpeedKmh") or 0.0),
+        "max_speed_kmh": round(max(speeds), 1) if speeds else float(summary.get("maxSpeedKmh") or digest.get("maxSpeedKmh") or 0.0),
         "hv_soc_start": round(hv_soc_start, 1) if hv_soc_start is not None else None,
         "hv_soc_end": round(hv_soc_end, 1) if hv_soc_end is not None else None,
         "energy_used_kwh": energy_used_kwh,

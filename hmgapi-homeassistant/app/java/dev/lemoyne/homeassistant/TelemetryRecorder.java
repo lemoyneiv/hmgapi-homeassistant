@@ -800,6 +800,13 @@ public final class TelemetryRecorder {
             closeSegmentInternal(wallMs, elapsedMs, outcome, hmgWifiLogOrNull, dropboxDirOrNull);
             startSegmentInternal(desiredKind, rawBootId, wallMs, elapsedMs, 0);
         } else {
+            if (segStartWallMs < MIN_VALID_RTC_WALL_MS && wallMs >= MIN_VALID_RTC_WALL_MS) {
+                long durSoFar = Math.max(0L, elapsedMs - segStartElapsedMs);
+                segStartWallMs = wallMs - durSoFar;
+                activeSegmentId = formatTs(segStartWallMs) + "-" + activeBootTag.substring(0, 4)
+                        + (chunkIndex > 0 ? ("-p" + chunkIndex) : "");
+                writeLiveMeta(wallMs);
+            }
             long maxChunk = KIND_DRIVE.equals(activeKind) ? DRIVE_CHUNK_MAX_MS : PARK_CHUNK_MAX_MS;
             if (elapsedMs - segStartElapsedMs >= maxChunk) {
                 int nextIdx = chunkIndex + 1;
@@ -1069,7 +1076,7 @@ public final class TelemetryRecorder {
             kwhSumEnd = e.batKwhSum;
         }
         if (!Float.isNaN(e.drivetrainKw) || e.heaterW >= 0 || e.airconW >= 0 || e.auxElecW >= 0) {
-            if (!Float.isNaN(e.drivetrainKw)) sumDrivetrainKw += Math.max(0f, e.drivetrainKw);
+            if (!Float.isNaN(e.drivetrainKw)) sumDrivetrainKw += e.drivetrainKw;
             if (e.heaterW >= 0) sumHeaterKw += e.heaterW / 1000.0;
             if (e.airconW >= 0) sumAirconKw += e.airconW / 1000.0;
             if (e.auxElecW >= 0) sumAuxKw += e.auxElecW / 1000.0;
@@ -1226,14 +1233,24 @@ public final class TelemetryRecorder {
             if (hvSohLatest > 0) drv.put("hvSoh", hvSohLatest);
             putFloat1(drv, "hvTempMinStartC", hvTempMinStart);
             putFloat1(drv, "hvTempMinEndC", hvTempMinEnd);
-            if (!Float.isNaN(kwhSumStart) && !Float.isNaN(kwhSumEnd) && kwhSumEnd >= kwhSumStart) {
-                double kwhUsed = Math.round(((double) kwhSumEnd - (double) kwhSumStart) * 100.0) / 100.0;
-                drv.put("energyUsedKwh", kwhUsed);
-                if (tripKm >= 0.5 && kwhUsed > 0.0) {
-                    double whPerKm = (kwhUsed * 1000.0) / tripKm;
-                    double miPerKwh = (tripKm * 0.621371) / kwhUsed;
-                    drv.put("whPerKm", Math.round(whPerKm * 10.0) / 10.0);
-                    drv.put("miPerKwh", Math.round(miPerKwh * 100.0) / 100.0);
+            if (!Float.isNaN(kwhSumStart) && !Float.isNaN(kwhSumEnd)) {
+                double rawUsed = 0.0;
+                if (kwhSumStart > kwhSumEnd) {
+                    // GEN3 E-GMP ENERGYMAP_1000MS remaining pack energy (kWh) decreases over a drive
+                    rawUsed = (double) kwhSumStart - (double) kwhSumEnd;
+                } else if (kwhSumStart <= 1.0f && kwhSumEnd >= kwhSumStart) {
+                    // Legacy 0-based cumulative drive energy counter (getXEV_BatPwrSum_Kwh)
+                    rawUsed = (double) kwhSumEnd - (double) kwhSumStart;
+                }
+                double kwhUsed = Math.round(rawUsed * 100.0) / 100.0;
+                if (kwhUsed > 0.0 || (kwhSumStart <= 1.0f && kwhSumEnd >= kwhSumStart)) {
+                    drv.put("energyUsedKwh", kwhUsed);
+                    if (tripKm >= 0.5 && kwhUsed > 0.0) {
+                        double whPerKm = (kwhUsed * 1000.0) / tripKm;
+                        double miPerKwh = (tripKm * 0.621371) / kwhUsed;
+                        drv.put("whPerKm", Math.round(whPerKm * 10.0) / 10.0);
+                        drv.put("miPerKwh", Math.round(miPerKwh * 100.0) / 100.0);
+                    }
                 }
             }
             if (powerSplitSamples > 0) {

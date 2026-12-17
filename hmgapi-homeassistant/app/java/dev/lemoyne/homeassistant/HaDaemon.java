@@ -49,7 +49,7 @@ import java.util.TimeZone;
 public final class HaDaemon {
 
     public static final String TAG = "HmgHa";
-    public static final String VERSION = "0.1.13";
+    public static final String VERSION = "0.1.14";
     public static final int LOOPBACK_PORT = 45821;
 
     public static final File DATA_DIR = new File("/data/hmgapi/mods-data/hmgapi-homeassistant");
@@ -66,6 +66,8 @@ public final class HaDaemon {
     private static final Map<String, IBinder> cachedRawBinders = new HashMap<String, IBinder>();
     private static final Map<String, Object> cachedProxies = new HashMap<String, Object>();
     private static final Map<String, Boolean> loggedBinderFailures = new HashMap<String, Boolean>();
+    private static final BinderClassResolver.MotorPowerTracker motorPowerTracker =
+            new BinderClassResolver.MotorPowerTracker();
 
     private static TelemetryRecorder recorder;
 
@@ -84,6 +86,10 @@ public final class HaDaemon {
     private static volatile float liveBatKwh = Float.NaN;
     private static volatile float liveBatCapaKwh = Float.NaN;
     private static volatile float liveAcChargeKw = Float.NaN;
+    private static volatile float liveDrivetrainKw = Float.NaN;
+    private static volatile int liveClimatePowerW = -1;
+    private static volatile int liveBatteryCarePowerW = -1;
+    private static volatile int liveAuxPowerW = -1;
     private static volatile int liveLdc12vCharging = -1;
     private static volatile float liveHvTempMinC = Float.NaN;
     private static volatile float liveOutTempC = Float.NaN;
@@ -197,10 +203,12 @@ public final class HaDaemon {
         int pwrSt = invokeExactIntBinder("com.hkmc.micom.power", "getPowerStatus", -1);
         boolean prepOff = invokeExactBooleanBinder("com.hkmc.micom.power", "isPreparingSystemOff", false);
         boolean bcmIgn = invokeExactBooleanBinder("com.hkmc.micom.bcm", "getIGNStatus", false);
-        boolean carIgnOn = !prepOff && (bcmIgn || (pwrSt == 0 || pwrSt == 1));
+        boolean carIgnOn = BinderClassResolver.isCabinIgnitionOn(pwrSt, prepOff, bcmIgn);
         if (lastTickElapsedMs > 0L && (now - lastTickElapsedMs) > 15_000L) {
-            // Resumed from Suspend-to-RAM: reset parked arrival timer and peer lease tracking
+            // Resumed from Suspend-to-RAM: reset parked arrival timer, motor tracker, and peer lease tracking
             pwrKeepHeld = false;
+            motorPowerTracker.reset();
+            liveDrivetrainKw = Float.NaN;
             resetParkSessionTracking(carIgnOn ? 0L : now);
         }
         lastTickElapsedMs = now;
@@ -216,8 +224,14 @@ public final class HaDaemon {
             if (lcdBlanked) {
                 restoreSysfsBacklight();
             }
-        } else if (wasIgnOn || parkedSinceElapsedMs == 0L) {
-            resetParkSessionTracking(now);
+        } else {
+            if (wasIgnOn) {
+                motorPowerTracker.reset();
+                liveDrivetrainKw = Float.NaN;
+            }
+            if (wasIgnOn || parkedSinceElapsedMs == 0L) {
+                resetParkSessionTracking(now);
+            }
         }
 
         sampleLiveVehiclePrivileged(carIgnOn);
@@ -542,6 +556,34 @@ public final class HaDaemon {
             }
         }
 
+        // GEN3 E-GMP (260507) EV subsystem power breakdown (HSCAN getters return 0 on GEN3)
+        if (carIgnOn) {
+            int mg1 = readHevStatus("MCU_MG1MOTPOWER_WH", 0x47);
+            int mg2 = readHevStatus("MCU_MG2MOTPOWER_WH", 0x48);
+            liveDrivetrainKw = motorPowerTracker.step(SystemClock.elapsedRealtime(), mg1, mg2);
+        } else {
+            liveDrivetrainKw = Float.NaN;
+        }
+        if (carIgnOn || liveCharging) {
+            int climRaw = readHevStatus("DATC_CLMTPWRCNSMPTN_W", 0x4f);
+            int batHeatW = readHevStatus("XEV_BATHEATPWRMONCON_W", 0x43);
+            int batCompRaw = readHevStatus("DATC_BATTERYCOMPPWRCON_W", -1);
+            int otherEcuRaw = readHevStatus("PWR_OTHER_ECU", -1);
+            liveClimatePowerW = BinderClassResolver.decodeClimatePowerW(
+                    climRaw, hs != null ? invokeInt(hs, "airConEleConsum", -1) : -1);
+            liveBatteryCarePowerW = BinderClassResolver.decodeBatteryCarePowerW(
+                    batHeatW, batCompRaw, hs != null ? invokeInt(hs, "heaterEleConsum", -1) : -1);
+            liveAuxPowerW = BinderClassResolver.decodeAuxElectronicsPowerW(
+                    otherEcuRaw, hs != null ? invokeInt(hs, "electricConsum", -1) : -1);
+            if (liveHvacOn <= 0 && liveClimatePowerW >= 150) {
+                liveHvacOn = 1;
+            }
+        } else {
+            liveClimatePowerW = -1;
+            liveBatteryCarePowerW = -1;
+            liveAuxPowerW = -1;
+        }
+
         int frontLock = invokeExactIntBinder("com.hkmc.micom.tmu", "getFrontDrLock", -1);
         if (frontLock == 0 || frontLock == 1) {
             // Gen5W TMU getFrontDrLock / BCM UnlockState polarity: 0 = locked, 1 = unlocked
@@ -606,10 +648,17 @@ public final class HaDaemon {
         e.hvSoh = liveHvSoh;
         e.hvTempMinC = liveHvTempMinC;
         e.batKwhSum = liveBatKwh;
-        e.drivetrainKw = invokeFloat(hs, "driveLineEleConsum", Float.NaN);
-        e.heaterW = invokeInt(hs, "heaterEleConsum", -1);
-        e.airconW = invokeInt(hs, "airConEleConsum", -1);
-        e.auxElecW = invokeInt(hs, "electricConsum", -1);
+        e.drivetrainKw = BinderClassResolver.resolveDrivetrainKw(
+                invokeFloat(hs, "driveLineEleConsum", Float.NaN), liveDrivetrainKw);
+        e.heaterW = liveBatteryCarePowerW >= 0
+                ? liveBatteryCarePowerW
+                : BinderClassResolver.decodeBatteryCarePowerW(-1, -1, invokeInt(hs, "heaterEleConsum", -1));
+        e.airconW = liveClimatePowerW >= 0
+                ? liveClimatePowerW
+                : BinderClassResolver.decodeClimatePowerW(-1, invokeInt(hs, "airConEleConsum", -1));
+        e.auxElecW = liveAuxPowerW >= 0
+                ? liveAuxPowerW
+                : BinderClassResolver.decodeAuxElectronicsPowerW(-1, invokeInt(hs, "electricConsum", -1));
         e.obcAcKw = !Float.isNaN(liveAcChargeKw)
                 ? (double) liveAcChargeKw
                 : invokeDouble(hs, "getOBC_AcPwrDis", Double.NaN);
@@ -624,7 +673,8 @@ public final class HaDaemon {
         }
         e.cabinSetTemp = liveCabinSetTemp;
         e.hvacOn = liveHvacOn;
-        e.odometerKm = invokeFloatByte(hs, "getOdometer", (byte) 0, Float.NaN);
+        float hscanOdo = invokeFloatByte(hs, "getOdometer", (byte) 0, Float.NaN);
+        e.odometerKm = (!Float.isNaN(hscanOdo) && hscanOdo > 0f) ? hscanOdo : liveOdometerKm;
         if (isValidLatLon(latestGpsLat, latestGpsLon)) {
             e.gpsFix = true;
             e.gpsLat = latestGpsLat;
@@ -847,6 +897,10 @@ public final class HaDaemon {
         if (!Float.isNaN(liveBatKwh)) o.put("hv_energy_kwh", Math.round(liveBatKwh * 100.0) / 100.0);
         if (!Float.isNaN(liveBatCapaKwh)) o.put("hv_capacity_kwh", Math.round(liveBatCapaKwh * 100.0) / 100.0);
         if (!Float.isNaN(liveAcChargeKw)) o.put("ac_charge_kw", Math.round(liveAcChargeKw * 10.0) / 10.0);
+        if (!Float.isNaN(liveDrivetrainKw)) o.put("drivetrain_kw", Math.round(liveDrivetrainKw * 100.0) / 100.0);
+        if (liveClimatePowerW >= 0) o.put("climate_power_w", liveClimatePowerW);
+        if (liveBatteryCarePowerW >= 0) o.put("battery_care_power_w", liveBatteryCarePowerW);
+        if (liveAuxPowerW >= 0) o.put("aux_power_w", liveAuxPowerW);
         if (liveLdc12vCharging >= 0) o.put("ldc_12v_charging", liveLdc12vCharging == 1);
         if (liveDteKm >= 0) o.put("dte_km", liveDteKm);
         if (!Float.isNaN(liveOdometerKm) && liveOdometerKm > 0f) {
@@ -1134,6 +1188,7 @@ public final class HaDaemon {
             Object hev = getBinderProxy("com.hkmc.micom.hev");
             if (hev == null) return -1;
             int flag = BinderClassResolver.resolveHevFlag(flagName, fallback260507);
+            if (flag < 0) return -1;
             Object v = hev.getClass().getMethod("getHEVStatus", int.class).invoke(hev, Integer.valueOf(flag));
             if (v instanceof Number) return ((Number) v).intValue();
         } catch (Throwable ignored) {}

@@ -198,4 +198,178 @@ public final class BinderClassResolver {
         }
         return raw;
     }
+
+    /**
+     * Authoritative cabin ignition check for E-GMP Gen5W head units:
+     * when {@code com.hkmc.micom.power.getPowerStatus()} ({@code pwrSt >= 0}) is available,
+     * only {@code POWER_ON (0)} and {@code ACC_ON (1)} count as cabin ignition ON.
+     * In {@code ADM (2)}, {@code BOOT (5)}, {@code DELAY_MODE (6)}, {@code PRE_SYSTEM_OFF (7)},
+     * and {@code OFF (255)}, {@code com.hkmc.micom.bcm.getIGNStatus()} can report {@code true}
+     * whenever the E-GMP IG3 rail is energized (charging, 12V LDC maintenance, or dark standby),
+     * so {@code bcmIgn} is used strictly as a fallback when {@code pwrSt < 0}.
+     */
+    public static boolean isCabinIgnitionOn(int pwrSt, boolean prepOff, boolean bcmIgn) {
+        if (prepOff) {
+            return false;
+        }
+        if (pwrSt >= 0) {
+            return pwrSt == 0 || pwrSt == 1;
+        }
+        return bcmIgn;
+    }
+
+    /**
+     * Decodes live cabin HVAC electrical power (W) from HEV {@code DATC_CLMTPWRCNSMPTN_W} (0x4f,
+     * 20 W/unit, 0xFFFE/0xFFFF invalid), falling back to legacy HSCAN {@code airConEleConsum} (>0).
+     */
+    public static int decodeClimatePowerW(int hevClimRaw, int hscanAirConW) {
+        if (hevClimRaw >= 0 && hevClimRaw < 0xfffe && hevClimRaw <= 1000) {
+            return hevClimRaw * 20;
+        }
+        if (hscanAirConW > 0 && hscanAirConW <= 20000) {
+            return hscanAirConW;
+        }
+        return -1;
+    }
+
+    /**
+     * Decodes live HV battery-care power (W): sum of HEV {@code XEV_BATHEATPWRMONCON_W} (0x43,
+     * 1 W/unit, <20000) and {@code DATC_BATTERYCOMPPWRCON_W} (20 W/unit, <0xFE), falling back to
+     * legacy HSCAN {@code heaterEleConsum} (>0).
+     */
+    public static int decodeBatteryCarePowerW(int hevBatHeaterW, int hevBatCompRaw, int hscanHeaterW) {
+        boolean haveHeater = hevBatHeaterW >= 0 && hevBatHeaterW < 20000;
+        boolean haveComp = hevBatCompRaw >= 0 && hevBatCompRaw < 0xfe;
+        if (haveHeater || haveComp) {
+            return (haveHeater ? hevBatHeaterW : 0) + (haveComp ? (hevBatCompRaw * 20) : 0);
+        }
+        if (hscanHeaterW > 0 && hscanHeaterW <= 20000) {
+            return hscanHeaterW;
+        }
+        return -1;
+    }
+
+    /**
+     * Decodes live 12V / auxiliary electronics power (W) from HEV {@code PWR_OTHER_ECU}
+     * (10 W/unit, <0xFE), falling back to legacy HSCAN {@code electricConsum} (>0).
+     */
+    public static int decodeAuxElectronicsPowerW(int hevOtherEcuRaw, int hscanAuxW) {
+        if (hevOtherEcuRaw >= 0 && hevOtherEcuRaw < 0xfe) {
+            return hevOtherEcuRaw * 10;
+        }
+        if (hscanAuxW > 0 && hscanAuxW <= 10000) {
+            return hscanAuxW;
+        }
+        return -1;
+    }
+
+    /**
+     * Prefers non-zero legacy HSCAN {@code driveLineEleConsum} when populated on older Gen5W EVs,
+     * falling back to GEN3 E-GMP HEV motor net-Wh derived kW ({@link MotorPowerTracker}).
+     */
+    public static float resolveDrivetrainKw(float hscanDrvKw, float hevTrackedKw) {
+        if (!Float.isNaN(hscanDrvKw) && Math.abs(hscanDrvKw) > 0.01f && Math.abs(hscanDrvKw) <= 700f) {
+            return hscanDrvKw;
+        }
+        return hevTrackedKw;
+    }
+
+    /**
+     * Derives signed live drivetrain traction/regen power (kW) on GEN3 E-GMP from 1 Hz samples
+     * of {@code com.hkmc.micom.hev} {@code MCU_MG1MOTPOWER_WH} (0x47) and
+     * {@code MCU_MG2MOTPOWER_WH} (0x48), which report cumulative front/rear motor net Wh
+     * (increasing under traction, decreasing under regenerative braking).
+     */
+    public static final class MotorPowerTracker {
+        private static final int RING_CAP = 16;
+        private static final long TARGET_WINDOW_MS = 3000L;
+        private static final long MIN_WINDOW_MS = 900L;
+        private static final long MAX_STEP_WH_PER_SEC = 500L;
+
+        private final long[] sampleMs = new long[RING_CAP];
+        private final long[] sampleWh = new long[RING_CAP];
+        private int count = 0;
+        private boolean havePrev = false;
+        private int prevMg1 = 0;
+        private int prevMg2 = 0;
+        private long prevMs = 0L;
+        private long cumulativeNetWh = 0L;
+
+        public synchronized void reset() {
+            count = 0;
+            havePrev = false;
+            prevMg1 = 0;
+            prevMg2 = 0;
+            prevMs = 0L;
+            cumulativeNetWh = 0L;
+        }
+
+        public synchronized float step(long elapsedMs, int mg1Wh, int mg2Wh) {
+            boolean ok1 = mg1Wh >= 0 && mg1Wh < 0xffff;
+            boolean ok2 = mg2Wh >= 0 && mg2Wh < 0xffff;
+            if (!ok1 && !ok2) {
+                return Float.NaN;
+            }
+            int cur1 = ok1 ? mg1Wh : 0;
+            int cur2 = ok2 ? mg2Wh : 0;
+
+            if (havePrev) {
+                if (elapsedMs <= prevMs || (elapsedMs - prevMs) > 15_000L) {
+                    count = 0;
+                    cumulativeNetWh = 0L;
+                } else {
+                    long dtSec = Math.max(1L, (elapsedMs - prevMs + 999L) / 1000L);
+                    long maxStep = MAX_STEP_WH_PER_SEC * dtSec;
+                    long d1 = cur1 - prevMg1;
+                    long d2 = cur2 - prevMg2;
+                    if (Math.abs(d1) > maxStep || Math.abs(d2) > maxStep) {
+                        // Counter wrap or drive-cycle reset: restart window cleanly
+                        count = 0;
+                        cumulativeNetWh = 0L;
+                    } else {
+                        cumulativeNetWh += (d1 + d2);
+                    }
+                }
+            }
+
+            prevMg1 = cur1;
+            prevMg2 = cur2;
+            prevMs = elapsedMs;
+            havePrev = true;
+
+            if (count == RING_CAP) {
+                System.arraycopy(sampleMs, 1, sampleMs, 0, RING_CAP - 1);
+                System.arraycopy(sampleWh, 1, sampleWh, 0, RING_CAP - 1);
+                count--;
+            }
+            sampleMs[count] = elapsedMs;
+            sampleWh[count] = cumulativeNetWh;
+            count++;
+
+            int refIdx = -1;
+            for (int i = count - 2; i >= 0; i--) {
+                if (elapsedMs - sampleMs[i] >= TARGET_WINDOW_MS) {
+                    refIdx = i;
+                    break;
+                }
+            }
+            if (refIdx < 0 && count >= 2 && (elapsedMs - sampleMs[0]) >= MIN_WINDOW_MS) {
+                refIdx = 0;
+            }
+            if (refIdx < 0) {
+                return Float.NaN;
+            }
+
+            double dtSec = (elapsedMs - sampleMs[refIdx]) / 1000.0;
+            if (dtSec <= 0.0) {
+                return Float.NaN;
+            }
+            double kw = ((cumulativeNetWh - sampleWh[refIdx]) * 3.6) / dtSec;
+            if (kw < -400.0 || kw > 700.0) {
+                reset();
+                return Float.NaN;
+            }
+            return (float) (Math.round(kw * 100.0) / 100.0);
+        }
+    }
 }

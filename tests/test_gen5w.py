@@ -849,6 +849,62 @@ class TestEvAnalyticsAndDataCleanup(unittest.TestCase):
         self.assertAlmostEqual(parsed["gps_track"][0]["lat"], 42.3951, places=3)
         self.assertAlmostEqual(parsed["avg_outside_temp_c"], -6.0, places=1)
 
+    def test_pre_rtc_timestamp_backfill_and_gen3_power_series(self) -> None:
+        from custom_components.gen5w import store
+
+        pre_rtc_2015 = 1420104604000  # 2015-01-01 cold boot before RTC sync
+        ended_2026 = 1797510600000  # 2026-12-17
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            summary = json.dumps(
+                {
+                    "segmentId": "20150101-093004-abcd",
+                    "kind": "drive",
+                    "startedWallMs": pre_rtc_2015,
+                    "endedWallMs": ended_2026,
+                    "durationSec": 600,
+                    "driveDigest": {
+                        "tripKm": 12.5,
+                        "energyUsedKwh": 2.5,
+                        "hvSocStart": 78.0,
+                        "hvSocEnd": 74.5,
+                        "maxSpeedKmh": 88.4,
+                    },
+                }
+            ).encode()
+            ti = tarfile.TarInfo("summary.json")
+            ti.size = len(summary)
+            tf.addfile(ti, io.BytesIO(summary))
+
+            events_nd = (json.dumps({"t": pre_rtc_2015, "ev": "SEGMENT_START"}) + "\n").encode()
+            ti_ev = tarfile.TarInfo("events.ndjson")
+            ti_ev.size = len(events_nd)
+            tf.addfile(ti_ev, io.BytesIO(events_nd))
+
+            rows = [
+                # Early pre-RTC sample must NOT pollute HA Long-Term Statistics with 2015 timestamp
+                {"k": "ev", "t": pre_rtc_2015 + 1000, "hvSoc": 78.0, "soc12v": 89, "drvKw": 14.2, "acW": 840, "htrW": 0, "auxW": 230},
+                # Post-RTC synced sample
+                {"k": "ev", "t": ended_2026 - 5000, "hvSoc": 74.5, "soc12v": 91, "drvKw": -8.4, "acW": 620, "htrW": 350, "auxW": 240},
+            ]
+            nd = ("\n".join(json.dumps(r) for r in rows) + "\n").encode()
+            ti2 = tarfile.TarInfo("driving.ndjson")
+            ti2.size = len(nd)
+            tf.addfile(ti2, io.BytesIO(nd))
+
+        parsed = store.parse_telemetry_archive(buf.getvalue(), include_full_logs=False)
+        self.assertEqual(parsed["started_ms"], ended_2026 - 600_000)
+        self.assertEqual(parsed["ended_ms"], ended_2026)
+        self.assertAlmostEqual(parsed["distance_km"], 12.5, places=2)
+        self.assertAlmostEqual(parsed["energy_used_kwh"], 2.5, places=2)
+        self.assertEqual(len(parsed["stat_samples"]), 1)
+        self.assertEqual(parsed["stat_samples"][0]["timestamp_ms"], ended_2026 - 5000)
+        self.assertEqual(parsed["series"][0]["kw"], 14.2)
+        self.assertEqual(parsed["series"][0]["ac_w"], 840.0)
+        self.assertEqual(parsed["series"][0]["aux_w"], 230.0)
+        self.assertEqual(parsed["series"][1]["kw"], -8.4)
+        self.assertEqual(parsed["series"][1]["htr_w"], 350.0)
+
     def test_stitching_midnight_meter_and_rollups(self) -> None:
         from custom_components.gen5w import analytics, store
 

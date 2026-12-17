@@ -452,6 +452,137 @@ public final class HaUnitTest {
             checkEq("HEV DTE rejects 1023/4095 sentinels and falls back cleanly",
                     Integer.valueOf(-1),
                     Integer.valueOf(BinderClassResolver.decodeHevDteKm(1023, 4095, 2)));
+
+            // E-GMP authoritative cabin ignition gate (ignores bcmIgn IG3 rail false-positives in pwrSt=6/2/7/255)
+            check("pwrSt=0 (POWER_ON) -> cabin ignition ON",
+                    BinderClassResolver.isCabinIgnitionOn(0, false, false));
+            check("pwrSt=1 (ACC_ON) -> cabin ignition ON",
+                    BinderClassResolver.isCabinIgnitionOn(1, false, false));
+            check("pwrSt=6 (DELAY_MODE dark standby) with bcmIgn=true (IG3 charging/LDC) -> cabin ignition OFF",
+                    !BinderClassResolver.isCabinIgnitionOn(6, false, true));
+            check("pwrSt=2 (ADM) with bcmIgn=true -> cabin ignition OFF",
+                    !BinderClassResolver.isCabinIgnitionOn(2, false, true));
+            check("pwrSt=7 (PRE_SYSTEM_OFF) -> cabin ignition OFF",
+                    !BinderClassResolver.isCabinIgnitionOn(7, false, true));
+            check("prepOff=true overrides pwrSt=0 -> cabin ignition OFF",
+                    !BinderClassResolver.isCabinIgnitionOn(0, true, true));
+            check("pwrSt=-1 (power service unavailable) falls back to bcmIgn",
+                    BinderClassResolver.isCabinIgnitionOn(-1, false, true)
+                    && !BinderClassResolver.isCabinIgnitionOn(-1, false, false));
+
+            // GEN3 E-GMP HEV power breakdown decoders + legacy HSCAN fallbacks
+            checkEq("HEV DATC_CLMTPWRCNSMPTN_W 42 * 20W -> 840W (ignoring GEN3 HSCAN 0)",
+                    Integer.valueOf(840),
+                    Integer.valueOf(BinderClassResolver.decodeClimatePowerW(42, 0)));
+            checkEq("HEV DATC_CLMTPWRCNSMPTN_W 0 * 20W -> 0W when HVAC off",
+                    Integer.valueOf(0),
+                    Integer.valueOf(BinderClassResolver.decodeClimatePowerW(0, 0)));
+            checkEq("Climate power falls back to legacy HSCAN >0 when HEV sentinel 0xFFFF",
+                    Integer.valueOf(1250),
+                    Integer.valueOf(BinderClassResolver.decodeClimatePowerW(0xFFFF, 1250)));
+
+            checkEq("Battery-care power sums XEV_BATHEATPWRMONCON_W (1800W) + DATC_BATTERYCOMPPWRCON_W (15*20W=300W)",
+                    Integer.valueOf(2100),
+                    Integer.valueOf(BinderClassResolver.decodeBatteryCarePowerW(1800, 15, 0)));
+            checkEq("Battery-care power falls back to legacy HSCAN >0 when HEV unavailable",
+                    Integer.valueOf(900),
+                    Integer.valueOf(BinderClassResolver.decodeBatteryCarePowerW(0xFFFF, -1, 900)));
+
+            checkEq("Aux electronics power decodes PWR_OTHER_ECU 24 * 10W -> 240W",
+                    Integer.valueOf(240),
+                    Integer.valueOf(BinderClassResolver.decodeAuxElectronicsPowerW(24, 0)));
+            checkEq("Aux electronics power falls back to legacy HSCAN >0 when HEV unavailable",
+                    Integer.valueOf(310),
+                    Integer.valueOf(BinderClassResolver.decodeAuxElectronicsPowerW(-1, 310)));
+
+            // MotorPowerTracker: cumulative MG1+MG2 net Wh -> signed traction/regen kW
+            BinderClassResolver.MotorPowerTracker mpt = new BinderClassResolver.MotorPowerTracker();
+            check("MotorPowerTracker first sample returns NaN",
+                    Float.isNaN(mpt.step(10_000L, 1000, 2000)));
+            // +15 Wh over 3.0s = +18.0 kW traction
+            checkEq("MotorPowerTracker +15 Wh / 3.0s -> +18.0 kW",
+                    Float.valueOf(18.0f),
+                    Float.valueOf(mpt.step(13_000L, 1005, 2010)));
+            // -30 Wh over next 3.0s = -36.0 kW regen
+            checkEq("MotorPowerTracker -30 Wh / 3.0s -> -36.0 kW regen",
+                    Float.valueOf(-36.0f),
+                    Float.valueOf(mpt.step(16_000L, 995, 1990)));
+            check("MotorPowerTracker rejects dual 0xFFFF sentinels",
+                    Float.isNaN(mpt.step(17_000L, 0xFFFF, 0xFFFF)));
+            checkEq("resolveDrivetrainKw uses HEV tracked kW when GEN3 HSCAN returns 0.0",
+                    Float.valueOf(-36.0f),
+                    Float.valueOf(BinderClassResolver.resolveDrivetrainKw(0.0f, -36.0f)));
+            checkEq("resolveDrivetrainKw prefers non-zero legacy HSCAN kW when present",
+                    Float.valueOf(24.5f),
+                    Float.valueOf(BinderClassResolver.resolveDrivetrainKw(24.5f, 18.0f)));
+
+            // TelemetryRecorder: pre-RTC (2015-01-01) cold-boot backfill + GEN3 decreasing ENERGYMAP driveDigest
+            File recDir = new File(tmp, "gen3_rec");
+            TelemetryRecorder rec = new TelemetryRecorder(recDir);
+            rec.configure("standard", true, "neev", "KVT49L", "0.1.14", "hmgapi-homeassistant@0.1.14", "");
+            TelemetryRecorder.StateSample st = new TelemetryRecorder.StateSample();
+            st.pwrSt = 0;
+            st.ign = 1;
+            TelemetryRecorder.DynamicsSample dyn = new TelemetryRecorder.DynamicsSample();
+            dyn.speedKmh = 80.0f;
+            TelemetryRecorder.EvCabinSample ev1 = new TelemetryRecorder.EvCabinSample();
+            ev1.hvSoc = 80.0f;
+            ev1.batKwhSum = 58.00f; // GEN3 remaining pack energy (kWh)
+            ev1.drivetrainKw = 22.0f;
+            ev1.airconW = 800;
+            ev1.heaterW = 0;
+            ev1.auxElecW = 240;
+            ev1.odometerKm = 19000.0f;
+            ev1.soc12v = 90;
+
+            long preRtcStart = 1420104604000L; // 2015-01-01 cold boot before GPS/RTC sync
+            rec.onTick("abcd1234-5678", preRtcStart, 5_000L, true, st, dyn, ev1, null, null);
+
+            long postRtcMid = 1797510015000L; // 2026-12-17 after RTC sync (+10s elapsed)
+            TelemetryRecorder.EvCabinSample ev2 = new TelemetryRecorder.EvCabinSample();
+            ev2.hvSoc = 75.0f;
+            ev2.batKwhSum = 54.00f; // 4.00 kWh consumed over 20.0 km
+            ev2.drivetrainKw = -6.0f; // regen sample -> net avgDrivetrainKw = (22 + -6)/2 = 8.0 kW
+            ev2.airconW = 600;
+            ev2.heaterW = 200;
+            ev2.auxElecW = 260;
+            ev2.odometerKm = 19020.0f;
+            ev2.soc12v = 92;
+            rec.onTick("abcd1234-5678", postRtcMid, 15_000L, true, st, dyn, ev2, null, null);
+
+            check("GEN3 drive closed cleanly",
+                    rec.flushAndCloseSegment(postRtcMid + 5_000L, 20_000L, "PARKED_IG_OFF", null, null));
+            List<File> arcs = rec.listPendingArchives();
+            checkEq("1 GEN3 drive archive spooled", Integer.valueOf(1), Integer.valueOf(arcs.size()));
+            byte[] gz = readAll(arcs.get(0));
+            GZIPInputStream gis = new GZIPInputStream(new ByteArrayInputStream(gz));
+            ByteArrayOutputStream tarBos = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = gis.read(buf)) >= 0) tarBos.write(buf, 0, n);
+            gis.close();
+            String tarStr = new String(tarBos.toByteArray(), "UTF-8");
+            int sumIdx = tarStr.indexOf("{\"schema\":\"gen5w-telemetry-v1\"") >= 0
+                    ? tarStr.indexOf("{\"schema\":\"gen5w-telemetry-v1\"")
+                    : tarStr.indexOf("{\n  \"schema\": \"gen5w-telemetry-v1\"");
+            check("summary.json found in GEN3 archive", sumIdx >= 0);
+            int nulIdx = tarStr.indexOf('\0', sumIdx);
+            String sumJsonRaw = (nulIdx > sumIdx ? tarStr.substring(sumIdx, nulIdx) : tarStr.substring(sumIdx)).trim();
+            JSONObject sumObj = new JSONObject(sumJsonRaw);
+            checkEq("pre-RTC startedWallMs backfilled to post-RTC start",
+                    Long.valueOf(postRtcMid - 10_000L),
+                    Long.valueOf(sumObj.optLong("startedWallMs", -1L)));
+            check("segmentId backfilled to 2026 timestamp",
+                    sumObj.optString("segmentId", "").startsWith("2026"));
+            JSONObject digest = sumObj.optJSONObject("driveDigest");
+            check("driveDigest present", digest != null);
+            checkEq("GEN3 ENERGYMAP energyUsedKwh = 4.0", Double.valueOf(4.0), Double.valueOf(digest.optDouble("energyUsedKwh", -1.0)));
+            checkEq("GEN3 ENERGYMAP whPerKm = 200.0", Double.valueOf(200.0), Double.valueOf(digest.optDouble("whPerKm", -1.0)));
+            checkEq("GEN3 ENERGYMAP miPerKwh = 3.11", Double.valueOf(3.11), Double.valueOf(digest.optDouble("miPerKwh", -1.0)));
+            checkEq("net signed avgDrivetrainKw = 8.0", Double.valueOf(8.0), Double.valueOf(digest.optDouble("avgDrivetrainKw", -999.0)));
+            checkEq("avgAirconKw = 0.7", Double.valueOf(0.7), Double.valueOf(digest.optDouble("avgAirconKw", -1.0)));
+            checkEq("avgHeaterKw = 0.1", Double.valueOf(0.1), Double.valueOf(digest.optDouble("avgHeaterKw", -1.0)));
+            checkEq("avgAuxKw = 0.25", Double.valueOf(0.25), Double.valueOf(digest.optDouble("avgAuxKw", -1.0)));
         } finally {
             deleteRec(tmp);
         }
