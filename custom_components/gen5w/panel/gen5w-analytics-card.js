@@ -201,18 +201,15 @@ class Gen5wAnalyticsCard extends HTMLElement {
           display: block;
           padding: 14px 16px 36px;
           min-height: calc(100vh - 56px);
-          background:
-            radial-gradient(900px 420px at 8% -5%, rgba(14, 165, 233, 0.12), transparent 60%),
-            radial-gradient(760px 380px at 92% 0%, rgba(168, 85, 247, 0.09), transparent 58%),
-            var(--primary-background-color, #070b12);
+          background: var(--gen5w-host-bg, transparent);
           color: var(--primary-text-color, #eef2f6);
-          font-family: var(--paper-font-body1_-_font-family, system-ui, -apple-system, Segoe UI, Roboto, sans-serif);
+          font-family: var(--primary-font-family, var(--paper-font-body1_-_font-family, system-ui, -apple-system, Segoe UI, Roboto, sans-serif));
           box-sizing: border-box;
           -webkit-font-smoothing: antialiased;
         }
         * { box-sizing: border-box; }
         ::-webkit-scrollbar { width: 7px; height: 7px; }
-        ::-webkit-scrollbar-track { background: rgba(7, 11, 18, 0.35); border-radius: 999px; }
+        ::-webkit-scrollbar-track { background: transparent; border-radius: 999px; }
         ::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.28); border-radius: 999px; }
         ::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.48); }
 
@@ -223,11 +220,11 @@ class Gen5wAnalyticsCard extends HTMLElement {
           align-items: center;
           justify-content: space-between;
           gap: 12px;
-          background: linear-gradient(155deg, rgba(22, 33, 52, 0.78), rgba(12, 19, 31, 0.88));
-          border: 1px solid rgba(148,163,184,0.18);
-          box-shadow: inset 0 1px 0 rgba(255,255,255,0.07), 0 12px 30px rgba(2, 6, 23, 0.42);
-          backdrop-filter: blur(14px) saturate(135%);
-          border-radius: 16px;
+          background: var(--gen5w-topbar-bg, var(--ha-card-background, var(--card-background-color, #1e222a)));
+          border: var(--ha-card-border-width, 1px) solid var(--gen5w-card-border, var(--ha-card-border-color, transparent));
+          box-shadow: var(--gen5w-card-shadow, var(--ha-card-box-shadow, none));
+          backdrop-filter: var(--gen5w-card-blur, var(--ha-card-backdrop-filter, none));
+          border-radius: var(--gen5w-card-radius, var(--ha-card-border-radius, 16px));
           padding: 15px 18px;
         }
         .title-h {
@@ -235,9 +232,7 @@ class Gen5wAnalyticsCard extends HTMLElement {
           font-weight: 750;
           letter-spacing: -0.02em;
           margin: 0;
-          background: linear-gradient(90deg, #f8fafc 0%, #bae6fd 100%);
-          -webkit-background-clip: text;
-          -webkit-text-fill-color: transparent;
+          color: var(--primary-text-color, #f8fafc);
         }
         .sub { font-size: 12px; color: var(--secondary-text-color, #94a3b8); margin-top: 3px; font-variant-numeric: tabular-nums; }
         .ctrl-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
@@ -246,50 +241,49 @@ class Gen5wAnalyticsCard extends HTMLElement {
           flex-wrap: wrap;
           gap: 3px;
           padding: 3px;
-          border-radius: 10px;
-          background: rgba(7, 11, 18, 0.65);
-          border: 1px solid rgba(148, 163, 184, 0.14);
+          border-radius: 11px;
+          background: var(--gen5w-seg-bg, var(--secondary-background-color, #16191f));
+          border: 1px solid var(--divider-color, rgba(148, 163, 184, 0.14));
         }
         .pill-btn {
-          background: linear-gradient(180deg, rgba(30, 44, 65, 0.85), rgba(20, 30, 46, 0.9));
-          color: #cbd5e1;
-          border: 1px solid rgba(148,163,184,0.24);
-          box-shadow: inset 0 1px 0 rgba(255,255,255,0.06);
-          border-radius: 9px;
+          background: var(--gen5w-btn-bg, var(--input-fill-color, #282c35));
+          color: var(--primary-text-color, #cbd5e1);
+          border: 1px solid var(--gen5w-btn-border, var(--divider-color, rgba(148,163,184,0.24)));
+          border-radius: var(--control-border-radius, 10px);
           padding: 6px 12px;
           font-size: 12px;
           font-weight: 600;
           cursor: pointer;
-          transition: border-color 0.15s ease, background 0.15s ease, transform 0.12s ease, color 0.15s ease;
+          transition: border-color 0.15s ease, background 0.15s ease, transform 0.12s ease, filter 0.15s ease;
         }
         .pill-btn:hover {
-          border-color: rgba(56,189,248,0.55);
-          color: #fff;
+          border-color: var(--primary-color, #38bdf8);
+          filter: brightness(1.08);
           transform: translateY(-1px);
         }
         .seg-track .pill-btn {
           background: transparent;
           border-color: transparent;
           box-shadow: none;
+          color: var(--secondary-text-color, #94a3b8);
           padding: 5px 10px;
-          border-radius: 7px;
+          border-radius: 8px;
         }
         .seg-track .pill-btn:hover {
           background: rgba(148, 163, 184, 0.12);
           border-color: transparent;
+          color: var(--primary-text-color, #fff);
           transform: none;
         }
         .pill-btn.active {
-          background: linear-gradient(135deg, rgba(2,132,199,0.38), rgba(56,189,248,0.22));
-          border-color: rgba(56,189,248,0.62);
-          color: #fff;
-          box-shadow: 0 2px 10px rgba(2, 132, 199, 0.25);
+          background: color-mix(in srgb, var(--primary-color, #38bdf8) 24%, transparent);
+          border-color: color-mix(in srgb, var(--primary-color, #38bdf8) 58%, transparent);
+          color: var(--primary-text-color, #fff);
         }
         .pill-btn.primary {
-          background: linear-gradient(135deg, #0284c7, #0ea5e9);
-          border-color: rgba(125, 211, 252, 0.65);
-          color: #fff;
-          box-shadow: inset 0 1px 0 rgba(255,255,255,0.2), 0 4px 14px rgba(2, 132, 199, 0.3);
+          background: var(--gen5w-primary-btn-bg, var(--primary-color, #0284c7));
+          border-color: transparent;
+          color: var(--gen5w-primary-btn-color, var(--text-primary-color, #fff));
         }
 
         .kpi-grid {
@@ -298,11 +292,11 @@ class Gen5wAnalyticsCard extends HTMLElement {
           gap: 12px;
         }
         .card {
-          background: linear-gradient(160deg, rgba(21, 32, 49, 0.78), rgba(12, 18, 30, 0.88));
-          border: 1px solid rgba(148,163,184,0.16);
-          box-shadow: inset 0 1px 0 rgba(255,255,255,0.06), 0 10px 28px rgba(2, 6, 23, 0.36);
-          backdrop-filter: blur(14px) saturate(130%);
-          border-radius: 14px;
+          background: var(--gen5w-card-bg, var(--ha-card-background, var(--card-background-color, #1e222a)));
+          border: var(--ha-card-border-width, 1px) solid var(--gen5w-card-border, var(--ha-card-border-color, transparent));
+          box-shadow: var(--gen5w-card-shadow, var(--ha-card-box-shadow, none));
+          backdrop-filter: var(--gen5w-card-blur, var(--ha-card-backdrop-filter, none));
+          border-radius: var(--gen5w-card-radius, var(--ha-card-border-radius, 14px));
           padding: 15px 17px;
           min-width: 0;
           position: relative;
@@ -319,20 +313,18 @@ class Gen5wAnalyticsCard extends HTMLElement {
           left: 0;
           right: 0;
           height: 2px;
-          background: var(--kpi-accent, linear-gradient(90deg, #38bdf8, rgba(56,189,248,0.12)));
-          opacity: 0.9;
+          background: var(--kpi-accent, linear-gradient(90deg, var(--primary-color, #38bdf8), transparent));
+          opacity: var(--gen5w-kpi-accent-opacity, 0);
         }
         .kpi-card:hover {
           transform: translateY(-2px);
-          border-color: rgba(148,163,184,0.32);
-          box-shadow: inset 0 1px 0 rgba(255,255,255,0.09), 0 14px 32px rgba(2, 6, 23, 0.48);
         }
         .kpi-label {
           font-size: 10.5px;
           font-weight: 650;
           text-transform: uppercase;
           letter-spacing: 0.06em;
-          color: #8ba0bc;
+          color: var(--secondary-text-color, #8ba0bc);
         }
         .kpi-val {
           font-size: 24px;
@@ -340,20 +332,21 @@ class Gen5wAnalyticsCard extends HTMLElement {
           margin-top: 5px;
           letter-spacing: -0.02em;
           font-variant-numeric: tabular-nums;
+          color: var(--primary-text-color, #f8fafc);
         }
-        .kpi-sub { font-size: 12px; color: #94a3b8; margin-top: 4px; font-variant-numeric: tabular-nums; }
+        .kpi-sub { font-size: 12px; color: var(--secondary-text-color, #94a3b8); margin-top: 4px; font-variant-numeric: tabular-nums; }
         .kpi-bar {
           margin-top: 8px;
           height: 4px;
           border-radius: 999px;
-          background: rgba(148, 163, 184, 0.14);
+          background: var(--divider-color, rgba(148, 163, 184, 0.14));
           overflow: hidden;
         }
         .kpi-bar > span { display: block; height: 100%; border-radius: 999px; }
 
-        .warn { color: #fbbf24; }
-        .danger { color: #f87171; }
-        .good { color: #4ade80; }
+        .warn { color: var(--warning-color, #fbbf24); }
+        .danger { color: var(--error-color, #f87171); }
+        .good { color: var(--success-color, #4ade80); }
         .two-col {
           display: grid;
           grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -370,41 +363,39 @@ class Gen5wAnalyticsCard extends HTMLElement {
           gap: 8px;
           margin-bottom: 10px;
         }
-        .card-title { font-size: 14.5px; font-weight: 700; letter-spacing: -0.01em; color: #f1f5f9; }
-        .legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 11px; color: #8ba0bc; font-variant-numeric: tabular-nums; }
+        .card-title { font-size: 14.5px; font-weight: 700; letter-spacing: -0.01em; color: var(--primary-text-color, #f1f5f9); }
+        .legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 11px; color: var(--secondary-text-color, #8ba0bc); font-variant-numeric: tabular-nums; }
         .lg-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; vertical-align: middle; }
         .chart-well {
           position: relative;
-          background: rgba(6, 10, 17, 0.66);
-          border: 1px solid rgba(148,163,184,0.13);
-          box-shadow: inset 0 1px 0 rgba(255,255,255,0.04);
-          border-radius: 11px;
+          background: var(--gen5w-well-bg, var(--secondary-background-color, #16191f));
+          border: 1px solid var(--divider-color, rgba(148,163,184,0.13));
+          border-radius: 14px;
           padding: 6px 6px 4px;
           transition: border-color 0.16s ease;
         }
-        .chart-well:hover { border-color: rgba(56,189,248,0.3); }
+        .chart-well:hover { border-color: color-mix(in srgb, var(--primary-color, #38bdf8) 40%, transparent); }
         svg.chart {
           width: 100%;
           height: 215px;
           display: block;
         }
         svg.chart [data-tip] { cursor: pointer; transition: opacity 0.12s ease; }
-        svg.chart [data-tip]:hover { opacity: 1 !important; filter: brightness(1.2); }
+        svg.chart [data-tip]:hover { opacity: 1 !important; filter: brightness(1.18); }
         .chart-tip {
           position: absolute;
           top: 8px;
           right: 10px;
-          background: rgba(11, 18, 30, 0.94);
-          border: 1px solid rgba(56,189,248,0.52);
-          backdrop-filter: blur(10px);
+          background: var(--card-background-color, #111a29);
+          border: 1px solid var(--primary-color, #38bdf8);
           border-radius: 8px;
           padding: 4px 9px;
           font-size: 11px;
-          color: #f8fafc;
+          color: var(--primary-text-color, #f8fafc);
           pointer-events: none;
           display: none;
           font-variant-numeric: tabular-nums;
-          box-shadow: 0 6px 18px rgba(0,0,0,0.48);
+          box-shadow: 0 6px 18px rgba(0,0,0,0.42);
           z-index: 5;
           max-width: calc(100% - 24px);
           white-space: nowrap;
@@ -416,39 +407,39 @@ class Gen5wAnalyticsCard extends HTMLElement {
           overflow-x: auto;
           max-height: 390px;
           overflow-y: auto;
-          border-radius: 10px;
-          border: 1px solid rgba(148,163,184,0.12);
-          background: rgba(6, 10, 17, 0.45);
+          border-radius: 12px;
+          border: 1px solid var(--divider-color, rgba(148,163,184,0.12));
+          background: var(--gen5w-well-bg, var(--secondary-background-color, #16191f));
         }
         table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
         th {
           text-align: left;
           padding: 9px 10px;
-          color: #8ba0bc;
+          color: var(--secondary-text-color, #8ba0bc);
           font-size: 10.5px;
           font-weight: 700;
           text-transform: uppercase;
           letter-spacing: 0.05em;
-          border-bottom: 1px solid rgba(148,163,184,0.18);
+          border-bottom: 1px solid var(--divider-color, rgba(148,163,184,0.18));
           position: sticky;
           top: 0;
-          background: rgba(14, 22, 35, 0.92);
-          backdrop-filter: blur(10px);
+          background: var(--gen5w-th-bg, var(--secondary-background-color, #191c22));
+          backdrop-filter: var(--gen5w-card-blur, none);
           white-space: nowrap;
           z-index: 2;
         }
         td {
           padding: 8.5px 10px;
-          border-bottom: 1px solid rgba(148,163,184,0.08);
+          border-bottom: 1px solid var(--divider-color, rgba(148,163,184,0.08));
           white-space: nowrap;
         }
         th.num, td.num { text-align: right; }
         tr.clickable { cursor: pointer; transition: background 0.12s ease; }
-        tr.clickable:hover td { background: rgba(56,189,248,0.11); }
+        tr.clickable:hover td { background: color-mix(in srgb, var(--primary-color, #38bdf8) 12%, transparent); }
         .row-arrow {
           display: inline-block;
           margin-left: 6px;
-          color: #38bdf8;
+          color: var(--primary-color, #38bdf8);
           opacity: 0;
           transform: translateX(-3px);
           transition: opacity 0.14s ease, transform 0.14s ease;
@@ -461,18 +452,18 @@ class Gen5wAnalyticsCard extends HTMLElement {
           border-radius: 999px;
           font-size: 10px;
           font-weight: 700;
-          background: rgba(56,189,248,0.16);
-          color: #7dd3fc;
-          border: 1px solid rgba(56,189,248,0.24);
+          background: color-mix(in srgb, var(--primary-color, #38bdf8) 16%, transparent);
+          color: var(--primary-color, #7dd3fc);
+          border: 1px solid color-mix(in srgb, var(--primary-color, #38bdf8) 28%, transparent);
           margin-left: 5px;
         }
-        .badge.hwy { background: rgba(56,189,248,0.16); color: #7dd3fc; border-color: rgba(56,189,248,0.28); }
-        .badge.city { background: rgba(74,222,128,0.16); color: #86efac; border-color: rgba(74,222,128,0.28); }
-        .chk { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: #cbd5e1; cursor: pointer; user-select: none; }
+        .badge.hwy { background: color-mix(in srgb, var(--primary-color, #38bdf8) 16%, transparent); color: var(--primary-color, #7dd3fc); border-color: color-mix(in srgb, var(--primary-color, #38bdf8) 28%, transparent); }
+        .badge.city { background: rgba(74,222,128,0.16); color: var(--success-color, #86efac); border-color: rgba(74,222,128,0.28); }
+        .chk { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--primary-text-color, #cbd5e1); cursor: pointer; user-select: none; }
         .err {
           background: rgba(239,68,68,0.15);
           border: 1px solid rgba(248,113,113,0.45);
-          color: #fecaca;
+          color: var(--error-color, #fecaca);
           padding: 12px 15px;
           border-radius: 12px;
           font-size: 13px;

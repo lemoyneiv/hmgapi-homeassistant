@@ -607,19 +607,16 @@ class Gen5wGaragePanel extends HTMLElement {
         :host {
           display: block;
           min-height: 100vh;
-          background:
-            radial-gradient(900px 420px at 8% -5%, rgba(14, 165, 233, 0.13), transparent 60%),
-            radial-gradient(760px 380px at 92% 0%, rgba(99, 102, 241, 0.10), transparent 58%),
-            var(--primary-background-color, #070b12);
+          background: var(--gen5w-host-bg, var(--lovelace-background, var(--primary-background-color, #111318)));
           color: var(--primary-text-color, #eef2f6);
-          font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+          font-family: var(--primary-font-family, system-ui, -apple-system, Segoe UI, Roboto, sans-serif);
           padding: 20px 24px 52px;
           box-sizing: border-box;
           -webkit-font-smoothing: antialiased;
         }
         * { box-sizing: border-box; }
         ::-webkit-scrollbar { width: 7px; height: 7px; }
-        ::-webkit-scrollbar-track { background: rgba(7, 11, 18, 0.35); border-radius: 999px; }
+        ::-webkit-scrollbar-track { background: transparent; border-radius: 999px; }
         ::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.28); border-radius: 999px; }
         ::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.48); }
 
@@ -633,11 +630,11 @@ class Gen5wGaragePanel extends HTMLElement {
           height: 7px;
           border-radius: 50%;
           display: inline-block;
-          background: #4ade80;
+          background: var(--success-color, #4ade80);
           animation: pulseRing 2.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
         }
         .live-dot.off {
-          background: #64748b;
+          background: var(--disabled-text-color, #64748b);
           animation: none;
         }
 
@@ -648,12 +645,12 @@ class Gen5wGaragePanel extends HTMLElement {
           gap: 8px;
           margin-bottom: 14px;
           padding-bottom: 12px;
-          border-bottom: 1px solid rgba(148,163,184,0.14);
+          border-bottom: 1px solid var(--divider-color, rgba(148,163,184,0.14));
         }
         .veh-tab {
-          background: rgba(15, 23, 38, 0.72);
-          color: #cbd5e1;
-          border: 1px solid rgba(148,163,184,0.22);
+          background: var(--gen5w-btn-bg, var(--ha-card-background, #1e222a));
+          color: var(--primary-text-color, #cbd5e1);
+          border: 1px solid var(--gen5w-btn-border, var(--divider-color, rgba(148,163,184,0.22)));
           border-radius: 999px;
           padding: 7px 15px;
           font-size: 13px;
@@ -662,18 +659,17 @@ class Gen5wGaragePanel extends HTMLElement {
           display: inline-flex;
           align-items: center;
           gap: 7px;
-          backdrop-filter: blur(10px);
+          backdrop-filter: var(--gen5w-card-blur, none);
           transition: border-color 0.16s ease, background 0.16s ease, transform 0.16s ease;
         }
-        .veh-tab:hover { border-color: rgba(56,189,248,0.45); transform: translateY(-1px); }
+        .veh-tab:hover { border-color: var(--primary-color, #38bdf8); transform: translateY(-1px); }
         .veh-tab.active {
-          background: linear-gradient(135deg, rgba(2,132,199,0.34), rgba(56,189,248,0.18));
-          border-color: rgba(56,189,248,0.75);
-          color: #fff;
-          box-shadow: 0 0 18px rgba(56,189,248,0.18);
+          background: color-mix(in srgb, var(--primary-color, #38bdf8) 22%, transparent);
+          border-color: var(--primary-color, #38bdf8);
+          color: var(--primary-text-color, #fff);
         }
-        .dot-on { color: #4ade80; }
-        .dot-off { color: #64748b; }
+        .dot-on { color: var(--success-color, #4ade80); }
+        .dot-off { color: var(--disabled-text-color, #64748b); }
 
         .topbar {
           display: flex;
@@ -683,20 +679,18 @@ class Gen5wGaragePanel extends HTMLElement {
           gap: 12px;
           margin-bottom: 16px;
           padding: 16px 18px;
-          border-radius: 16px;
-          background: linear-gradient(155deg, rgba(22, 33, 52, 0.78), rgba(12, 19, 31, 0.88));
-          border: 1px solid rgba(148, 163, 184, 0.18);
-          box-shadow: inset 0 1px 0 rgba(255,255,255,0.07), 0 12px 30px rgba(2, 6, 23, 0.42);
-          backdrop-filter: blur(14px) saturate(135%);
+          border-radius: var(--gen5w-card-radius, var(--ha-card-border-radius, 16px));
+          background: var(--gen5w-topbar-bg, var(--ha-card-background, var(--card-background-color, #1e222a)));
+          border: var(--ha-card-border-width, 1px) solid var(--gen5w-card-border, var(--ha-card-border-color, transparent));
+          box-shadow: var(--gen5w-card-shadow, var(--ha-card-box-shadow, none));
+          backdrop-filter: var(--gen5w-card-blur, var(--ha-card-backdrop-filter, none));
         }
         .title-group h1 {
           margin: 0;
           font-size: 21px;
           font-weight: 750;
           letter-spacing: -0.02em;
-          background: linear-gradient(90deg, #f8fafc 0%, #bae6fd 100%);
-          -webkit-background-clip: text;
-          -webkit-text-fill-color: transparent;
+          color: var(--primary-text-color, #f8fafc);
         }
         .subtitle {
           font-size: 12px;
@@ -708,12 +702,12 @@ class Gen5wGaragePanel extends HTMLElement {
           gap: 6px;
         }
         .subtitle code {
-          background: rgba(15, 23, 42, 0.7);
-          border: 1px solid rgba(148, 163, 184, 0.15);
-          padding: 1px 5px;
-          border-radius: 5px;
+          background: var(--gen5w-well-bg, var(--secondary-background-color, rgba(15, 23, 42, 0.6)));
+          border: 1px solid var(--divider-color, rgba(148, 163, 184, 0.15));
+          padding: 1px 6px;
+          border-radius: 6px;
           font-size: 11px;
-          color: #cbd5e1;
+          color: var(--primary-text-color, #cbd5e1);
         }
 
         .pill {
@@ -721,17 +715,16 @@ class Gen5wGaragePanel extends HTMLElement {
           align-items: center;
           gap: 7px;
           padding: 5px 11px;
-          border-radius: 999px;
+          border-radius: var(--chip-border-radius, 999px);
           font-size: 12px;
           font-weight: 600;
           white-space: nowrap;
-          backdrop-filter: blur(8px);
         }
-        .pill.online { background: rgba(34,197,94,0.14); color: #4ade80; border: 1px solid rgba(74,222,128,0.38); }
-        .pill.offline { background: rgba(148,163,184,0.10); color: #94a3b8; border: 1px solid rgba(148,163,184,0.24); }
-        .pill.awake { background: rgba(245,158,11,0.16); color: #fbbf24; border: 1px solid rgba(251,191,36,0.45); font-variant-numeric: tabular-nums; box-shadow: 0 0 14px rgba(245,158,11,0.12); }
-        .pill.awake-untracked { background: rgba(245,158,11,0.12); color: #fcd34d; border: 1px dashed rgba(251,191,36,0.45); }
-        .pill.mode { background: rgba(56,189,248,0.12); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.3); }
+        .pill.online { background: rgba(34,197,94,0.14); color: var(--success-color, #4ade80); border: 1px solid rgba(74,222,128,0.38); }
+        .pill.offline { background: rgba(148,163,184,0.10); color: var(--secondary-text-color, #94a3b8); border: 1px solid rgba(148,163,184,0.24); }
+        .pill.awake { background: rgba(245,158,11,0.16); color: var(--warning-color, #fbbf24); border: 1px solid rgba(251,191,36,0.45); font-variant-numeric: tabular-nums; }
+        .pill.awake-untracked { background: rgba(245,158,11,0.12); color: var(--warning-color, #fcd34d); border: 1px dashed rgba(251,191,36,0.45); }
+        .pill.mode { background: color-mix(in srgb, var(--primary-color, #38bdf8) 14%, transparent); color: var(--primary-color, #7dd3fc); border: 1px solid color-mix(in srgb, var(--primary-color, #38bdf8) 32%, transparent); }
         .pill.ldc { background: rgba(168,85,247,0.14); color: #d8b4fe; border: 1px solid rgba(168,85,247,0.36); }
 
         .kpi-grid {
@@ -741,12 +734,12 @@ class Gen5wGaragePanel extends HTMLElement {
           margin-bottom: 14px;
         }
         .card {
-          background: linear-gradient(160deg, rgba(21, 32, 49, 0.78), rgba(12, 18, 30, 0.88));
-          border: 1px solid rgba(148,163,184,0.16);
-          border-radius: 14px;
+          background: var(--gen5w-card-bg, var(--ha-card-background, var(--card-background-color, #1e222a)));
+          border: var(--ha-card-border-width, 1px) solid var(--gen5w-card-border, var(--ha-card-border-color, transparent));
+          border-radius: var(--gen5w-card-radius, var(--ha-card-border-radius, 14px));
           padding: 15px 17px;
-          box-shadow: inset 0 1px 0 rgba(255,255,255,0.06), 0 10px 28px rgba(2, 6, 23, 0.36);
-          backdrop-filter: blur(14px) saturate(130%);
+          box-shadow: var(--gen5w-card-shadow, var(--ha-card-box-shadow, none));
+          backdrop-filter: var(--gen5w-card-blur, var(--ha-card-backdrop-filter, none));
         }
         .kpi-card {
           position: relative;
@@ -761,20 +754,18 @@ class Gen5wGaragePanel extends HTMLElement {
           left: 0;
           right: 0;
           height: 2px;
-          background: var(--kpi-accent, linear-gradient(90deg, #38bdf8, rgba(56,189,248,0.1)));
-          opacity: 0.85;
+          background: var(--kpi-accent, linear-gradient(90deg, var(--primary-color, #38bdf8), transparent));
+          opacity: var(--gen5w-kpi-accent-opacity, 0);
         }
         .kpi-card:hover {
           transform: translateY(-2px);
-          border-color: rgba(148,163,184,0.3);
-          box-shadow: inset 0 1px 0 rgba(255,255,255,0.09), 0 14px 32px rgba(2, 6, 23, 0.48);
         }
         .kpi-label {
           font-size: 10.5px;
           font-weight: 600;
           text-transform: uppercase;
           letter-spacing: 0.06em;
-          color: #8ba0bc;
+          color: var(--secondary-text-color, #8ba0bc);
         }
         .kpi-val {
           font-size: 23px;
@@ -782,13 +773,13 @@ class Gen5wGaragePanel extends HTMLElement {
           margin-top: 5px;
           letter-spacing: -0.02em;
           font-variant-numeric: tabular-nums;
-          color: #f8fafc;
+          color: var(--primary-text-color, #f8fafc);
         }
         .kpi-bar {
           margin-top: 8px;
           height: 4px;
           border-radius: 999px;
-          background: rgba(148, 163, 184, 0.14);
+          background: var(--divider-color, rgba(148, 163, 184, 0.14));
           overflow: hidden;
         }
         .kpi-bar > span {
@@ -804,16 +795,17 @@ class Gen5wGaragePanel extends HTMLElement {
           gap: 8px;
           margin-bottom: 14px;
           align-items: center;
-          padding: 10px 12px;
-          border-radius: 12px;
-          background: rgba(12, 19, 31, 0.62);
-          border: 1px solid rgba(148, 163, 184, 0.14);
-          backdrop-filter: blur(10px);
+          padding: 10px 14px;
+          border-radius: var(--gen5w-card-radius, var(--ha-card-border-radius, 14px));
+          background: var(--gen5w-card-bg, var(--ha-card-background, var(--card-background-color, #1e222a)));
+          border: var(--ha-card-border-width, 1px) solid var(--gen5w-card-border, var(--ha-card-border-color, transparent));
+          box-shadow: var(--gen5w-card-shadow, var(--ha-card-box-shadow, none));
+          backdrop-filter: var(--gen5w-card-blur, var(--ha-card-backdrop-filter, none));
         }
         .action-sep {
           width: 1px;
           height: 22px;
-          background: rgba(148, 163, 184, 0.18);
+          background: var(--divider-color, rgba(148, 163, 184, 0.18));
           margin: 0 2px;
         }
         .keep-awake-group {
@@ -832,11 +824,10 @@ class Gen5wGaragePanel extends HTMLElement {
           border-bottom-left-radius: 0;
         }
         button, .file-label, select {
-          background: linear-gradient(180deg, rgba(30, 44, 65, 0.88), rgba(20, 30, 46, 0.92));
-          color: #f1f5f9;
-          border: 1px solid rgba(148, 163, 184, 0.24);
-          box-shadow: inset 0 1px 0 rgba(255,255,255,0.06);
-          border-radius: 9px;
+          background: var(--gen5w-btn-bg, var(--input-fill-color, #282c35));
+          color: var(--primary-text-color, #f1f5f9);
+          border: 1px solid var(--gen5w-btn-border, var(--divider-color, rgba(148, 163, 184, 0.24)));
+          border-radius: var(--control-border-radius, 10px);
           padding: 7px 12px;
           font-size: 12.5px;
           font-weight: 600;
@@ -844,67 +835,62 @@ class Gen5wGaragePanel extends HTMLElement {
           display: inline-flex;
           align-items: center;
           gap: 6px;
-          transition: border-color 0.15s ease, background 0.15s ease, transform 0.12s ease, box-shadow 0.15s ease;
+          transition: border-color 0.15s ease, background 0.15s ease, transform 0.12s ease, filter 0.15s ease;
         }
         button:hover:not(:disabled), .file-label:hover {
-          border-color: rgba(56, 189, 248, 0.55);
-          background: linear-gradient(180deg, rgba(36, 54, 80, 0.95), rgba(24, 37, 56, 0.95));
+          border-color: var(--primary-color, #38bdf8);
+          filter: brightness(1.08);
           transform: translateY(-1px);
         }
         button:active:not(:disabled) { transform: translateY(0); }
         button.primary {
-          background: linear-gradient(135deg, #0284c7, #0ea5e9);
-          border-color: rgba(125, 211, 252, 0.65);
-          color: #fff;
-          box-shadow: inset 0 1px 0 rgba(255,255,255,0.22), 0 4px 14px rgba(2, 132, 199, 0.32);
+          background: var(--gen5w-primary-btn-bg, var(--primary-color, #0284c7));
+          border-color: transparent;
+          color: var(--gen5w-primary-btn-color, var(--text-primary-color, #fff));
         }
-        button.primary:hover:not(:disabled) {
-          background: linear-gradient(135deg, #0369a1, #38bdf8);
-          box-shadow: inset 0 1px 0 rgba(255,255,255,0.25), 0 6px 18px rgba(14, 165, 233, 0.42);
-        }
+        button.primary:hover:not(:disabled) { filter: brightness(1.08); }
         button.accent-amber {
           border-color: rgba(251, 191, 36, 0.42);
-          background: linear-gradient(180deg, rgba(120, 74, 12, 0.45), rgba(78, 46, 8, 0.55));
-          color: #fde68a;
+          background: rgba(245, 158, 11, 0.18);
+          color: var(--warning-color, #fde68a);
         }
         button.accent-amber:hover:not(:disabled) {
           border-color: rgba(251, 191, 36, 0.72);
-          background: linear-gradient(180deg, rgba(146, 90, 14, 0.55), rgba(96, 56, 10, 0.65));
+          background: rgba(245, 158, 11, 0.28);
         }
         button.ghost {
           background: transparent;
           border-color: transparent;
           box-shadow: none;
-          color: #94a3b8;
+          color: var(--secondary-text-color, #94a3b8);
           padding: 4px 9px;
           font-size: 11.5px;
-          border-radius: 7px;
+          border-radius: 8px;
         }
         button.ghost:hover:not(:disabled) {
           background: rgba(148, 163, 184, 0.12);
           border-color: transparent;
-          color: #e2e8f0;
+          color: var(--primary-text-color, #e2e8f0);
           transform: none;
         }
         button.ghost.active {
-          background: linear-gradient(135deg, rgba(2,132,199,0.32), rgba(56,189,248,0.18));
-          border-color: rgba(56,189,248,0.52);
-          color: #f8fafc;
-          box-shadow: 0 2px 8px rgba(2,132,199,0.22);
+          background: color-mix(in srgb, var(--primary-color, #38bdf8) 22%, transparent);
+          border-color: color-mix(in srgb, var(--primary-color, #38bdf8) 52%, transparent);
+          color: var(--primary-text-color, #f8fafc);
         }
         .seg-track {
           display: inline-flex;
           flex-wrap: wrap;
           gap: 3px;
           padding: 3px;
-          border-radius: 10px;
-          background: rgba(7, 11, 18, 0.62);
-          border: 1px solid rgba(148, 163, 184, 0.14);
+          border-radius: 11px;
+          background: var(--gen5w-seg-bg, var(--secondary-background-color, #16191f));
+          border: 1px solid var(--divider-color, rgba(148, 163, 184, 0.14));
         }
         button.danger-sm {
           background: rgba(239,68,68,0.14);
           border-color: rgba(239,68,68,0.42);
-          color: #fca5a5;
+          color: var(--error-color, #fca5a5);
           padding: 3px 8px;
           font-size: 11px;
         }
@@ -916,14 +902,13 @@ class Gen5wGaragePanel extends HTMLElement {
           justify-content: space-between;
           gap: 10px;
           padding: 9px 13px;
-          border-radius: 10px;
+          border-radius: 12px;
           font-size: 12.5px;
           margin-bottom: 14px;
-          backdrop-filter: blur(10px);
         }
-        .toast.ok { background: rgba(34,197,94,0.13); border: 1px solid rgba(74,222,128,0.38); color: #bbf7d0; }
-        .toast.info { background: rgba(56,189,248,0.12); border: 1px solid rgba(56,189,248,0.35); color: #bae6fd; }
-        .toast.err { background: rgba(239,68,68,0.15); border: 1px solid rgba(248,113,113,0.45); color: #fecaca; }
+        .toast.ok { background: rgba(34,197,94,0.13); border: 1px solid rgba(74,222,128,0.38); color: var(--success-color, #bbf7d0); }
+        .toast.info { background: color-mix(in srgb, var(--primary-color, #38bdf8) 14%, transparent); border: 1px solid color-mix(in srgb, var(--primary-color, #38bdf8) 38%, transparent); color: var(--primary-text-color, #bae6fd); }
+        .toast.err { background: rgba(239,68,68,0.15); border: 1px solid rgba(248,113,113,0.45); color: var(--error-color, #fecaca); }
         .toast-close {
           background: transparent;
           border: none;
@@ -938,7 +923,7 @@ class Gen5wGaragePanel extends HTMLElement {
           align-items: center;
           gap: 6px;
           font-size: 12.5px;
-          color: #cbd5e1;
+          color: var(--primary-text-color, #cbd5e1);
           cursor: pointer;
           user-select: none;
         }
@@ -949,10 +934,10 @@ class Gen5wGaragePanel extends HTMLElement {
           font-size: 12.5px;
           line-height: 1.48;
         }
-        .gh-banner.ok { background: rgba(34,197,94,0.12); border: 1px solid rgba(74,222,128,0.38); color: #bbf7d0; }
-        .gh-banner.err { background: rgba(239,68,68,0.14); border: 1px solid rgba(248,113,113,0.45); color: #fecaca; }
-        .gh-banner.info { background: rgba(56,189,248,0.12); border: 1px solid rgba(56,189,248,0.35); color: #bae6fd; }
-        .gh-banner a { color: #38bdf8; font-weight: 600; text-decoration: underline; }
+        .gh-banner.ok { background: rgba(34,197,94,0.12); border: 1px solid rgba(74,222,128,0.38); color: var(--success-color, #bbf7d0); }
+        .gh-banner.err { background: rgba(239,68,68,0.14); border: 1px solid rgba(248,113,113,0.45); color: var(--error-color, #fecaca); }
+        .gh-banner.info { background: color-mix(in srgb, var(--primary-color, #38bdf8) 12%, transparent); border: 1px solid color-mix(in srgb, var(--primary-color, #38bdf8) 35%, transparent); color: var(--primary-text-color, #bae6fd); }
+        .gh-banner a { color: var(--primary-color, #38bdf8); font-weight: 600; text-decoration: underline; }
 
         .split {
           display: grid;
@@ -966,21 +951,20 @@ class Gen5wGaragePanel extends HTMLElement {
         .session-list { max-height: 590px; overflow-y: auto; display: flex; flex-direction: column; gap: 7px; padding-right: 3px; }
         .session-item {
           padding: 10px 12px;
-          border-radius: 10px;
-          border: 1px solid rgba(148,163,184,0.13);
+          border-radius: 12px;
+          border: 1px solid var(--divider-color, rgba(148,163,184,0.13));
           cursor: pointer;
-          background: rgba(8, 13, 22, 0.56);
+          background: var(--gen5w-well-bg, var(--secondary-background-color, #191c22));
           transition: border-color 0.14s ease, background 0.14s ease, transform 0.14s ease;
         }
         .session-item:hover {
-          border-color: rgba(56,189,248,0.42);
-          background: rgba(15, 25, 42, 0.72);
+          border-color: color-mix(in srgb, var(--primary-color, #38bdf8) 55%, transparent);
           transform: translateX(2px);
         }
         .session-item.active {
-          border-color: rgba(56,189,248,0.75);
-          background: linear-gradient(135deg, rgba(2,132,199,0.24), rgba(14,165,233,0.10));
-          box-shadow: inset 3px 0 0 #38bdf8, 0 4px 16px rgba(2, 132, 199, 0.16);
+          border-color: var(--primary-color, #38bdf8);
+          background: color-mix(in srgb, var(--primary-color, #38bdf8) 16%, var(--gen5w-well-bg, var(--secondary-background-color, #191c22)));
+          box-shadow: inset 3px 0 0 var(--primary-color, #38bdf8);
         }
         .kind-tag {
           display: inline-block;
@@ -988,12 +972,12 @@ class Gen5wGaragePanel extends HTMLElement {
           font-weight: 700;
           letter-spacing: 0.05em;
           padding: 2px 6px;
-          border-radius: 5px;
+          border-radius: 6px;
           text-transform: uppercase;
         }
-        .kind-drive { background: rgba(56,189,248,0.16); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.25); }
-        .kind-charge { background: rgba(34,197,94,0.16); color: #4ade80; border: 1px solid rgba(74,222,128,0.25); }
-        .kind-park { background: rgba(148,163,184,0.15); color: #cbd5e1; border: 1px solid rgba(148,163,184,0.2); }
+        .kind-drive { background: color-mix(in srgb, var(--primary-color, #38bdf8) 16%, transparent); color: var(--primary-color, #7dd3fc); border: 1px solid color-mix(in srgb, var(--primary-color, #38bdf8) 28%, transparent); }
+        .kind-charge { background: rgba(34,197,94,0.16); color: var(--success-color, #4ade80); border: 1px solid rgba(74,222,128,0.25); }
+        .kind-park { background: rgba(148,163,184,0.15); color: var(--secondary-text-color, #cbd5e1); border: 1px solid rgba(148,163,184,0.2); }
 
         .meta-chips {
           display: flex;
@@ -1002,19 +986,19 @@ class Gen5wGaragePanel extends HTMLElement {
           margin: 10px 0 14px;
         }
         .meta-chip {
-          background: rgba(7, 11, 18, 0.62);
-          border: 1px solid rgba(148,163,184,0.16);
-          border-radius: 8px;
+          background: var(--gen5w-well-bg, var(--secondary-background-color, #191c22));
+          border: 1px solid var(--divider-color, rgba(148,163,184,0.16));
+          border-radius: 9px;
           padding: 4px 9px;
           font-size: 11.5px;
-          color: #94a3b8;
+          color: var(--secondary-text-color, #94a3b8);
           display: inline-flex;
           align-items: center;
           gap: 5px;
           font-variant-numeric: tabular-nums;
         }
-        .meta-chip b { color: #f1f5f9; font-weight: 650; }
-        .meta-chip.warn { border-color: rgba(248,113,113,0.45); background: rgba(239,68,68,0.12); color: #fca5a5; }
+        .meta-chip b { color: var(--primary-text-color, #f1f5f9); font-weight: 650; }
+        .meta-chip.warn { border-color: rgba(248,113,113,0.45); background: rgba(239,68,68,0.12); color: var(--error-color, #fca5a5); }
 
         .chart-grid {
           display: grid;
@@ -1023,15 +1007,14 @@ class Gen5wGaragePanel extends HTMLElement {
           margin-bottom: 14px;
         }
         .chart-box {
-          background: rgba(6, 10, 17, 0.68);
-          border: 1px solid rgba(148,163,184,0.14);
-          box-shadow: inset 0 1px 0 rgba(255,255,255,0.04);
-          border-radius: 12px;
+          background: var(--gen5w-well-bg, var(--secondary-background-color, #16191f));
+          border: 1px solid var(--divider-color, rgba(148,163,184,0.14));
+          border-radius: 14px;
           padding: 11px 11px 8px;
           position: relative;
           transition: border-color 0.16s ease;
         }
-        .chart-box:hover { border-color: rgba(56,189,248,0.32); }
+        .chart-box:hover { border-color: color-mix(in srgb, var(--primary-color, #38bdf8) 40%, transparent); }
         .chart-head {
           display: flex;
           justify-content: space-between;
@@ -1040,29 +1023,28 @@ class Gen5wGaragePanel extends HTMLElement {
           margin-bottom: 6px;
           min-height: 22px;
         }
-        .chart-title { font-size: 12px; font-weight: 650; color: #e2e8f0; }
-        .chart-sub { font-size: 11px; color: #8ba0bc; font-variant-numeric: tabular-nums; }
+        .chart-title { font-size: 12px; font-weight: 650; color: var(--primary-text-color, #e2e8f0); }
+        .chart-sub { font-size: 11px; color: var(--secondary-text-color, #8ba0bc); font-variant-numeric: tabular-nums; }
         svg.chart { width: 100%; height: 195px; display: block; overflow: visible; cursor: crosshair; }
         .chart-tip {
           position: absolute;
           top: 34px;
           right: 12px;
-          background: rgba(11, 18, 30, 0.92);
-          border: 1px solid rgba(56,189,248,0.52);
-          backdrop-filter: blur(10px);
+          background: var(--card-background-color, #111a29);
+          border: 1px solid var(--primary-color, #38bdf8);
           border-radius: 8px;
           padding: 4px 9px;
           font-size: 11px;
-          color: #f8fafc;
+          color: var(--primary-text-color, #f8fafc);
           pointer-events: none;
           display: none;
           font-variant-numeric: tabular-nums;
-          box-shadow: 0 6px 18px rgba(0,0,0,0.48);
+          box-shadow: 0 6px 18px rgba(0,0,0,0.42);
           z-index: 4;
         }
 
         .drawer {
-          border-top: 1px solid rgba(148,163,184,0.14);
+          border-top: 1px solid var(--divider-color, rgba(148,163,184,0.14));
           padding-top: 12px;
           margin-top: 4px;
         }
@@ -1079,15 +1061,15 @@ class Gen5wGaragePanel extends HTMLElement {
           flex-wrap: wrap;
           gap: 4px;
           padding: 3px;
-          border-radius: 10px;
-          background: rgba(7, 11, 18, 0.62);
-          border: 1px solid rgba(148,163,184,0.14);
+          border-radius: 11px;
+          background: var(--gen5w-seg-bg, var(--secondary-background-color, #16191f));
+          border: 1px solid var(--divider-color, rgba(148,163,184,0.14));
         }
         .tab-btn {
           background: transparent;
           border: 1px solid transparent;
           box-shadow: none;
-          color: #94a3b8;
+          color: var(--secondary-text-color, #94a3b8);
           border-radius: 8px;
           padding: 6px 11px;
           font-size: 12px;
@@ -1095,26 +1077,26 @@ class Gen5wGaragePanel extends HTMLElement {
         }
         .tab-btn:hover:not(:disabled) {
           background: rgba(148, 163, 184, 0.1);
-          color: #e2e8f0;
+          color: var(--primary-text-color, #e2e8f0);
           transform: none;
         }
         .tab-btn.active {
-          background: linear-gradient(135deg, rgba(2,132,199,0.3), rgba(56,189,248,0.16));
-          border-color: rgba(56,189,248,0.5);
-          color: #fff;
+          background: color-mix(in srgb, var(--primary-color, #38bdf8) 22%, transparent);
+          border-color: color-mix(in srgb, var(--primary-color, #38bdf8) 52%, transparent);
+          color: var(--primary-text-color, #fff);
         }
         .badge-cnt {
           background: rgba(148,163,184,0.2);
-          color: #e2e8f0;
+          color: var(--primary-text-color, #e2e8f0);
           border-radius: 999px;
           padding: 1px 6px;
           font-size: 10.5px;
         }
-        .badge-cnt.err { background: rgba(239,68,68,0.28); color: #fecaca; }
+        .badge-cnt.err { background: rgba(239,68,68,0.28); color: var(--error-color, #fecaca); }
         .queued-box {
           background: rgba(245,158,11,0.1);
           border: 1px solid rgba(251,191,36,0.35);
-          border-radius: 9px;
+          border-radius: 10px;
           padding: 8px 11px;
           margin-bottom: 8px;
         }
@@ -1140,17 +1122,17 @@ class Gen5wGaragePanel extends HTMLElement {
           align-items: center;
           gap: 8px;
           padding: 7px 10px;
-          border-radius: 8px;
-          background: rgba(7, 11, 18, 0.62);
-          border: 1px solid rgba(148,163,184,0.11);
+          border-radius: 9px;
+          background: var(--gen5w-well-bg, var(--secondary-background-color, #191c22));
+          border: 1px solid var(--divider-color, rgba(148,163,184,0.11));
           font-size: 12px;
-          transition: border-color 0.14s ease, background 0.14s ease;
+          transition: border-color 0.14s ease;
         }
-        .act-row:hover { border-color: rgba(148,163,184,0.24); background: rgba(12, 19, 31, 0.78); }
+        .act-row:hover { border-color: color-mix(in srgb, var(--primary-color, #38bdf8) 38%, transparent); }
         @media (max-width: 720px) {
           .act-row { grid-template-columns: 1fr auto; }
         }
-        .act-ts { color: #64748b; font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+        .act-ts { color: var(--secondary-text-color, #64748b); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
         .src-chip {
           font-size: 10.5px;
           font-weight: 700;
@@ -1158,7 +1140,7 @@ class Gen5wGaragePanel extends HTMLElement {
           border-radius: 5px;
           text-align: center;
           background: rgba(148,163,184,0.14);
-          color: #cbd5e1;
+          color: var(--primary-text-color, #cbd5e1);
         }
         .src-Sidebar { background: rgba(56,189,248,0.16); color: #7dd3fc; }
         .src-HA { background: rgba(99,102,241,0.2); color: #a5b4fc; }
@@ -1172,47 +1154,47 @@ class Gen5wGaragePanel extends HTMLElement {
           border-radius: 999px;
           white-space: nowrap;
         }
-        .st-ok { background: rgba(34,197,94,0.16); color: #4ade80; }
-        .st-sent { background: rgba(56,189,248,0.16); color: #38bdf8; }
-        .st-queued { background: rgba(245,158,11,0.18); color: #fbbf24; }
-        .st-error { background: rgba(239,68,68,0.18); color: #f87171; }
-        .st-cancelled { background: rgba(148,163,184,0.16); color: #94a3b8; }
-        .st-info { background: rgba(148,163,184,0.13); color: #cbd5e1; }
+        .st-ok { background: rgba(34,197,94,0.16); color: var(--success-color, #4ade80); }
+        .st-sent { background: rgba(56,189,248,0.16); color: var(--primary-color, #38bdf8); }
+        .st-queued { background: rgba(245,158,11,0.18); color: var(--warning-color, #fbbf24); }
+        .st-error { background: rgba(239,68,68,0.18); color: var(--error-color, #f87171); }
+        .st-cancelled { background: rgba(148,163,184,0.16); color: var(--secondary-text-color, #94a3b8); }
+        .st-info { background: rgba(148,163,184,0.13); color: var(--secondary-text-color, #cbd5e1); }
         .empty-note {
-          background: rgba(7, 11, 18, 0.56);
-          border: 1px dashed rgba(148,163,184,0.22);
+          background: var(--gen5w-well-bg, var(--secondary-background-color, #191c22));
+          border: 1px dashed var(--divider-color, rgba(148,163,184,0.22));
           border-radius: 10px;
           padding: 13px 15px;
           font-size: 12.5px;
-          color: #94a3b8;
+          color: var(--secondary-text-color, #94a3b8);
           line-height: 1.5;
         }
         pre.logbox {
-          background: rgba(6, 9, 15, 0.85);
-          color: #cbd5e1;
+          background: var(--gen5w-log-bg, var(--secondary-background-color, #111318));
+          color: var(--primary-text-color, #cbd5e1);
           padding: 12px;
-          border-radius: 9px;
+          border-radius: 10px;
           font-size: 11.5px;
           max-height: 240px;
           overflow: auto;
           white-space: pre-wrap;
           word-break: break-word;
           margin: 8px 0 0;
-          border: 1px solid rgba(148,163,184,0.14);
+          border: 1px solid var(--divider-color, rgba(148,163,184,0.14));
         }
         input[type="text"] {
-          background: rgba(7, 11, 18, 0.78);
-          color: #f1f5f9;
-          border: 1px solid rgba(148,163,184,0.26);
-          border-radius: 8px;
+          background: var(--input-fill-color, rgba(7, 11, 18, 0.78));
+          color: var(--input-ink-color, var(--primary-text-color, #f1f5f9));
+          border: 1px solid var(--input-outlined-idle-border-color, rgba(148,163,184,0.26));
+          border-radius: var(--control-border-radius, 9px);
           padding: 7px 10px;
           font-size: 12.5px;
           outline: none;
           transition: border-color 0.15s ease, box-shadow 0.15s ease;
         }
         input[type="text"]:focus, select:focus {
-          border-color: rgba(56,189,248,0.65);
-          box-shadow: 0 0 0 2px rgba(56,189,248,0.16);
+          border-color: var(--primary-color, #38bdf8);
+          box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary-color, #38bdf8) 18%, transparent);
         }
         @media (prefers-reduced-motion: reduce) {
           *, *::before, *::after { animation: none !important; transition: none !important; }
@@ -1881,7 +1863,7 @@ class Gen5wGaragePanel extends HTMLElement {
               ${queued
                 .map(
                   (q) => `<div class="queued-row">
-                    <span><b>${this._esc(q.command)}</b> ${q.params && Object.keys(q.params).length ? `<span style="color:#cbd5e1;">${this._esc(JSON.stringify(q.params))}</span>` : ""} <span style="color:#94a3b8;">• queued ${this._esc(this._fmtTimeShort((q.queued_at || 0) * 1000))}</span></span>
+                    <span><b>${this._esc(q.command)}</b> ${q.params && Object.keys(q.params).length ? `<span style="color:var(--secondary-text-color,#cbd5e1);">${this._esc(JSON.stringify(q.params))}</span>` : ""} <span style="color:var(--secondary-text-color,#94a3b8);">• queued ${this._esc(this._fmtTimeShort((q.queued_at || 0) * 1000))}</span></span>
                     <button class="danger-sm" data-cancel-qid="${this._esc(q.id)}">Cancel</button>
                   </div>`
                 )
@@ -1924,7 +1906,7 @@ class Gen5wGaragePanel extends HTMLElement {
                       <span class="act-ts" title="${this._esc(new Date(item.ts || 0).toLocaleString())}">${this._esc(this._fmtTimeShort(item.ts))}</span>
                       <span class="src-chip src-${this._esc(item.source || "HA")}">${this._esc(item.source || "HA")}</span>
                       <div style="min-width:0;">
-                        <span style="font-weight:600;color:#f1f5f9;">${this._esc(item.summary || item.action)}</span>
+                        <span style="font-weight:600;color:var(--primary-text-color,#f1f5f9);">${this._esc(item.summary || item.action)}</span>
                         ${item.detail ? `<span style="color:#94a3b8;margin-left:6px;font-size:11.5px;">— ${this._esc(item.detail)}</span>` : ""}
                       </div>
                       <span class="st-pill st-${this._esc(st)}">${this._esc(stLabel)}</span>
