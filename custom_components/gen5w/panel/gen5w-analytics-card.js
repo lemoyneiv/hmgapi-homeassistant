@@ -199,55 +199,158 @@ class Gen5wAnalyticsCard extends HTMLElement {
       <style>
         :host {
           display: block;
+          padding: 14px 16px 36px;
+          min-height: calc(100vh - 56px);
+          background:
+            radial-gradient(900px 420px at 8% -5%, rgba(14, 165, 233, 0.12), transparent 60%),
+            radial-gradient(760px 380px at 92% 0%, rgba(168, 85, 247, 0.09), transparent 58%),
+            var(--primary-background-color, #070b12);
           color: var(--primary-text-color, #eef2f6);
           font-family: var(--paper-font-body1_-_font-family, system-ui, -apple-system, Segoe UI, Roboto, sans-serif);
+          box-sizing: border-box;
+          -webkit-font-smoothing: antialiased;
         }
-        .wrap { display: flex; flex-direction: column; gap: 16px; }
+        * { box-sizing: border-box; }
+        ::-webkit-scrollbar { width: 7px; height: 7px; }
+        ::-webkit-scrollbar-track { background: rgba(7, 11, 18, 0.35); border-radius: 999px; }
+        ::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.28); border-radius: 999px; }
+        ::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.48); }
+
+        .wrap { display: flex; flex-direction: column; gap: 16px; max-width: 1680px; margin: 0 auto; }
         .topbar {
           display: flex;
           flex-wrap: wrap;
           align-items: center;
           justify-content: space-between;
-          gap: 10px;
-          background: var(--ha-card-background, var(--card-background-color, #131c27));
-          border: 1px solid rgba(148,163,184,0.16);
-          border-radius: 12px;
-          padding: 14px 16px;
+          gap: 12px;
+          background: linear-gradient(155deg, rgba(22, 33, 52, 0.78), rgba(12, 19, 31, 0.88));
+          border: 1px solid rgba(148,163,184,0.18);
+          box-shadow: inset 0 1px 0 rgba(255,255,255,0.07), 0 12px 30px rgba(2, 6, 23, 0.42);
+          backdrop-filter: blur(14px) saturate(135%);
+          border-radius: 16px;
+          padding: 15px 18px;
         }
-        .title-h { font-size: 18px; font-weight: 700; margin: 0; }
-        .sub { font-size: 12px; color: var(--secondary-text-color, #94a3b8); margin-top: 2px; }
-        .ctrl-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+        .title-h {
+          font-size: 20px;
+          font-weight: 750;
+          letter-spacing: -0.02em;
+          margin: 0;
+          background: linear-gradient(90deg, #f8fafc 0%, #bae6fd 100%);
+          -webkit-background-clip: text;
+          -webkit-text-fill-color: transparent;
+        }
+        .sub { font-size: 12px; color: var(--secondary-text-color, #94a3b8); margin-top: 3px; font-variant-numeric: tabular-nums; }
+        .ctrl-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+        .seg-track {
+          display: inline-flex;
+          flex-wrap: wrap;
+          gap: 3px;
+          padding: 3px;
+          border-radius: 10px;
+          background: rgba(7, 11, 18, 0.65);
+          border: 1px solid rgba(148, 163, 184, 0.14);
+        }
         .pill-btn {
-          background: rgba(15,23,42,0.55);
+          background: linear-gradient(180deg, rgba(30, 44, 65, 0.85), rgba(20, 30, 46, 0.9));
           color: #cbd5e1;
-          border: 1px solid rgba(148,163,184,0.28);
-          border-radius: 8px;
-          padding: 6px 11px;
+          border: 1px solid rgba(148,163,184,0.24);
+          box-shadow: inset 0 1px 0 rgba(255,255,255,0.06);
+          border-radius: 9px;
+          padding: 6px 12px;
           font-size: 12px;
           font-weight: 600;
           cursor: pointer;
+          transition: border-color 0.15s ease, background 0.15s ease, transform 0.12s ease, color 0.15s ease;
+        }
+        .pill-btn:hover {
+          border-color: rgba(56,189,248,0.55);
+          color: #fff;
+          transform: translateY(-1px);
+        }
+        .seg-track .pill-btn {
+          background: transparent;
+          border-color: transparent;
+          box-shadow: none;
+          padding: 5px 10px;
+          border-radius: 7px;
+        }
+        .seg-track .pill-btn:hover {
+          background: rgba(148, 163, 184, 0.12);
+          border-color: transparent;
+          transform: none;
         }
         .pill-btn.active {
-          background: rgba(2,132,199,0.28);
-          border-color: #38bdf8;
+          background: linear-gradient(135deg, rgba(2,132,199,0.38), rgba(56,189,248,0.22));
+          border-color: rgba(56,189,248,0.62);
           color: #fff;
+          box-shadow: 0 2px 10px rgba(2, 132, 199, 0.25);
         }
-        .pill-btn:hover { filter: brightness(1.14); }
+        .pill-btn.primary {
+          background: linear-gradient(135deg, #0284c7, #0ea5e9);
+          border-color: rgba(125, 211, 252, 0.65);
+          color: #fff;
+          box-shadow: inset 0 1px 0 rgba(255,255,255,0.2), 0 4px 14px rgba(2, 132, 199, 0.3);
+        }
+
         .kpi-grid {
           display: grid;
-          grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+          grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
           gap: 12px;
         }
         .card {
-          background: var(--ha-card-background, var(--card-background-color, #131c27));
+          background: linear-gradient(160deg, rgba(21, 32, 49, 0.78), rgba(12, 18, 30, 0.88));
           border: 1px solid rgba(148,163,184,0.16);
-          border-radius: 12px;
-          padding: 14px 16px;
+          box-shadow: inset 0 1px 0 rgba(255,255,255,0.06), 0 10px 28px rgba(2, 6, 23, 0.36);
+          backdrop-filter: blur(14px) saturate(130%);
+          border-radius: 14px;
+          padding: 15px 17px;
           min-width: 0;
+          position: relative;
         }
-        .kpi-label { font-size: 12px; color: var(--secondary-text-color, #94a3b8); }
-        .kpi-val { font-size: 22px; font-weight: 700; margin-top: 4px; letter-spacing: -0.01em; }
-        .kpi-sub { font-size: 12px; color: var(--secondary-text-color, #94a3b8); margin-top: 3px; }
+        .kpi-card {
+          overflow: hidden;
+          padding: 14px 16px 13px;
+          transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.18s ease, box-shadow 0.18s ease;
+        }
+        .kpi-card::before {
+          content: "";
+          position: absolute;
+          top: 0;
+          left: 0;
+          right: 0;
+          height: 2px;
+          background: var(--kpi-accent, linear-gradient(90deg, #38bdf8, rgba(56,189,248,0.12)));
+          opacity: 0.9;
+        }
+        .kpi-card:hover {
+          transform: translateY(-2px);
+          border-color: rgba(148,163,184,0.32);
+          box-shadow: inset 0 1px 0 rgba(255,255,255,0.09), 0 14px 32px rgba(2, 6, 23, 0.48);
+        }
+        .kpi-label {
+          font-size: 10.5px;
+          font-weight: 650;
+          text-transform: uppercase;
+          letter-spacing: 0.06em;
+          color: #8ba0bc;
+        }
+        .kpi-val {
+          font-size: 24px;
+          font-weight: 750;
+          margin-top: 5px;
+          letter-spacing: -0.02em;
+          font-variant-numeric: tabular-nums;
+        }
+        .kpi-sub { font-size: 12px; color: #94a3b8; margin-top: 4px; font-variant-numeric: tabular-nums; }
+        .kpi-bar {
+          margin-top: 8px;
+          height: 4px;
+          border-radius: 999px;
+          background: rgba(148, 163, 184, 0.14);
+          overflow: hidden;
+        }
+        .kpi-bar > span { display: block; height: 100%; border-radius: 999px; }
+
         .warn { color: #fbbf24; }
         .danger { color: #f87171; }
         .good { color: #4ade80; }
@@ -267,56 +370,115 @@ class Gen5wAnalyticsCard extends HTMLElement {
           gap: 8px;
           margin-bottom: 10px;
         }
-        .card-title { font-size: 15px; font-weight: 700; }
-        .legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 11px; color: #94a3b8; }
+        .card-title { font-size: 14.5px; font-weight: 700; letter-spacing: -0.01em; color: #f1f5f9; }
+        .legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 11px; color: #8ba0bc; font-variant-numeric: tabular-nums; }
         .lg-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; vertical-align: middle; }
+        .chart-well {
+          position: relative;
+          background: rgba(6, 10, 17, 0.66);
+          border: 1px solid rgba(148,163,184,0.13);
+          box-shadow: inset 0 1px 0 rgba(255,255,255,0.04);
+          border-radius: 11px;
+          padding: 6px 6px 4px;
+          transition: border-color 0.16s ease;
+        }
+        .chart-well:hover { border-color: rgba(56,189,248,0.3); }
         svg.chart {
           width: 100%;
-          height: 220px;
-          background: rgba(9,13,19,0.55);
-          border-radius: 8px;
+          height: 215px;
           display: block;
         }
-        .tbl-wrap { overflow-x: auto; max-height: 380px; overflow-y: auto; }
-        table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+        svg.chart [data-tip] { cursor: pointer; transition: opacity 0.12s ease; }
+        svg.chart [data-tip]:hover { opacity: 1 !important; filter: brightness(1.2); }
+        .chart-tip {
+          position: absolute;
+          top: 8px;
+          right: 10px;
+          background: rgba(11, 18, 30, 0.94);
+          border: 1px solid rgba(56,189,248,0.52);
+          backdrop-filter: blur(10px);
+          border-radius: 8px;
+          padding: 4px 9px;
+          font-size: 11px;
+          color: #f8fafc;
+          pointer-events: none;
+          display: none;
+          font-variant-numeric: tabular-nums;
+          box-shadow: 0 6px 18px rgba(0,0,0,0.48);
+          z-index: 5;
+          max-width: calc(100% - 24px);
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }
+
+        .tbl-wrap {
+          overflow-x: auto;
+          max-height: 390px;
+          overflow-y: auto;
+          border-radius: 10px;
+          border: 1px solid rgba(148,163,184,0.12);
+          background: rgba(6, 10, 17, 0.45);
+        }
+        table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
         th {
           text-align: left;
-          padding: 8px 8px;
-          color: #94a3b8;
-          font-weight: 600;
-          border-bottom: 1px solid rgba(148,163,184,0.2);
+          padding: 9px 10px;
+          color: #8ba0bc;
+          font-size: 10.5px;
+          font-weight: 700;
+          text-transform: uppercase;
+          letter-spacing: 0.05em;
+          border-bottom: 1px solid rgba(148,163,184,0.18);
           position: sticky;
           top: 0;
-          background: var(--ha-card-background, var(--card-background-color, #131c27));
+          background: rgba(14, 22, 35, 0.92);
+          backdrop-filter: blur(10px);
           white-space: nowrap;
+          z-index: 2;
         }
         td {
-          padding: 8px 8px;
-          border-bottom: 1px solid rgba(148,163,184,0.1);
+          padding: 8.5px 10px;
+          border-bottom: 1px solid rgba(148,163,184,0.08);
           white-space: nowrap;
         }
-        tr.clickable { cursor: pointer; }
-        tr.clickable:hover td { background: rgba(56,189,248,0.1); }
+        th.num, td.num { text-align: right; }
+        tr.clickable { cursor: pointer; transition: background 0.12s ease; }
+        tr.clickable:hover td { background: rgba(56,189,248,0.11); }
+        .row-arrow {
+          display: inline-block;
+          margin-left: 6px;
+          color: #38bdf8;
+          opacity: 0;
+          transform: translateX(-3px);
+          transition: opacity 0.14s ease, transform 0.14s ease;
+        }
+        tr.clickable:hover .row-arrow { opacity: 1; transform: translateX(0); }
+
         .badge {
           display: inline-block;
-          padding: 1px 6px;
+          padding: 1.5px 6px;
           border-radius: 999px;
-          font-size: 10.5px;
-          font-weight: 600;
+          font-size: 10px;
+          font-weight: 700;
           background: rgba(56,189,248,0.16);
           color: #7dd3fc;
-          margin-left: 4px;
+          border: 1px solid rgba(56,189,248,0.24);
+          margin-left: 5px;
         }
-        .badge.hwy { background: rgba(56,189,248,0.16); color: #7dd3fc; }
-        .badge.city { background: rgba(74,222,128,0.16); color: #86efac; }
-        .chk { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: #cbd5e1; cursor: pointer; }
+        .badge.hwy { background: rgba(56,189,248,0.16); color: #7dd3fc; border-color: rgba(56,189,248,0.28); }
+        .badge.city { background: rgba(74,222,128,0.16); color: #86efac; border-color: rgba(74,222,128,0.28); }
+        .chk { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: #cbd5e1; cursor: pointer; user-select: none; }
         .err {
           background: rgba(239,68,68,0.15);
-          border: 1px solid rgba(239,68,68,0.4);
+          border: 1px solid rgba(248,113,113,0.45);
           color: #fecaca;
-          padding: 10px 14px;
-          border-radius: 10px;
+          padding: 12px 15px;
+          border-radius: 12px;
           font-size: 13px;
+        }
+        @media (prefers-reduced-motion: reduce) {
+          *, *::before, *::after { animation: none !important; transition: none !important; }
         }
       </style>
       <div id="root" class="wrap"><div class="card">Loading EV Analytics...</div></div>
@@ -402,31 +564,31 @@ class Gen5wAnalyticsCard extends HTMLElement {
           </div>
         </div>
         <div class="ctrl-row">
-          ${vehSwitcher}
-          ${rangePills}
+          ${vehSwitcher ? `<div class="seg-track">${vehSwitcher}</div>` : ""}
+          <div class="seg-track">${rangePills}</div>
           <button class="pill-btn" id="btn-units">${this._esc(unitLabel)}</button>
           <button class="pill-btn" id="btn-refresh">Refresh</button>
-          <button class="pill-btn" id="btn-garage">Garage Panel</button>
+          <button class="pill-btn primary" id="btn-garage">Garage Panel →</button>
         </div>
       </div>
 
       <div class="kpi-grid">
-        <div class="card">
+        <div class="card kpi-card" style="--kpi-accent:linear-gradient(90deg,#38bdf8,rgba(56,189,248,0.12));">
           <div class="kpi-label">Distance & Stitched Trips</div>
           <div class="kpi-val">${this._fmtDist(k.total_distance_km, 1)}</div>
           <div class="kpi-sub">${k.trip_count || 0} trips (${this._range.toUpperCase()})</div>
         </div>
-        <div class="card">
+        <div class="card kpi-card" style="--kpi-accent:linear-gradient(90deg,#22c55e,rgba(34,197,94,0.12));">
           <div class="kpi-label">Weighted Avg Efficiency</div>
           <div class="kpi-val good">${this._fmtEff(k.avg_mi_per_kwh)}</div>
           <div class="kpi-sub">${whPerDist}</div>
         </div>
-        <div class="card">
+        <div class="card kpi-card" style="--kpi-accent:linear-gradient(90deg,#0ea5e9,rgba(14,165,233,0.12));">
           <div class="kpi-label">Driving Energy & Est. Cost</div>
           <div class="kpi-val">${k.total_energy_used_kwh != null ? `${Number(k.total_energy_used_kwh).toFixed(1)} kWh` : "—"}</div>
           <div class="kpi-sub">$${Number(k.est_driving_cost_usd || 0).toFixed(2)} • ${costPerDist}</div>
         </div>
-        <div class="card">
+        <div class="card kpi-card" style="--kpi-accent:linear-gradient(90deg,#a855f7,rgba(168,85,247,0.12));">
           <div class="kpi-label">Charging Added (In-Pack)</div>
           <div class="kpi-val">+${Number(k.total_energy_added_kwh || 0).toFixed(1)} kWh</div>
           <div class="kpi-sub">
@@ -434,17 +596,19 @@ class Gen5wAnalyticsCard extends HTMLElement {
             ${k.avg_wall_to_pack_pct != null ? `• ${k.avg_wall_to_pack_pct}% wall→pack` : ""}
           </div>
         </div>
-        <div class="card">
+        <div class="card kpi-card" style="--kpi-accent:linear-gradient(90deg,#14b8a6,rgba(20,184,166,0.12));">
           <div class="kpi-label">HV Battery Health & Pack Temp</div>
           <div class="kpi-val">${k.hv_soh != null ? `${k.hv_soh}% SOH` : "—"}</div>
           <div class="kpi-sub">
-            Now ${k.hv_soc ?? "—"}% • Pack min ${this._fmtTemp(k.pack_temp_min_c, 0)} – ${this._fmtTemp(k.pack_temp_max_c, 0)}
+            Now ${k.hv_soc ?? "—"}% • Pack ${this._fmtTemp(k.pack_temp_min_c, 0)} – ${this._fmtTemp(k.pack_temp_max_c, 0)}
           </div>
+          <div class="kpi-bar"><span style="width:${Math.max(0, Math.min(100, Number(k.hv_soc) || 0))}%;background:linear-gradient(90deg,#0d9488,#2dd4bf);"></span></div>
         </div>
-        <div class="card">
+        <div class="card kpi-card" style="--kpi-accent:linear-gradient(90deg,#f59e0b,rgba(245,158,11,0.12));">
           <div class="kpi-label">12V Auxiliary Battery</div>
           <div class="kpi-val ${s12Class}">${k.current_12v_soc != null ? `${k.current_12v_soc}%` : "—"}</div>
           <div class="kpi-sub">Period low: <b class="${s12Class}">${k.min_12v_soc != null ? `${k.min_12v_soc}%` : "—"}</b> (watch &lt;75%)</div>
+          <div class="kpi-bar"><span style="width:${Math.max(0, Math.min(100, Number(k.current_12v_soc) || 0))}%;background:${k.min_12v_soc != null && k.min_12v_soc < 75 ? "#f87171" : "linear-gradient(90deg,#d97706,#fbbf24)"};"></span></div>
         </div>
       </div>
 
@@ -457,7 +621,10 @@ class Gen5wAnalyticsCard extends HTMLElement {
               <span><span class="lg-dot" style="background:#fbbf24;"></span>Rolling Avg</span>
             </div>
           </div>
-          ${this._renderEfficiencyTrendSvg(d.trips || [])}
+          <div class="chart-well">
+            <div class="chart-tip"></div>
+            ${this._renderEfficiencyTrendSvg(d.trips || [])}
+          </div>
         </div>
 
         <div class="card">
@@ -469,7 +636,10 @@ class Gen5wAnalyticsCard extends HTMLElement {
               <span><span class="lg-dot" style="background:#f59e0b;"></span>Trend</span>
             </div>
           </div>
-          ${this._renderTempScatterSvg(d.temp_scatter || [])}
+          <div class="chart-well">
+            <div class="chart-tip"></div>
+            ${this._renderTempScatterSvg(d.temp_scatter || [])}
+          </div>
         </div>
       </div>
 
@@ -482,7 +652,10 @@ class Gen5wAnalyticsCard extends HTMLElement {
               <span><span class="lg-dot" style="background:#f87171;"></span>75% Watch Line</span>
             </div>
           </div>
-          ${this._render12vTrendSvg(d.health_series || [])}
+          <div class="chart-well">
+            <div class="chart-tip"></div>
+            ${this._render12vTrendSvg(d.health_series || [])}
+          </div>
         </div>
 
         <div class="card">
@@ -493,7 +666,10 @@ class Gen5wAnalyticsCard extends HTMLElement {
               <span><span class="lg-dot" style="background:#94a3b8;"></span>Outside (${isF ? "°F" : "°C"})</span>
             </div>
           </div>
-          ${this._renderTempHealthSvg(d.health_series || [])}
+          <div class="chart-well">
+            <div class="chart-tip"></div>
+            ${this._renderTempHealthSvg(d.health_series || [])}
+          </div>
         </div>
       </div>
 
@@ -507,7 +683,10 @@ class Gen5wAnalyticsCard extends HTMLElement {
               <span>Total: ${dailyTotalKwh.toFixed(1)} kWh (~$${dailyTotalCost.toFixed(2)})</span>
             </div>
           </div>
-          ${this._renderDailyChargingSvg(d.daily_charging || [])}
+          <div class="chart-well">
+            <div class="chart-tip"></div>
+            ${this._renderDailyChargingSvg(d.daily_charging || [])}
+          </div>
         </div>
 
         <div class="card">
@@ -568,6 +747,22 @@ class Gen5wAnalyticsCard extends HTMLElement {
     root.querySelectorAll("tr[data-sid]").forEach((tr) => {
       tr.onclick = () => this._openInGarage(tr.dataset.sid);
     });
+    root.querySelectorAll(".chart-well").forEach((well) => {
+      const tip = well.querySelector(".chart-tip");
+      if (!tip) return;
+      well.onmousemove = (ev) => {
+        const target = ev.target && ev.target.closest ? ev.target.closest("[data-tip]") : null;
+        if (target && target.dataset.tip) {
+          tip.textContent = target.dataset.tip;
+          tip.style.display = "block";
+        } else {
+          tip.style.display = "none";
+        }
+      };
+      well.onmouseleave = () => {
+        tip.style.display = "none";
+      };
+    });
   }
 
   _renderEfficiencyTrendSvg(tripsDesc) {
@@ -608,7 +803,7 @@ class Gen5wAnalyticsCard extends HTMLElement {
         const y = yFor(v);
         const bh = Math.max(2, padT + h - y);
         const tip = `${this._fmtDateTime(p.started_ms)} • ${v.toFixed(2)} ${unit} • ${this._fmtDist(p.distance_km, 1)} • Out ${this._fmtTemp(p.avg_outside_temp_c, 0)}`;
-        return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="3" fill="#38bdf8" fill-opacity="0.72"><title>${this._esc(tip)}</title></rect>`;
+        return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="3.5" fill="url(#eff-bar-grad)" fill-opacity="0.88" data-tip="${this._esc(tip)}"></rect>`;
       })
       .join("");
 
@@ -628,9 +823,15 @@ class Gen5wAnalyticsCard extends HTMLElement {
 
     return `
       <svg class="chart" viewBox="0 0 520 200">
+        <defs>
+          <linearGradient id="eff-bar-grad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.95" />
+            <stop offset="100%" stop-color="#0284c7" stop-opacity="0.32" />
+          </linearGradient>
+        </defs>
         ${grid}
         ${bars}
-        ${pts.length >= 2 ? `<polyline fill="none" stroke="#fbbf24" stroke-width="2.2" points="${avgPts}" />` : ""}
+        ${pts.length >= 2 ? `<polyline fill="none" stroke="#fbbf24" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" points="${avgPts}" />` : ""}
         <text x="${padL}" y="194" fill="#94a3b8" font-size="10">${firstLbl}</text>
         <text x="${520 - padR}" y="194" fill="#94a3b8" font-size="10" text-anchor="end">${lastLbl}</text>
       </svg>`;
@@ -698,7 +899,7 @@ class Gen5wAnalyticsCard extends HTMLElement {
         const r = Math.max(4, Math.min(8, 3.2 + Math.sqrt(Number(p.distance_mi) || 1) * 0.8)).toFixed(1);
         const col = p.speed_class === "highway" ? "#38bdf8" : "#4ade80";
         const tip = `${this._fmtDateTime(p.t)} • ${xs[i].toFixed(0)}${tUnit} • ${ys[i].toFixed(2)} ${eUnit} • ${Number(p.distance_mi).toFixed(1)} mi (max ${p.max_speed_mph} mph)`;
-        return `<circle cx="${cx}" cy="${cy}" r="${r}" fill="${col}" fill-opacity="0.78" stroke="#0b1017" stroke-width="1"><title>${this._esc(tip)}</title></circle>`;
+        return `<circle cx="${cx}" cy="${cy}" r="${r}" fill="${col}" fill-opacity="0.84" stroke="#070b12" stroke-width="1.2" data-tip="${this._esc(tip)}"></circle>`;
       })
       .join("");
 
@@ -729,11 +930,12 @@ class Gen5wAnalyticsCard extends HTMLElement {
 
     const watchY = yFor(75).toFixed(1);
     const poly = vals.map((v, i) => `${xFor(i).toFixed(1)},${yFor(v).toFixed(1)}`).join(" ");
+    const area = `${padL},${(padT + h).toFixed(1)} ${poly} ${(padL + w).toFixed(1)},${(padT + h).toFixed(1)}`;
     const dots = pts
       .map((p, i) => {
         const col = vals[i] < 75 ? "#f87171" : vals[i] < 82 ? "#fbbf24" : "#4ade80";
         const tip = `${this._fmtDateTime(p.t)} (${p.kind}) • Min 12V: ${vals[i]}%`;
-        return `<circle cx="${xFor(i).toFixed(1)}" cy="${yFor(vals[i]).toFixed(1)}" r="3.2" fill="${col}"><title>${this._esc(tip)}</title></circle>`;
+        return `<circle cx="${xFor(i).toFixed(1)}" cy="${yFor(vals[i]).toFixed(1)}" r="3.6" fill="${col}" stroke="#070b12" stroke-width="1.1" data-tip="${this._esc(tip)}"></circle>`;
       })
       .join("");
 
@@ -742,13 +944,20 @@ class Gen5wAnalyticsCard extends HTMLElement {
 
     return `
       <svg class="chart" viewBox="0 0 520 200">
+        <defs>
+          <linearGradient id="v12-grad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.22" />
+            <stop offset="100%" stop-color="#f59e0b" stop-opacity="0.01" />
+          </linearGradient>
+        </defs>
         <line x1="${padL}" y1="${yFor(100).toFixed(1)}" x2="${520 - padR}" y2="${yFor(100).toFixed(1)}" stroke="rgba(148,163,184,0.14)" />
         <line x1="${padL}" y1="${yFor(85).toFixed(1)}" x2="${520 - padR}" y2="${yFor(85).toFixed(1)}" stroke="rgba(148,163,184,0.14)" />
-        <line x1="${padL}" y1="${watchY}" x2="${520 - padR}" y2="${watchY}" stroke="#f87171" stroke-width="1.2" stroke-dasharray="4 3" />
+        <line x1="${padL}" y1="${watchY}" x2="${520 - padR}" y2="${watchY}" stroke="#f87171" stroke-width="1.3" stroke-dasharray="4 3" />
         <text x="${padL - 5}" y="${yFor(100) + 4}" fill="#94a3b8" font-size="10" text-anchor="end">100%</text>
         <text x="${padL - 5}" y="${yFor(85) + 4}" fill="#94a3b8" font-size="10" text-anchor="end">85%</text>
         <text x="${padL - 5}" y="${Number(watchY) + 4}" fill="#f87171" font-size="10" text-anchor="end">75%</text>
-        <polyline fill="none" stroke="#f59e0b" stroke-width="2" points="${poly}" />
+        <polygon fill="url(#v12-grad)" points="${area}" />
+        <polyline fill="none" stroke="#f59e0b" stroke-width="2.1" stroke-linejoin="round" points="${poly}" />
         ${dots}
         <text x="${padL}" y="194" fill="#94a3b8" font-size="10">${firstLbl}</text>
         <text x="${520 - padR}" y="194" fill="#94a3b8" font-size="10" text-anchor="end">${lastLbl}</text>
@@ -788,15 +997,39 @@ class Gen5wAnalyticsCard extends HTMLElement {
     const freezeY = yFor(freezeVal).toFixed(1);
     const firstLbl = new Date(pts[0].t).toLocaleDateString(undefined, { month: "numeric", day: "numeric" });
     const lastLbl = new Date(pts[pts.length - 1].t).toLocaleDateString(undefined, { month: "numeric", day: "numeric" });
+    const pkCoords = pts
+      .map((p, i) => (p.pack_temp_min_c != null ? [xFor(i), yFor(this._tempVal(p.pack_temp_min_c)), p] : null))
+      .filter(Boolean);
+    const pkArea =
+      pkCoords.length >= 2
+        ? `${pkCoords[0][0].toFixed(1)},${(padT + h).toFixed(1)} ${pkPoly} ${pkCoords[pkCoords.length - 1][0].toFixed(1)},${(padT + h).toFixed(1)}`
+        : "";
+    const pkDots = pkCoords
+      .map(([cx, cy, p]) => {
+        const outStr = p.outside_temp_c != null ? ` • Out ${this._fmtTemp(p.outside_temp_c, 0)}` : "";
+        const tip = `${this._fmtDateTime(p.t)} • Pack ${this._fmtTemp(p.pack_temp_min_c, 1)}${outStr}`;
+        return `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="3.4" fill="#38bdf8" fill-opacity="0.8" stroke="#070b12" stroke-width="1" data-tip="${this._esc(tip)}"></circle>`;
+      })
+      .join("");
 
     return `
       <svg class="chart" viewBox="0 0 520 200">
-        <line x1="${padL}" y1="${freezeY}" x2="${520 - padR}" y2="${freezeY}" stroke="rgba(148,163,184,0.35)" stroke-dasharray="4 3" />
+        <defs>
+          <linearGradient id="pack-grad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.22" />
+            <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.01" />
+          </linearGradient>
+        </defs>
+        <line x1="${padL}" y1="${yFor(maxY).toFixed(1)}" x2="${520 - padR}" y2="${yFor(maxY).toFixed(1)}" stroke="rgba(148,163,184,0.12)" />
+        <line x1="${padL}" y1="${freezeY}" x2="${520 - padR}" y2="${freezeY}" stroke="rgba(148,163,184,0.38)" stroke-dasharray="4 3" />
+        <line x1="${padL}" y1="${yFor(minY).toFixed(1)}" x2="${520 - padR}" y2="${yFor(minY).toFixed(1)}" stroke="rgba(148,163,184,0.12)" />
         <text x="${padL - 5}" y="${yFor(maxY) + 4}" fill="#94a3b8" font-size="10" text-anchor="end">${maxY.toFixed(0)}${tUnit}</text>
-        <text x="${padL - 5}" y="${Number(freezeY) + 4}" fill="#94a3b8" font-size="10" text-anchor="end">${freezeVal}${tUnit}</text>
+        <text x="${padL - 5}" y="${Number(freezeY) + 4}" fill="#cbd5e1" font-size="10" text-anchor="end">${freezeVal}${tUnit}</text>
         <text x="${padL - 5}" y="${yFor(minY) + 4}" fill="#94a3b8" font-size="10" text-anchor="end">${minY.toFixed(0)}${tUnit}</text>
+        ${pkArea ? `<polygon fill="url(#pack-grad)" points="${pkArea}" />` : ""}
         ${outPoly ? `<polyline fill="none" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="4 3" points="${outPoly}" />` : ""}
-        ${pkPoly ? `<polyline fill="none" stroke="#38bdf8" stroke-width="2.2" points="${pkPoly}" />` : ""}
+        ${pkPoly ? `<polyline fill="none" stroke="#38bdf8" stroke-width="2.2" stroke-linejoin="round" points="${pkPoly}" />` : ""}
+        ${pkDots}
         <text x="${padL}" y="194" fill="#94a3b8" font-size="10">${firstLbl}</text>
         <text x="${520 - padR}" y="194" fill="#94a3b8" font-size="10" text-anchor="end">${lastLbl}</text>
       </svg>`;
@@ -826,8 +1059,8 @@ class Gen5wAnalyticsCard extends HTMLElement {
         const tip = `${d.date} • Black: ${p.toFixed(1)} kWh • White: ${s.toFixed(1)} kWh • Est. $${Number(d.est_cost_usd || 0).toFixed(2)} (@ ${d.avg_rate_cents}¢/kWh)`;
         const showLbl = days.length <= 10 || i === 0 || i === days.length - 1 || i % Math.ceil(days.length / 6) === 0;
         return `
-          ${hP > 0 ? `<rect x="${x.toFixed(1)}" y="${yP.toFixed(1)}" width="${barW.toFixed(1)}" height="${hP.toFixed(1)}" rx="2" fill="#38bdf8"><title>${this._esc(tip)}</title></rect>` : ""}
-          ${hS > 0 ? `<rect x="${x.toFixed(1)}" y="${yS.toFixed(1)}" width="${barW.toFixed(1)}" height="${hS.toFixed(1)}" rx="2" fill="#a855f7"><title>${this._esc(tip)}</title></rect>` : ""}
+          ${hP > 0 ? `<rect x="${x.toFixed(1)}" y="${yP.toFixed(1)}" width="${barW.toFixed(1)}" height="${hP.toFixed(1)}" rx="2.5" fill="url(#chg-black-grad)" data-tip="${this._esc(tip)}"></rect>` : ""}
+          ${hS > 0 ? `<rect x="${x.toFixed(1)}" y="${yS.toFixed(1)}" width="${barW.toFixed(1)}" height="${hS.toFixed(1)}" rx="2.5" fill="url(#chg-white-grad)" data-tip="${this._esc(tip)}"></rect>` : ""}
           ${showLbl ? `<text x="${(x + barW / 2).toFixed(1)}" y="194" fill="#94a3b8" font-size="9.5" text-anchor="middle">${d.label}</text>` : ""}
         `;
       })
@@ -835,7 +1068,19 @@ class Gen5wAnalyticsCard extends HTMLElement {
 
     return `
       <svg class="chart" viewBox="0 0 520 200">
+        <defs>
+          <linearGradient id="chg-black-grad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.95" />
+            <stop offset="100%" stop-color="#0284c7" stop-opacity="0.45" />
+          </linearGradient>
+          <linearGradient id="chg-white-grad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#c084fc" stop-opacity="0.95" />
+            <stop offset="100%" stop-color="#7e22ce" stop-opacity="0.5" />
+          </linearGradient>
+        </defs>
+        <line x1="${padL}" y1="${yFor(maxV * 0.95).toFixed(1)}" x2="${520 - padR}" y2="${yFor(maxV * 0.95).toFixed(1)}" stroke="rgba(148,163,184,0.12)" />
         <line x1="${padL}" y1="${yFor(maxV * 0.5).toFixed(1)}" x2="${520 - padR}" y2="${yFor(maxV * 0.5).toFixed(1)}" stroke="rgba(148,163,184,0.14)" />
+        <line x1="${padL}" y1="${(padT + h).toFixed(1)}" x2="${520 - padR}" y2="${(padT + h).toFixed(1)}" stroke="rgba(148,163,184,0.16)" />
         <text x="${padL - 5}" y="${yFor(maxV * 0.95) + 4}" fill="#94a3b8" font-size="10" text-anchor="end">${(maxV * 0.95).toFixed(0)}</text>
         <text x="${padL - 5}" y="${yFor(maxV * 0.5) + 4}" fill="#94a3b8" font-size="10" text-anchor="end">${(maxV * 0.5).toFixed(0)}</text>
         <text x="${padL - 5}" y="${padT + h + 4}" fill="#94a3b8" font-size="10" text-anchor="end">0</text>
@@ -853,12 +1098,12 @@ class Gen5wAnalyticsCard extends HTMLElement {
           <tr>
             <th>Started</th>
             <th>SoC</th>
-            <th>Pack +kWh</th>
-            <th>Wall kWh</th>
-            <th>Eff %</th>
-            <th>Peak</th>
-            <th>Rate</th>
-            <th>Est. Cost</th>
+            <th class="num">Pack +kWh</th>
+            <th class="num">Wall kWh</th>
+            <th class="num">Eff %</th>
+            <th class="num">Peak</th>
+            <th class="num">Rate</th>
+            <th class="num">Est. Cost</th>
           </tr>
         </thead>
         <tbody>
@@ -868,12 +1113,12 @@ class Gen5wAnalyticsCard extends HTMLElement {
             <tr class="clickable" data-sid="${this._esc(c.primary_session_id)}">
               <td>${this._fmtDateTime(c.started_ms)}${c.segment_count > 1 ? `<span class="badge">${c.segment_count}×</span>` : ""}</td>
               <td>${c.hv_soc_start != null ? `${c.hv_soc_start}%→${c.hv_soc_end}%` : "—"}</td>
-              <td>+${Number(c.energy_added_kwh || 0).toFixed(1)}</td>
-              <td>${c.wall_kwh != null ? `${Number(c.wall_kwh).toFixed(1)}` : "—"}</td>
-              <td>${c.wall_to_pack_pct != null ? `${c.wall_to_pack_pct}%` : "—"}</td>
-              <td>${c.max_charge_kw ? `${c.max_charge_kw} kW` : "—"}</td>
-              <td>${c.avg_rate_cents != null ? `${c.avg_rate_cents}¢` : "—"}</td>
-              <td>${c.est_cost_usd != null ? `$${Number(c.est_cost_usd).toFixed(2)}` : "—"}</td>
+              <td class="num good">+${Number(c.energy_added_kwh || 0).toFixed(1)}</td>
+              <td class="num">${c.wall_kwh != null ? `${Number(c.wall_kwh).toFixed(1)}` : "—"}</td>
+              <td class="num">${c.wall_to_pack_pct != null ? `${c.wall_to_pack_pct}%` : "—"}</td>
+              <td class="num">${c.max_charge_kw ? `${c.max_charge_kw} kW` : "—"}</td>
+              <td class="num">${c.avg_rate_cents != null ? `${c.avg_rate_cents}¢` : "—"}</td>
+              <td class="num"><b>${c.est_cost_usd != null ? `$${Number(c.est_cost_usd).toFixed(2)}` : "—"}</b><span class="row-arrow">→</span></td>
             </tr>`
             )
             .join("")}
@@ -890,14 +1135,14 @@ class Gen5wAnalyticsCard extends HTMLElement {
         <thead>
           <tr>
             <th>Date / Time</th>
-            <th>Distance</th>
-            <th>Duration</th>
-            <th>Efficiency</th>
+            <th class="num">Distance</th>
+            <th class="num">Duration</th>
+            <th class="num">Efficiency</th>
             <th>SoC</th>
-            <th>Used</th>
+            <th class="num">Used</th>
             <th>Out / Pack</th>
-            <th>Max Speed</th>
-            <th>12V Min</th>
+            <th class="num">Max Speed</th>
+            <th class="num">12V Min</th>
           </tr>
         </thead>
         <tbody>
@@ -910,14 +1155,14 @@ class Gen5wAnalyticsCard extends HTMLElement {
                 ${t.segment_count > 1 ? `<span class="badge">${t.segment_count}×</span>` : ""}
                 <span class="badge ${t.speed_class === "highway" ? "hwy" : "city"}">${t.speed_class === "highway" ? "Hwy" : "City"}</span>
               </td>
-              <td><b>${this._fmtDist(t.distance_km, 1)}</b></td>
-              <td>${this._fmtDur(t.duration_sec)}</td>
-              <td class="good"><b>${this._fmtEff(t.mi_per_kwh)}</b></td>
+              <td class="num"><b>${this._fmtDist(t.distance_km, 1)}</b></td>
+              <td class="num">${this._fmtDur(t.duration_sec)}</td>
+              <td class="num good"><b>${this._fmtEff(t.mi_per_kwh)}</b></td>
               <td>${t.hv_soc_start != null ? `${t.hv_soc_start}%→${t.hv_soc_end}%` : "—"}</td>
-              <td>${Number(t.energy_used_kwh || 0).toFixed(2)} kWh</td>
+              <td class="num">${Number(t.energy_used_kwh || 0).toFixed(2)} kWh</td>
               <td>${this._fmtTemp(t.avg_outside_temp_c, 0)} / ${this._fmtTemp(t.pack_temp_min_c, 0)}</td>
-              <td>${this._fmtSpeedKmh(t.max_speed_kmh)}</td>
-              <td class="${t.min_12v_soc != null && t.min_12v_soc < 82 ? "warn" : ""}">${t.min_12v_soc != null ? `${t.min_12v_soc}%` : "—"}</td>
+              <td class="num">${this._fmtSpeedKmh(t.max_speed_kmh)}</td>
+              <td class="num ${t.min_12v_soc != null && t.min_12v_soc < 82 ? "warn" : ""}">${t.min_12v_soc != null ? `${t.min_12v_soc}%` : "—"}<span class="row-arrow">→</span></td>
             </tr>`
             )
             .join("")}
