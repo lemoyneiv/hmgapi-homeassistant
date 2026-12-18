@@ -1519,8 +1519,238 @@ class TestAdbModManagerTier1And2(unittest.TestCase):
             "_isAdmin(",
             'ev.target.value = ""',
             "adb_screenshot",
+            "Gen5W Suite (core +",
+            "[SKIP]",
+            "gen5w-suite-*-usb.zip",
         ):
             self.assertIn(needle, panel_js)
+
+    def test_universal_usb_custom_postinstall_and_incremental_suite(self) -> None:
+        import hashlib
+        from unittest import mock
+
+        inner_mod = self._make_zip(
+            {
+                "mod.json": json.dumps(
+                    {
+                        "id": "fitcamx-gen5w",
+                        "name": "FITCAMX",
+                        "version": "1.1.3",
+                        "services": [{"name": "rearcam", "start": "boot", "restart": True}],
+                    }
+                ),
+                "META-HMGAPI/manifest.json": json.dumps({"uuid": "7abe7eda-b784-851a-bb6e-91cb0294bdf1"}),
+                "META-HMGAPI/signature": b"sig",
+            }
+        )
+        standalone_nem = self._make_zip(
+            {
+                "NEMESIS.data": "[nemesis]\nid=fitcamx.gen5w\nname=FITCAMX\npackage-version=1.1.3\n",
+                "mod/id": "fitcamx-gen5w\n",
+                "mod/package.zip": inner_mod,
+            }
+        )
+        # 1. Universal dual-mode USB zip prefers HMGAPI/updates/*.zip over NEMESIS.data (type=install)
+        univ_usb = self._make_zip(
+            {
+                "NEMESIS.data": "[nemesis]\nversion=1.1\ntype=install\npath=packages/fitcamx.gen5w.zip\n",
+                "packages/fitcamx.gen5w.zip": standalone_nem,
+                "HMGAPI/updates/fitcamx-gen5w-v1.1.3.zip": inner_mod,
+            }
+        )
+        m_univ = adb_manager.detect_mod_package_format("fitcamx-gen5w-v1.1.3-usb.zip", univ_usb)
+        self.assertTrue(m_univ["valid"])
+        self.assertEqual(m_univ["format"], "hmgapi")
+        self.assertEqual(m_univ["id"], "fitcamx-gen5w")
+        self.assertEqual(m_univ["unwrapped_from"], ["universal-usb"])
+        self.assertEqual(m_univ["filename"], "fitcamx-gen5w-v1.1.3-usb.zip")
+
+        # Standalone *-nemesis-package.zip stays on nemesis install
+        m_standalone = adb_manager.detect_mod_package_format("fitcamx-gen5w-v1.1.3-nemesis-package.zip", standalone_nem)
+        self.assertTrue(m_standalone["valid"])
+        self.assertEqual(m_standalone["format"], "nemesis")
+        self.assertEqual(m_standalone["id"], "fitcamx.gen5w")
+
+        # 2. Custom scripts/postinstall.sh prevents unwrapping hmgapi.<id> wrapper (while stock SDK 1.x/2.0 unwrap)
+        stock_pre = "\n".join(adb_manager._STOCK_PREINSTALL_LINES) + "\n"
+        stock_post_v2 = "\n".join(
+            adb_manager._STOCK_POSTINSTALL_HEAD
+            + (
+                'if ! r=$("$H" engine apply --gear-unknown-ok 2>&1); then',
+                'echo "$r"',
+                'case $r in *"the car isn\'t in P"*) toast "HMG-API: shift to P, then install $ID again in NEMESIS Manager" ;; esac',
+            )
+            + adb_manager._STOCK_POSTINSTALL_TAIL
+        ) + "\n"
+        stock_post_v1 = "\n".join(
+            adb_manager._STOCK_POSTINSTALL_HEAD
+            + ('if ! r=$("$H" engine apply 2>&1); then', 'echo "$r"')
+            + adb_manager._STOCK_POSTINSTALL_TAIL
+        ).replace('"$H" daemon >/dev/null 2>&1', '"$H" daemon >/dev/null 2>&1   # the engine runs through it') + "\n"
+
+        for post_txt in (stock_post_v1, stock_post_v2):
+            pkg = self._make_zip(
+                {
+                    "NEMESIS.data": "[nemesis]\nid=hmgapi.fitcamx-gen5w\npackage-version=1.1.3\n",
+                    "mod/id": "fitcamx-gen5w\n",
+                    "mod/package.zip": inner_mod,
+                    "scripts/preinstall.sh": stock_pre,
+                    "scripts/postinstall.sh": post_txt,
+                }
+            )
+            mp = adb_manager.detect_mod_package_format("stock.zip", pkg)
+            self.assertEqual(mp["format"], "hmgapi")
+            self.assertEqual(mp["unwrapped_from"], ["nemesis-wrapper"])
+
+        custom_post_pkg = self._make_zip(
+            {
+                "NEMESIS.data": "[nemesis]\nid=hmgapi.fitcamx-gen5w\npackage-version=1.1.3\n",
+                "mod/id": "fitcamx-gen5w\n",
+                "mod/package.zip": inner_mod,
+                "scripts/preinstall.sh": stock_pre,
+                "scripts/postinstall.sh": stock_post_v1 + "echo backup_vault\n",
+            }
+        )
+        mc = adb_manager.detect_mod_package_format("custom-post.zip", custom_post_pkg)
+        self.assertTrue(mc["valid"])
+        self.assertEqual(mc["format"], "nemesis")
+        self.assertFalse(mc["has_custom_preinstall"])
+        self.assertTrue(mc["has_custom_postinstall"])
+        self.assertTrue(any("postinstall.sh" in w for w in mc["warnings"]))
+
+        # 3. Stamped gen5w-suite detection vs generic type=execute rejection
+        core_zip = self._make_zip(
+            {
+                "NEMESIS.data": "[nemesis]\nid=hmgapi\nname=HMG-API\npackage-version=1.97.8\n",
+                "payload/VERSION": "2.0.0-alpha.8\n",
+                "payload/BUILD": "abc12345 2026-12-17\n",
+            }
+        )
+        man_a = json.dumps({"uuid": adb_manager._SUITE_V2_UUID, "v": 1}).encode()
+        man_b = json.dumps({"uuid": adb_manager._SUITE_V2_UUID, "v": 2}).encode()
+        man_c = json.dumps({"uuid": adb_manager._SUITE_V2_UUID, "v": 3}).encode()
+        md5_a = hashlib.md5(man_a).hexdigest()
+        md5_b = hashlib.md5(man_b).hexdigest()
+        md5_c = hashlib.md5(man_c).hexdigest()
+        mod_a = self._make_zip(
+            {
+                "mod.json": json.dumps({"id": "mod-a", "name": "Mod A", "version": "1.0.0", "services": [{"name": "svc", "start": "boot"}]}),
+                "META-HMGAPI/manifest.json": man_a,
+                "META-HMGAPI/signature": b"s",
+            }
+        )
+        mod_b = self._make_zip(
+            {
+                "mod.json": json.dumps({"id": "mod-b", "name": "Mod B", "version": "2.0.0", "services": [{"name": "bg", "start": "boot"}]}),
+                "META-HMGAPI/manifest.json": man_b,
+                "META-HMGAPI/signature": b"s",
+            }
+        )
+        # Drop-in mod not listed in MOD_STAMPS (uses manifest.json MD5 directly)
+        mod_c = self._make_zip(
+            {
+                "mod.json": json.dumps({"id": "mod-c", "name": "Mod C", "version": "3.0.0"}),
+                "META-HMGAPI/manifest.json": man_c,
+                "META-HMGAPI/signature": b"s",
+            }
+        )
+        h_bin = "1" * 32
+        h_ap = "2" * 32
+        core_stamp = (
+            f"version 2.0.0-alpha.8\n"
+            f"hmgapid {h_bin}\n"
+            f"lpatch {h_bin}\n"
+            f"app_process {h_ap}\n"
+            f"libhmgapi_hook.so {h_bin}\n"
+            f"hmgapi-hook.jar {h_bin}\n"
+            f"HmgApi.apk {h_bin}\n"
+        )
+        mod_stamps = f"mod-a {md5_a}\nmod-b {md5_b}\n"
+        suite_zip = self._make_zip(
+            {
+                "NEMESIS.data": "[nemesis]\nversion=1.0\ntype=execute\npath=NEMESIS.sh\n",
+                "NEMESIS.sh": '#!/system/bin/sh\nSUITE_VER="1.1.45"\n',
+                "HMGAPI/CORE_STAMP": core_stamp,
+                "HMGAPI/MOD_STAMPS": mod_stamps,
+                "packages/hmgapi.zip": core_zip,
+                "HMGAPI/updates/01-mod-a.hmgapi.zip": mod_a,
+                "HMGAPI/updates/02-mod-b.hmgapi.zip": mod_b,
+                "HMGAPI/updates/mod-c-v3.0.0.hmgapi.zip": mod_c,
+            }
+        )
+        ms = adb_manager.detect_mod_package_format("gen5w-suite-v1.1.45-usb.zip", suite_zip)
+        self.assertTrue(ms["valid"])
+        self.assertEqual(ms["format"], "gen5w-suite")
+        self.assertEqual(ms["suite_version"], "1.1.45")
+        self.assertEqual(ms["core_version"], "2.0.0-alpha.8 (abc12345)")
+        self.assertEqual([m["id"] for m in ms["suite_mods"]], ["mod-a", "mod-b", "mod-c"])
+        self.assertEqual(ms["suite_mods"][2]["stamp_md5"], md5_c)
+        self.assertEqual(adb_manager.annotate_package_with_installed(ms, {})["version_relation"], "incremental")
+
+        # 4. Incremental deploy: all unchanged -> 0 pushes, 0 applies
+        def _run_suite(probe_out: str, force: bool = False):
+            pushed: list[str] = []
+            cmds: list[str] = []
+
+            class SuiteAdb:
+                def __init__(self, *a, **kw): pass
+                async def __aenter__(self): return self
+                async def __aexit__(self, *a): return None
+                async def push_bytes(self, rp: str, *a, **kw):
+                    pushed.append(rp)
+                async def shell(self, cmd: str, timeout: float = 90.0) -> str:
+                    cmds.append(cmd)
+                    if "===STAMP===" in cmd:
+                        return probe_out + "\n__GEN5W_RC__=0\n"
+                    if "journal.json" in cmd:
+                        return "OK\n"
+                    return "ok\n__GEN5W_RC__=0\n"
+
+            with mock.patch.object(adb_manager, "AsyncGen5wAdbClient", SuiteAdb):
+                res = asyncio.run(
+                    adb_manager.install_mod_zip_over_adb(
+                        "192.168.1.44", 5555, "gen5w-suite-v1.1.45-usb.zip", suite_zip, force=force
+                    )
+                )
+            return res, pushed, cmds
+
+        probe_all_match = (
+            "===STAMP===\n" + core_stamp
+            + "===INSTALLED===\nversion 2.0.0-alpha.8\n"
+            + "===FLAGS===\nHAS_NEM_CORE=1\nPENDING_APK=0\nJOURNAL=0\n"
+            + f"===BINS===\nhmgapid {h_bin}\nlpatch {h_bin}\napp_process.real {h_ap}\n"
+            + f"libhmgapi_hook.so {h_bin}\nhmgapi-hook.jar {h_bin}\nHmgApi.apk {h_bin}\n"
+            + f"===MODS===\nmod-a {md5_a} 0\nmod-b {md5_b} 1\nmod-c {md5_c} 0\n===END==="
+        )
+        r_same, p_same, c_same = _run_suite(probe_all_match, force=False)
+        self.assertTrue(r_same["ok"])
+        self.assertEqual(r_same["installed_count"], 0)
+        self.assertEqual(r_same["skipped_count"], 4)
+        self.assertEqual(p_same, [])
+        self.assertFalse(any("engine apply" in c for c in c_same))
+        self.assertFalse(r_same["reboot_recommended"])
+
+        # 5. Partial update: only mod-b changed (and disabled -> .disabled preserved, no service restart)
+        probe_partial = probe_all_match.replace(f"mod-b {md5_b} 1", f"mod-b {'f' * 32} 1")
+        r_part, p_part, c_part = _run_suite(probe_partial, force=False)
+        self.assertTrue(r_part["ok"])
+        self.assertEqual(r_part["installed_count"], 1)
+        self.assertEqual(r_part["skipped_count"], 3)
+        self.assertEqual(p_part, ["/data/local/tmp/02-mod-b.hmgapi.zip"])
+        self.assertTrue(any("engine install" in c and "--force --any-car" in c for c in c_part))
+        self.assertTrue(any("/data/hmgapi/mods/mod-b/.disabled" in c for c in c_part))
+        self.assertEqual(len([c for c in c_part if "engine apply --gear-unknown-ok" in c]), 1)
+        self.assertEqual(r_part["restarted_services"], [])
+
+        # 6. force=True reinstalls core (writing .suite-core-stamp) and all 3 mods; restarts enabled mod-a/svc only
+        r_force, p_force, c_force = _run_suite(probe_all_match, force=True)
+        self.assertTrue(r_force["ok"])
+        self.assertEqual(r_force["installed_count"], 4)
+        self.assertEqual(r_force["skipped_count"], 0)
+        self.assertEqual(len(p_force), 4)
+        self.assertTrue(any(".suite-core-stamp" in c and "chmod 600" in c for c in c_force))
+        self.assertEqual(r_force["restarted_services"], ["mod-a/svc"])
+        self.assertTrue(r_force["reboot_recommended"])
 
 
 if __name__ == "__main__":

@@ -384,7 +384,14 @@ async def _log_batch_install(coord: Gen5wVehicleCoordinator, res: dict[str, Any]
     if len(labels) == 1:
         summary = f"{'Installed' if res.get('ok') else 'Failed installing'} {labels[0]}"
     elif labels:
-        summary = f"{'Installed' if res.get('ok') else 'Batch install failed'} {len(labels)} package(s): {', '.join(labels[:3])}"
+        skipped = sum(1 for r in items if r.get("skipped"))
+        installed = sum(1 for r in items if r.get("ok") and not r.get("skipped"))
+        if res.get("ok") and skipped > 0 and installed == 0:
+            summary = f"Already up to date ({skipped} skipped)"
+        elif res.get("ok") and skipped > 0:
+            summary = f"Installed {installed}, skipped {skipped} unchanged"
+        else:
+            summary = f"{'Installed' if res.get('ok') else 'Batch install failed'} {len(labels)} package(s): {', '.join(labels[:3])}"
     else:
         summary = "Mod install failed"
     parts: list[str] = []
@@ -569,7 +576,7 @@ class Gen5wAdminAdbView(HomeAssistantView):
                         any_car=_parse_bool(body.get("any_car"), False),
                         restart_services=_parse_bool(body.get("restart_services"), True),
                     )
-                await _log_batch_install(coord, {**res, "results": [res]}, source="ADB")
+                await _log_batch_install(coord, res if isinstance(res.get("results"), list) else {**res, "results": [res]}, source="ADB")
                 if res.get("ok"):
                     await _refresh_live_mods_best_effort(coord, host, port)
                 return web.json_response(res, status=400 if res.get("stage") == "inspect" else 200)
@@ -594,7 +601,7 @@ class Gen5wAdminAdbView(HomeAssistantView):
                         any_car=_parse_bool(body.get("any_car"), False),
                         restart_services=_parse_bool(body.get("restart_services"), True),
                     )
-                await _log_batch_install(coord, {**res, "results": [res]}, source="ADB")
+                await _log_batch_install(coord, res if isinstance(res.get("results"), list) else {**res, "results": [res]}, source="ADB")
                 if res.get("ok"):
                     await _refresh_live_mods_best_effort(coord, host, port)
                 return web.json_response(res, status=400 if res.get("stage") == "inspect" else 200)

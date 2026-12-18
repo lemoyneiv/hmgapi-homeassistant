@@ -598,7 +598,7 @@ class Gen5wGaragePanel extends HTMLElement {
     const results = Array.isArray(data.results) ? data.results : data.package_id || data.filename ? [data] : [];
     const lines = [];
     for (const r of results) {
-      const statusTag = r.ok ? "[OK]" : "[FAIL]";
+      const statusTag = !r.ok ? "[FAIL]" : r.skipped ? "[SKIP]" : "[OK]";
       const pkg = [r.package_id || r.filename, r.package_version].filter(Boolean).join(" ");
       const unwrap = Array.isArray(r.unwrapped_from) && r.unwrapped_from.length
         ? ` (unwrapped from ${r.unwrapped_from.join(" → ")})`
@@ -631,11 +631,25 @@ class Gen5wGaragePanel extends HTMLElement {
     const ok = Boolean(data.ok);
     const hasWarn = Array.isArray(data.warnings) && data.warnings.length > 0;
     const kind = !ok ? "err" : hasWarn || data.reboot_recommended ? "warn" : "ok";
-    const title = !ok
-      ? `Install failed${data.error ? ` — ${data.error}` : ""}`
-      : results.length === 1
-      ? `Installed ${[results[0].package_id || results[0].filename, results[0].package_version].filter(Boolean).join(" ")}${hasWarn ? " (with warnings)" : ""}`
-      : `Installed ${results.filter((r) => r.ok).length}/${results.length} package(s)${hasWarn ? " (with warnings)" : ""}`;
+    const skippedCount = typeof data.skipped_count === "number"
+      ? data.skipped_count
+      : results.filter((r) => r.skipped).length;
+    const installedCount = typeof data.installed_count === "number"
+      ? data.installed_count
+      : results.filter((r) => r.ok && !r.skipped).length;
+    const warnSuffix = hasWarn ? " (with warnings)" : "";
+    let title;
+    if (!ok) {
+      title = `Install failed${data.error ? ` — ${data.error}` : ""}`;
+    } else if (skippedCount > 0 && installedCount === 0) {
+      title = `Already up to date (${skippedCount} skipped)${warnSuffix}`;
+    } else if (skippedCount > 0) {
+      title = `Installed ${installedCount}, skipped ${skippedCount} unchanged${warnSuffix}`;
+    } else if (results.length === 1) {
+      title = `Installed ${[results[0].package_id || results[0].filename, results[0].package_version].filter(Boolean).join(" ")}${warnSuffix}`;
+    } else {
+      title = `Installed ${results.filter((r) => r.ok).length}/${results.length} package(s)${warnSuffix}`;
+    }
     this._setAdbOutput(kind, title, lines.join("\n") || (ok ? "OK" : data.error || "Failed"), "gen5w-install.log");
   }
 
@@ -2188,6 +2202,7 @@ class Gen5wGaragePanel extends HTMLElement {
       if (rel === "downgrade") return `<span class="st-pill st-error">Downgrade</span>`;
       if (rel === "same") return `<span class="st-pill st-queued">Same</span>`;
       if (rel === "new") return `<span class="st-pill st-sent">New</span>`;
+      if (rel === "incremental") return `<span class="st-pill st-info">Incremental</span>`;
       return `<span class="st-pill st-info">—</span>`;
     };
 
@@ -2222,15 +2237,26 @@ class Gen5wGaragePanel extends HTMLElement {
                           <td colspan="5" style="color:var(--error-color,#fca5a5);">${this._esc(p.error || "Invalid archive")}</td>
                         </tr>`;
                     }
-                    const fmt = p.is_hmgapi_core ? "HMG-API Core" : p.format === "nemesis" ? "NEMESIS" : "HMG-API Mod";
+                    const isSuite = p.format === "gen5w-suite";
+                    const suiteModCount = Array.isArray(p.suite_mods) ? p.suite_mods.length : 0;
+                    const fmt = isSuite
+                      ? `Gen5W Suite (core + ${suiteModCount} mod${suiteModCount === 1 ? "" : "s"}, incremental)`
+                      : p.is_hmgapi_core
+                      ? "HMG-API Core"
+                      : p.format === "nemesis"
+                      ? "NEMESIS"
+                      : "HMG-API Mod";
                     const unwrap = Array.isArray(p.unwrapped_from) && p.unwrapped_from.length
                       ? `<div style="font-size:10.5px;color:var(--secondary-text-color,#94a3b8);">unwrapped: ${this._esc(p.unwrapped_from.join(" → "))}</div>`
                       : "";
                     const verStr = p.installed_version
                       ? `${this._esc(p.installed_version)} → <b>${this._esc(p.version || "?")}</b>`
                       : `<b>${this._esc(p.version || "?")}</b>`;
-                    const uuidShort = p.author_uuid ? `${p.author_uuid.slice(0, 8)}…` : p.format === "nemesis" ? "—" : "unsigned";
+                    const uuidShort = p.author_uuid ? `${p.author_uuid.slice(0, 8)}…` : (p.format === "nemesis" || isSuite) ? "—" : "unsigned";
                     const notes = [];
+                    if (isSuite) {
+                      notes.push(`core ${p.core_version || "?"} • skips unchanged unless --force`);
+                    }
                     if (p.reboot_recommended) notes.push(`⚠ Reboot (${(p.reboot_reasons || []).join(", ")})`);
                     if (Array.isArray(p.restart_services) && p.restart_services.length) {
                       notes.push(`↻ ${p.restart_services.join(", ")}`);
@@ -2410,7 +2436,7 @@ class Gen5wGaragePanel extends HTMLElement {
           <div>
             <div style="font-weight:700;">Wireless ADB (:5555) Mod Manager & Diagnostics</div>
             <div class="subtitle">
-              Drop one or more <code>.hmgapi.zip</code>, <code>*-nemesis-package.zip</code>, or single-package USB wrapper zips anywhere on this card (up to 128 MB).
+              Drop one or more <code>.hmgapi.zip</code>, <code>*-nemesis-package.zip</code>, single-package USB wrapper zips, or <code>gen5w-suite-*-usb.zip</code> (incremental) anywhere on this card (up to 128 MB).
             </div>
           </div>
           <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">

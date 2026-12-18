@@ -1077,9 +1077,10 @@ class Gen5wVehicleCoordinator:
                     if rec is None:
                         continue
                     sid = str(rec["staged_id"])
-                    if res.get("ok") and not batch_apply_failed:
+                    if res.get("ok") and not batch_apply_failed and sid not in errors_by_id:
                         succeeded_ids.add(sid)
                     else:
+                        succeeded_ids.discard(sid)
                         errors_by_id[sid] = str(res.get("error") or batch.get("error") or "Install failed")
 
             def _finalize_sync() -> list[dict[str, Any]]:
