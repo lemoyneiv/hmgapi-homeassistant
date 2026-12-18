@@ -1876,12 +1876,30 @@ class TestAdbModManagerTier1And2(unittest.TestCase):
                     return "version 2.0.0-alpha.8\nbuild 4c98c3ff 2026-12-18\n"
                 if "install.log" in cmd:
                     return "HMG-API 2.0.0-alpha.8 installed.\n"
+                if "/data/eqengine/state/output;" in cmd:
+                    return "48000\n"
+                if "/data/eqengine/state/output.log" in cmd:
+                    return "ok\n"
+                if "/data/eqengine/state/output.prev.log" in cmd:
+                    return "prev\n"
+                if "/dev/eqengine/resampler.log" in cmd:
+                    return "resampler\n"
+                if "/data/hmgapi/logs/synesthesia/synesthesiad.log" in cmd:
+                    return "synesthesiad 0.9.3 starting\n"
                 return ""
 
         with mock.patch.object(adb_manager, "AsyncGen5wAdbClient", _DiagAdb):
             logs = asyncio.run(adb_manager.pull_diagnostic_logs_over_adb("127.0.0.1", 5555))
         self.assertIn("installed.txt", logs)
         self.assertIn("install.log", logs)
+        for key in (
+            "eq_engine_output.txt",
+            "eq_engine_output.log",
+            "eq_engine_output.prev.log",
+            "eq_engine_resampler.log",
+            "synesthesiad.log",
+        ):
+            self.assertIn(key, logs)
 
     def test_diagnostic_log_pull_tails_on_device_and_reconnects_after_timeout(self) -> None:
         from unittest import mock

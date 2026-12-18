@@ -2640,6 +2640,11 @@ async def pull_diagnostic_logs_over_adb(
         ("hmgapi_vehicle.log", _root_file("/data/hmgapi/logs/hmgapi/vehicle.log")),
         ("hmgapi_log.log", _root_file("/data/hmgapi/logs/hmgapi/log.log")),
         ("eq_engine_boot.log", _root_file("/data/hmgapi/logs/eq-engine/boot.log")),
+        ("eq_engine_output.txt", _root_file("/data/eqengine/state/output")),
+        ("eq_engine_output.log", _root_file("/data/eqengine/state/output.log")),
+        ("eq_engine_output.prev.log", _root_file("/data/eqengine/state/output.prev.log")),
+        ("eq_engine_resampler.log", _root_file("/dev/eqengine/resampler.log")),
+        ("synesthesiad.log", _root_file("/data/hmgapi/logs/synesthesia/synesthesiad.log")),
         ("comfort_welcome.log", _root_file("/data/hmgapi/logs/hmgapi-comfort/welcome.log")),
         (
             "live_events.ndjson",
