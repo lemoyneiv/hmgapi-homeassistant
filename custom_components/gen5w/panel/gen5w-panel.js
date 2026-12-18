@@ -735,7 +735,11 @@ class Gen5wGaragePanel extends HTMLElement {
         this._setAdbOutput("ok", `${action.replace(/_/g, " ")} succeeded`, data.output || "OK");
       } else if (action === "reboot") {
         this._adbRebootPrompt = null;
-        this._setAdbOutput("ok", "Head unit reboot triggered", data.output || "Restarting...");
+        this._setAdbOutput(
+          "ok",
+          "Head unit reboot triggered",
+          data.output || "Clean reboot triggered — takes ~60–90 s to reconnect on Home Wi-Fi.",
+        );
       } else if (action === "github_releases") {
         this._adbGhReleases = data.releases || [];
         const firstAsset = this._adbGhReleases.find((r) => r.asset_url);
@@ -814,7 +818,7 @@ class Gen5wGaragePanel extends HTMLElement {
   async _runAdbReboot(gearUnknownOk = false) {
     const msg = gearUnknownOk
       ? "Gear position could not be read. Confirm the vehicle is physically parked in P before forcing reboot with --gear-unknown-ok."
-      : "Reboot the head unit now? (HMG-API will refuse if the car is not in Park.)";
+      : "Reboot the head unit now? (Clean update-reboot takes ~60–90 s and reconnects automatically on Home Wi-Fi; refused if not in Park.)";
     if (!window.confirm(msg)) return;
     await this._runAdbAction("reboot", { gear_unknown_ok: Boolean(gearUnknownOk) });
   }

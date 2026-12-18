@@ -324,8 +324,18 @@ class AsyncGen5wAdbClient:
             detail = str(err) or type(err).__name__
             raise Gen5wAdbError(f"Unable to connect to {self.host}:{self.port}: {detail}") from err
 
-        await self._send(CMD_CNXN, ADB_VERSION, KITKAT_SAFE_MAXDATA, b"host::gen5w-ha\x00")
-        cmd, _arg0, maxdata, data = await self._recv_packet()
+        try:
+            await self._send(CMD_CNXN, ADB_VERSION, KITKAT_SAFE_MAXDATA, b"host::gen5w-ha\x00")
+            cmd, _arg0, maxdata, data = await asyncio.wait_for(self._recv_packet(), timeout=connect_timeout)
+        except (asyncio.TimeoutError, TimeoutError) as err:
+            await self.close()
+            raise Gen5wAdbError(
+                f"ADB handshake timed out for {self.host}:{self.port} after {connect_timeout:.0f}s"
+            ) from err
+        except Exception as err:
+            await self.close()
+            detail = str(err) or type(err).__name__
+            raise Gen5wAdbError(f"ADB handshake failed for {self.host}:{self.port}: {detail}") from err
         if cmd == CMD_AUTH:
             await self.close()
             raise Gen5wAdbError(
@@ -355,8 +365,11 @@ class AsyncGen5wAdbClient:
         return raw.decode("utf-8", errors="replace")
 
     async def shell_checked(self, command: str, timeout: float | None = None) -> tuple[int, str]:
-        """Run a shell command in a subshell and recover its exit code via sentinel (classic ADB v1 drops it)."""
-        wrapped = f"({command}\n); printf '\\n{RC_SENTINEL}%d\\n' \"$?\""
+        """Run a shell command in a subshell and recover its exit code via sentinel (classic ADB v1 drops it).
+
+        Uses shell-builtin echo instead of printf because Android 4.4.2 KitKat mksh/toolbox has no printf.
+        """
+        wrapped = f"({command}\n); __r=$?; echo; echo {RC_SENTINEL}$__r"
         raw = await self.shell(wrapped, timeout=timeout)
         rc, cleaned = parse_shell_rc(raw)
         if rc is None:
@@ -423,8 +436,9 @@ class AsyncGen5wAdbClient:
         check_cmd = (
             f"P={qp}; "
             'if [ ! -f "$P" ]; then echo "MISSING"; else '
-            'SZ=$(stat -c %s "$P" 2>/dev/null || wc -c < "$P" 2>/dev/null); '
-            'SZ=$(echo "$SZ" | tr -d " \\t\\r\\n"); '
+            'set -- $(ls -l "$P" 2>/dev/null); SZ=""; '
+            'case "$5" in *-*) case "$4" in \'\'|*[!0-9]*) ;; *) SZ=$4 ;; esac ;; '
+            '*) case "$5" in \'\'|*[!0-9]*) ;; *) SZ=$5 ;; esac ;; esac; '
             'MD=$(set -- $(md5 "$P" 2>/dev/null); echo "$1"); '
             '[ -n "$MD" ] || MD=$(set -- $(md5sum "$P" 2>/dev/null); echo "$1"); '
             'echo "SIZE=$SZ MD5=$MD"; fi'
@@ -563,7 +577,7 @@ async def _run_checked(adb: Any, command: str, timeout: float = 90.0) -> tuple[i
     """Invoke adb.shell_checked when available, or fall back to sentinel-wrapped adb.shell."""
     if hasattr(adb, "shell_checked"):
         return await adb.shell_checked(command, timeout=timeout)
-    wrapped = f"({command}\n); printf '\\n{RC_SENTINEL}%d\\n' \"$?\""
+    wrapped = f"({command}\n); __r=$?; echo; echo {RC_SENTINEL}$__r"
     raw = await adb.shell(wrapped, timeout=timeout)
     rc, cleaned = parse_shell_rc(raw)
     return (-1 if rc is None else rc), cleaned
@@ -1444,7 +1458,9 @@ async def _probe_suite_state_on_adb(adb: Any) -> dict[str, Any]:
         'echo "===STAMP==="; '
         f"cat {_SUITE_CORE_STAMP_PATH} 2>/dev/null || true; "
         'echo "===INSTALLED==="; '
-        'grep "^version " /data/hmgapi/installed.txt 2>/dev/null | head -n 1 || true; '
+        'if [ -f /data/hmgapi/installed.txt ]; then '
+        'while read -r _k _v; do [ "$_k" = "version" ] && { echo "$_k $_v"; break; }; done < /data/hmgapi/installed.txt; '
+        'fi; '
         'echo "===FLAGS==="; '
         '[ -f /data/nemesis/apps/hmgapi/NEMESIS.data ] && echo "HAS_NEM_CORE=1" || echo "HAS_NEM_CORE=0"; '
         '[ -f /data/hmgapi/public/HmgApi.apk ] && echo "PENDING_APK=1" || echo "PENDING_APK=0"; '
@@ -1569,8 +1585,10 @@ async def _install_suite_on_adb(
         stamp_body = core_stamp_raw.replace("\r", "").rstrip("\n")
         if stamp_body:
             write_stamp = (
-                f"mkdir -p /data/hmgapi && printf '%s\\n' {shlex.quote(stamp_body)} > {_SUITE_CORE_STAMP_PATH} "
-                f"&& chmod 600 {_SUITE_CORE_STAMP_PATH}"
+                f"mkdir -p /data/hmgapi && cat <<'__GEN5W_STAMP__' > {_SUITE_CORE_STAMP_PATH}\n"
+                f"{stamp_body}\n"
+                "__GEN5W_STAMP__\n"
+                f"chmod 600 {_SUITE_CORE_STAMP_PATH}"
             )
             await _run_checked(adb, _wrap_root_sh(write_stamp), timeout=20.0)
 
@@ -2338,21 +2356,49 @@ async def reboot_headunit_over_adb(
     *,
     gear_unknown_ok: bool = False,
 ) -> dict[str, Any]:
-    """Request a park-gated reboot via hmgapid (exit 75 = not in P, exit 76 = gear unknown)."""
+    """Request a park-gated reboot (exit 75 = not in P, exit 76 = gear unknown).
+
+    Prefers IMicomPowerService.resetForUpdate("hmgapi") (tx 21 / MICOM 0x0173, SYS_RESET_FOR_UPDATE_C)
+    so the head unit performs a clean full cold reboot and bounces back up even while parked (IG=OFF);
+    bare /system/bin/reboot and 0x011c leave MICOM powered off when IG=OFF. Falls back to `hmgapid reboot`
+    if the MICOM binder call is unavailable.
+    """
     flag = " --gear-unknown-ok" if gear_unknown_ok else ""
-    cmd = f'{_HMGAPID_LOCATE}; "$H" reboot{flag} 2>&1'
+    allow_unknown = "1" if gear_unknown_ok else "0"
+    inner = (
+        f"{_HMGAPID_LOCATE}; "
+        'G=$("$H" vehicle gear.park 2>/dev/null); '
+        'case "$G" in '
+        '"gear.park 0"*) echo "not restarting: the car is not in P"; exit 75 ;; '
+        '"gear.park 1"*) ;; '
+        f'*) if [ "{allow_unknown}" != 1 ]; then echo "not restarting: gear state unreadable"; exit 76; fi ;; '
+        "esac; "
+        'R=$(service call com.hkmc.micom.power 21 s16 hmgapi 2>&1); '
+        'case "$R" in '
+        '*"Parcel(00000000"*) echo "$R"; echo "REBOOT_VIA=micom_reset_for_update"; exit 0 ;; '
+        "esac; "
+        'echo "$R"; '
+        f'"$H" reboot{flag} 2>&1'
+    )
+    cmd = _wrap_root_sh(inner)
     async with AsyncGen5wAdbClient(host, port, timeout=20.0) as adb:
         try:
             rc, out = await _run_checked(adb, cmd, timeout=15.0)
-        except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError, Gen5wAdbError):
-            # Head unit commonly drops TCP mid-reboot right after accepting the command.
+        except (
+            asyncio.TimeoutError,
+            TimeoutError,
+            asyncio.IncompleteReadError,
+            ConnectionResetError,
+            BrokenPipeError,
+            OSError,
+            Gen5wAdbError,
+        ):
+            # Head unit commonly drops Wi-Fi/TCP silently (without FIN/RST) right after accepting reboot.
             return {
                 "ok": True,
                 "exit_code": 0,
-                "output": "Reboot command sent (head unit closed ADB connection while restarting).",
+                "output": "Reboot command sent (head unit dropped ADB connection while restarting; allow ~60–90 s to reconnect).",
             }
-    if rc == 0 or "restarting" in out.lower():
-        return {"ok": True, "exit_code": 0, "output": out or "Restarting head unit."}
     if rc == 75:
         return {
             "ok": False,
@@ -2369,6 +2415,15 @@ async def reboot_headunit_over_adb(
             "error": out or "Refused: gear state is unreadable (exit 76). Confirm the car is in Park to retry.",
             "output": out,
         }
+    if "REBOOT_VIA=micom_reset_for_update" in out:
+        return {
+            "ok": True,
+            "exit_code": 0,
+            "output": "Clean MICOM update-reboot triggered (0x0173). Full reboot takes ~60–90 s; Home Wi-Fi and ADB will reconnect automatically.",
+        }
+    low = out.lower()
+    if rc == 0 or ("restarting" in low and "not restarting" not in low):
+        return {"ok": True, "exit_code": 0, "output": out or "Restarting head unit."}
     return {
         "ok": False,
         "exit_code": rc,
@@ -2381,12 +2436,17 @@ async def pull_car_report_over_adb(host: str, port: int) -> dict[str, Any]:
     """Generate and retrieve an HMG-API Car Report (.json and optional companion .md) over Wireless ADB."""
     async with AsyncGen5wAdbClient(host, port, timeout=45.0) as adb:
         out = await adb.shell(
-            f'{_HMGAPID_LOCATE}; '
+            f"{_HMGAPID_LOCATE}; "
             '"$H" engine report >/dev/null 2>&1 || true; '
-            "ls -1t /data/hmgapi/public/reports/car-report-*.json 2>/dev/null | head -1",
+            'for f in /data/hmgapi/public/reports/car-report-*.json; do [ -f "$f" ] && echo "$f"; done',
             timeout=45.0,
         )
-        latest = out.replace("\r", "").strip().splitlines()[-1].strip() if out.strip() else ""
+        matches = sorted(
+            ln.strip()
+            for ln in out.replace("\r", "").splitlines()
+            if ln.strip().startswith("/data/hmgapi/public/reports/")
+        )
+        latest = matches[-1] if matches else ""
         if not latest.startswith("/data/hmgapi/public/reports/"):
             raise Gen5wAdbError("No HMG-API car report generated on head unit")
         raw = await adb.pull_bytes(latest)
@@ -2453,10 +2513,10 @@ async def pull_persistent_log_over_adb(
         cmd = f'{_HMGAPID_LOCATE}; "$H" service-log {shlex.quote(mid)} {shlex.quote(svc)} 2>&1'
         label = f"{mid}-{svc}"
     elif src == "hmgapid_daemon":
-        cmd = _wrap_root_sh(f"tail -n {capped} /data/hmgapi/hmgapid.log 2>/dev/null || cat /data/hmgapi/hmgapid.log 2>/dev/null")
+        cmd = _wrap_root_sh("cat /data/hmgapi/hmgapid.log 2>/dev/null")
         label = "hmgapid-daemon"
     elif src == "nemesis":
-        cmd = _wrap_root_sh(f"tail -n {capped} /data/nemesis/nemesis.log 2>/dev/null || cat /data/nemesis/nemesis.log 2>/dev/null")
+        cmd = _wrap_root_sh("cat /data/nemesis/nemesis.log 2>/dev/null")
         label = "nemesis"
     else:
         raise Gen5wAdbError(f"Unsupported log source: {source!r}")
@@ -2495,8 +2555,10 @@ async def list_screenshots_over_adb(host: str, port: int) -> list[dict[str, Any]
         '[ -d "$d" ] || continue; '
         'for f in "$d"/*.png "$d"/*.PNG; do '
         '[ -f "$f" ] || continue; '
-        'SZ=$(stat -c %s "$f" 2>/dev/null || wc -c < "$f" 2>/dev/null | tr -d " \\t\\r\\n"); '
-        'printf "%s\\t%s\\n" "${SZ:-0}" "$f"; '
+        'set -- $(ls -l "$f" 2>/dev/null); SZ=""; '
+        'case "$5" in *-*) case "$4" in \'\'|*[!0-9]*) ;; *) SZ=$4 ;; esac ;; '
+        '*) case "$5" in \'\'|*[!0-9]*) ;; *) SZ=$5 ;; esac ;; esac; '
+        'echo "${SZ:-0}\t$f"; '
         "done; done"
     )
     async with AsyncGen5wAdbClient(host, port, timeout=20.0) as adb:
@@ -2535,6 +2597,8 @@ async def pull_diagnostic_logs_over_adb(
 ) -> dict[str, bytes]:
     """Pull live HMG-API, mod, NEMESIS, and logcat diagnostic files sequentially over one ADB connection."""
     commands: list[tuple[str, str]] = [
+        ("installed.txt", _wrap_root_sh("cat /data/hmgapi/installed.txt 2>/dev/null")),
+        ("install.log", _wrap_root_sh("cat /data/hmgapi/install.log 2>/dev/null")),
         ("hmgapi_wifi.log", _wrap_root_sh("cat /data/hmgapi/logs/hmgapi/wifi.log 2>/dev/null")),
         ("hmgapi_vehicle.log", _wrap_root_sh("cat /data/hmgapi/logs/hmgapi/vehicle.log 2>/dev/null")),
         ("hmgapi_log.log", _wrap_root_sh("cat /data/hmgapi/logs/hmgapi/log.log 2>/dev/null")),

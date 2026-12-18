@@ -1363,7 +1363,7 @@ class TestAdbModManagerTier1And2(unittest.TestCase):
                 async def shell_checked(self, cmd: str, timeout: float = 15.0):
                     if mode == "drop":
                         raise ConnectionResetError("peer reset")
-                    return int(mode), "refused"
+                    return int(mode), "not restarting: the car isn't in P"
 
             with mock.patch.object(adb_manager, "AsyncGen5wAdbClient", RebAdb):
                 rr = asyncio.run(adb_manager.reboot_headunit_over_adb("127.0.0.1", 5555))
@@ -1751,6 +1751,137 @@ class TestAdbModManagerTier1And2(unittest.TestCase):
         self.assertTrue(any(".suite-core-stamp" in c and "chmod 600" in c for c in c_force))
         self.assertEqual(r_force["restarted_services"], ["mod-a/svc"])
         self.assertTrue(r_force["reboot_recommended"])
+
+    def test_kitkat_shell_compat_and_micom_update_reboot(self) -> None:
+        from unittest import mock
+        import inspect
+
+        # 1. No KitKat-missing utilities (printf, stat -c, wc -c, head, tail -n, tr -d) in non-docstring code strings
+        import ast, subprocess
+        tree = ast.parse(inspect.getsource(adb_manager))
+        doc_nodes = set()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
+                first = node.body[0]
+                if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+                    doc_nodes.add(first.value)
+        bad_hits = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and node not in doc_nodes:
+                for bad in ("printf ", "stat -c", "wc -c", "| head", "tail -n", "tr -d"):
+                    if bad in node.value:
+                        bad_hits.append((getattr(node, "lineno", 0), bad, node.value[:80]))
+        self.assertEqual(bad_hits, [], f"Unexpected non-KitKat shell command(s): {bad_hits}")
+
+        # 1b. Verify the ls -l size snippet works on both KitKat toolbox and GNU ls -l formats
+        for sample, want in (
+            ("-rw-r--r-- shell shell 12345 2026-12-18 03:00 /f", "12345"),
+            ("-rw-r--r-- 1 0 0 6789 2026-12-18 03:00 /f", "6789"),
+            ("-rw-r--r-- 1 root root 42 Dec 18 03:00 /f", "42"),
+        ):
+            sn = (
+                f'set -- {sample}; SZ=""; '
+                'case "$5" in *-*) case "$4" in \'\'|*[!0-9]*) ;; *) SZ=$4 ;; esac ;; '
+                '*) case "$5" in \'\'|*[!0-9]*) ;; *) SZ=$5 ;; esac ;; esac; echo "$SZ"'
+            )
+            got = subprocess.check_output(["sh", "-c", sn], text=True).strip()
+            self.assertEqual(got, want, f"ls -l parser failed for {sample!r}")
+
+        # 2. shell_checked uses echo sentinel instead of printf and parses exit code
+        client = adb_manager.AsyncGen5wAdbClient("127.0.0.1", 5555)
+        seen_cmds: list[str] = []
+
+        async def _fake_shell(cmd: str, timeout: float | None = None) -> str:
+            seen_cmds.append(cmd)
+            return "hello\n\n__GEN5W_RC__=0\n"
+
+        with mock.patch.object(client, "shell", _fake_shell):
+            rc, out = asyncio.run(client.shell_checked("echo hello"))
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, "hello")
+        self.assertNotIn("printf", seen_cmds[-1])
+        self.assertIn("echo __GEN5W_RC__=", seen_cmds[-1])
+
+        # 3. _run_checked fallback (without shell_checked) also uses echo, not printf
+        fallback_cmds: list[str] = []
+
+        class _ShellOnly:
+            async def shell(self, cmd: str, timeout: float | None = None) -> str:
+                fallback_cmds.append(cmd)
+                return "out\n__GEN5W_RC__=75\n"
+
+        rc_fb, out_fb = asyncio.run(adb_manager._run_checked(_ShellOnly(), "true"))
+        self.assertEqual((rc_fb, out_fb), (75, "out"))
+        self.assertNotIn("printf", fallback_cmds[-1])
+
+        # 4. connect() wraps _recv_packet TimeoutError into Gen5wAdbError with non-empty message
+        class _DummyWriter:
+            def write(self, data: bytes) -> None: pass
+            async def drain(self) -> None: pass
+            def close(self) -> None: pass
+            async def wait_closed(self) -> None: pass
+
+        async def _fake_open(*a, **kw):
+            return object(), _DummyWriter()
+
+        async def _hang_recv(self):
+            raise asyncio.TimeoutError()
+
+        c2 = adb_manager.AsyncGen5wAdbClient("127.0.0.1", 5555, timeout=2.0)
+        with mock.patch.object(asyncio, "open_connection", _fake_open), mock.patch.object(
+            adb_manager.AsyncGen5wAdbClient, "_recv_packet", _hang_recv
+        ):
+            with self.assertRaises(adb_manager.Gen5wAdbError) as ctx:
+                asyncio.run(c2.connect())
+        self.assertIn("handshake timed out", str(ctx.exception))
+
+        # 5. reboot_headunit_over_adb uses park-gated 0x0173 (tx 21), falls back to hmgapid reboot, and catches TimeoutError
+        reb_cmds: list[str] = []
+        for mode, expect_ok, expect_sub in (
+            ("micom", True, "0x0173"),
+            ("timeout", True, "dropped ADB connection"),
+            ("oserr", True, "dropped ADB connection"),
+        ):
+            class _RebAdb:
+                def __init__(self, *a, **kw): pass
+                async def __aenter__(self): return self
+                async def __aexit__(self, *a): return None
+                async def shell_checked(self, cmd: str, timeout: float = 15.0):
+                    reb_cmds.append(cmd)
+                    if mode == "timeout":
+                        raise asyncio.TimeoutError()
+                    if mode == "oserr":
+                        raise OSError("network unreachable")
+                    return 0, "Result: Parcel(00000000    '....')\nREBOOT_VIA=micom_reset_for_update"
+
+            with mock.patch.object(adb_manager, "AsyncGen5wAdbClient", _RebAdb):
+                rr = asyncio.run(adb_manager.reboot_headunit_over_adb("127.0.0.1", 5555))
+            self.assertEqual(rr["ok"], expect_ok)
+            self.assertIn(expect_sub, rr["output"])
+
+        self.assertTrue(any("service call com.hkmc.micom.power 21 s16 hmgapi" in c for c in reb_cmds))
+        self.assertTrue(any("vehicle gear.park" in c for c in reb_cmds))
+        self.assertTrue(any('"$H" reboot' in c for c in reb_cmds))
+
+        # 6. pull_diagnostic_logs_over_adb captures installed.txt and install.log
+        diag_cmds: list[str] = []
+
+        class _DiagAdb:
+            def __init__(self, *a, **kw): pass
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): return None
+            async def shell(self, cmd: str, timeout: float = 20.0) -> str:
+                diag_cmds.append(cmd)
+                if "installed.txt" in cmd:
+                    return "version 2.0.0-alpha.8\nbuild 4c98c3ff 2026-12-18\n"
+                if "install.log" in cmd:
+                    return "HMG-API 2.0.0-alpha.8 installed.\n"
+                return ""
+
+        with mock.patch.object(adb_manager, "AsyncGen5wAdbClient", _DiagAdb):
+            logs = asyncio.run(adb_manager.pull_diagnostic_logs_over_adb("127.0.0.1", 5555))
+        self.assertIn("installed.txt", logs)
+        self.assertIn("install.log", logs)
 
 
 if __name__ == "__main__":

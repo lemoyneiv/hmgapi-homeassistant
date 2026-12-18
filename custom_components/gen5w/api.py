@@ -752,16 +752,18 @@ class Gen5wAdminAdbView(HomeAssistantView):
 
             return web.json_response({"ok": False, "error": f"Unknown ADB action: {action}"}, status=400)
         except Gen5wAdbError as err:
+            err_msg = str(err) or type(err).__name__
             await coord.async_log_activity(
                 "adb",
                 "ADB",
                 action or "adb",
                 f"Wireless ADB {action} failed",
                 status="error",
-                detail=str(err)[:200],
+                detail=err_msg[:200],
             )
-            return web.json_response({"ok": False, "error": str(err)}, status=502)
+            return web.json_response({"ok": False, "error": err_msg}, status=502)
         except Exception as err:
+            err_msg = str(err) or type(err).__name__
             _LOGGER.exception("Gen5W Wireless ADB action '%s' failed", action)
             await coord.async_log_activity(
                 "adb",
@@ -769,9 +771,9 @@ class Gen5wAdminAdbView(HomeAssistantView):
                 action or "adb",
                 f"Wireless ADB {action} failed",
                 status="error",
-                detail=str(err)[:200],
+                detail=err_msg[:200],
             )
-            return web.json_response({"ok": False, "error": str(err)}, status=500)
+            return web.json_response({"ok": False, "error": err_msg}, status=500)
 
 
 class Gen5wAdminAdbUploadView(HomeAssistantView):
@@ -1029,7 +1031,8 @@ class Gen5wAdminGithubUploadView(HomeAssistantView):
                     adb_logs = await pull_diagnostic_logs_over_adb(host, port)
                     adb_status = f"captured {len(adb_logs)} live file(s) from {host}:{port}"
                 except Exception as err:
-                    adb_status = f"skipped (head unit asleep/unreachable over ADB: {err})"
+                    err_msg = str(err) or type(err).__name__
+                    adb_status = f"skipped (head unit asleep/unreachable over ADB: {err_msg})"
 
         def _package_and_upload_sync() -> dict[str, Any]:
             sessions, archive_paths = select_archives_for_upload(coord.store, scope=scope, session_id=session_id)
