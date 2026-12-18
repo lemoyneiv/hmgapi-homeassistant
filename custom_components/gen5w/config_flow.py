@@ -18,6 +18,7 @@ from .adb_manager import (
 )
 from .const import (
     CONF_ADB_PORT,
+    CONF_AUTO_INSTALL_STAGED,
     CONF_CAR_IP,
     CONF_DISABLE_OPENLINK_ON_BOOTSTRAP,
     CONF_ELECTRICITY_DELIVERY_CENTS,
@@ -29,6 +30,7 @@ from .const import (
     CONF_GITHUB_LOGS_SCRUB,
     CONF_GITHUB_LOGS_TOKEN,
     CONF_HA_URL,
+    CONF_INCLUDE_PRERELEASES,
     CONF_PRICE_ENTITY,
     CONF_QUICK_ACTIONS,
     CONF_SCOPED_TOKEN,
@@ -124,6 +126,8 @@ class Gen5wConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         mod_zip_bytes=zip_bytes,
                         disable_openlink=disable_openlink,
                     )
+                    if not res.get("ok"):
+                        raise RuntimeError(str(res.get("error") or "; ".join(res.get("steps", [])) or "Bootstrap failed"))
                     self._bootstrap_summary = "Wireless ADB bootstrap succeeded:\n• " + "\n• ".join(
                         res.get("steps", [])
                     )
@@ -235,6 +239,12 @@ class Gen5wOptionsFlow(config_entries.OptionsFlow):
                 vol.Optional(CONF_UNLOCK_PIN, default=str(cur.get(CONF_UNLOCK_PIN, ""))): str,
                 vol.Optional(CONF_QUICK_ACTIONS, default=str(cur.get(CONF_QUICK_ACTIONS, ""))): str,
                 vol.Optional(CONF_ENABLE_DEV_ADB, default=bool(cur.get(CONF_ENABLE_DEV_ADB, False))): bool,
+                vol.Optional(
+                    CONF_INCLUDE_PRERELEASES, default=bool(cur.get(CONF_INCLUDE_PRERELEASES, False))
+                ): bool,
+                vol.Optional(
+                    CONF_AUTO_INSTALL_STAGED, default=bool(cur.get(CONF_AUTO_INSTALL_STAGED, False))
+                ): bool,
                 vol.Optional(CONF_GITHUB_LOGS_REPO, default=str(cur.get(CONF_GITHUB_LOGS_REPO, ""))): str,
                 vol.Optional(
                     CONF_GITHUB_LOGS_BRANCH,

@@ -14,6 +14,7 @@ from typing import Any, Callable
 from .const import (
     COMMAND_QUEUE_TTL_SEC,
     CONF_ADB_PORT,
+    CONF_AUTO_INSTALL_STAGED,
     CONF_CAR_IP,
     CONF_ELECTRICITY_DELIVERY_CENTS,
     CONF_ENABLE_DEV_ADB,
@@ -24,6 +25,7 @@ from .const import (
     CONF_GITHUB_LOGS_SCRUB,
     CONF_GITHUB_LOGS_TOKEN,
     CONF_HA_URL,
+    CONF_INCLUDE_PRERELEASES,
     CONF_PRICE_ENTITY,
     CONF_QUICK_ACTIONS,
     CONF_SCOPED_TOKEN,
@@ -43,6 +45,12 @@ from .const import (
     EVENT_COMMAND_ACK,
     EVENT_TRIP_UPLOADED,
     MAX_QUEUED_COMMANDS,
+    STAGING_SUBDIR,
+)
+from .adb_manager import (
+    annotate_package_with_installed,
+    inspect_mod_package,
+    install_mod_zips_batch_over_adb,
 )
 from .analytics import compute_rollup_metrics
 from .statistics import async_backfill_trip_statistics
@@ -138,9 +146,12 @@ class Gen5wVehicleCoordinator:
         self._state_file = self.store.vehicle_dir / "latest_state.json"
         self._queue_file = self.store.vehicle_dir / "command_queue.json"
         self._action_log_file = self.store.vehicle_dir / "action_log.json"
+        self.staging_dir = self.store.vehicle_dir / STAGING_SUBDIR
+        self._staged_meta_file = self.staging_dir / "queue.json"
 
         self.state: dict[str, Any] = {}
         self.queued_commands: list[dict[str, Any]] = []
+        self.staged_packages: list[dict[str, Any]] = []
         self.action_log: list[dict[str, Any]] = []
         self.online: bool = False
         self.last_seen_ts: float = 0.0
@@ -151,6 +162,8 @@ class Gen5wVehicleCoordinator:
 
         self._active_ws: Any | None = None
         self._listeners: list[Callable[[], None]] = []
+        self._adb_lock = asyncio.Lock()
+        self._last_auto_stage_attempt: float = 0.0
 
         if not defer_io:
             self._load_from_disk_sync()
@@ -166,6 +179,7 @@ class Gen5wVehicleCoordinator:
         self.last_seen_ts = float(self.state.get("last_seen_ts") or 0.0)
         saved_until = float(self.state.get("_keep_awake_until_ts") or 0.0)
         self.keep_awake_until_ts = saved_until if saved_until > time.time() else 0.0
+        self.staged_packages = self.list_staged_packages_sync()
 
     async def async_initialize(self) -> None:
         """Load persisted state, command queue, and archive index on an executor thread."""
@@ -195,6 +209,14 @@ class Gen5wVehicleCoordinator:
     @property
     def dev_adb_enabled(self) -> bool:
         return bool(self.entry.options.get(CONF_ENABLE_DEV_ADB, False))
+
+    @property
+    def include_prereleases(self) -> bool:
+        return bool(self.entry.options.get(CONF_INCLUDE_PRERELEASES, False))
+
+    @property
+    def auto_install_staged(self) -> bool:
+        return bool(self.entry.options.get(CONF_AUTO_INSTALL_STAGED, False))
 
     @property
     def github_logs_repo(self) -> str:
@@ -493,6 +515,7 @@ class Gen5wVehicleCoordinator:
             self.state = payload
             await self._save_json_async(self._state_file, self.state)
             self.notify_listeners()
+            self._maybe_schedule_auto_staged_install(payload)
 
         elif msg_type == "command_ack":
             cmd_id = str(payload.get("id") or "")
@@ -761,6 +784,382 @@ class Gen5wVehicleCoordinator:
         )
         self.notify_listeners()
         return rec
+
+    async def async_request_short_keep_awake(self, minutes: int = 10) -> None:
+        """Best-effort live keep-awake bump before large ADB installs so the car stays awake mid-transfer."""
+        if not self.online or self._active_ws is None:
+            return
+        if self.keep_awake_until_ts >= time.time() + minutes * 60:
+            return
+        try:
+            await self.async_send_or_queue_command(
+                "keep_awake",
+                {"minutes": minutes},
+                queue_if_asleep=False,
+                source="ADB",
+            )
+        except Exception as err:
+            _LOGGER.debug("Best-effort ADB keep-awake skipped: %s", err)
+
+    async def async_update_installed_mods_cache(self, installed_mods: dict[str, Any]) -> None:
+        """Refresh the cached installed_mods map inside latest_state.json after a live ADB query or install."""
+        if not isinstance(installed_mods, dict):
+            return
+        self.state["installed_mods"] = installed_mods
+        mods_map = installed_mods.get("mods") if isinstance(installed_mods.get("mods"), dict) else {}
+        self_entry = mods_map.get("hmgapi-homeassistant") if isinstance(mods_map, dict) else None
+        if isinstance(self_entry, dict) and self_entry.get("version"):
+            self.state["mod_version"] = str(self_entry["version"])
+        await self._save_json_async(self._state_file, self.state)
+        self.notify_listeners()
+
+    def list_staged_packages_sync(self) -> list[dict[str, Any]]:
+        """List staged .zip packages (including any dropped directly into the vehicle staging folder)."""
+        if not self.staging_dir.is_dir():
+            return []
+        saved_raw = self._load_json(self._staged_meta_file, [])
+        by_file: dict[str, dict[str, Any]] = {}
+        if isinstance(saved_raw, list):
+            for rec in saved_raw:
+                if isinstance(rec, dict) and rec.get("stored_filename"):
+                    by_file[str(rec["stored_filename"])] = dict(rec)
+
+        discovered: list[dict[str, Any]] = []
+        changed = False
+        zip_files = sorted(self.staging_dir.glob("*.zip"))
+        present_names = {p.name for p in zip_files}
+        if any(k not in present_names for k in by_file):
+            changed = True
+
+        for zpath in zip_files:
+            try:
+                st = zpath.stat()
+            except OSError:
+                continue
+            existing = by_file.get(zpath.name)
+            if existing and int(existing.get("disk_size") or 0) == st.st_size and existing.get("staged_id"):
+                rec = dict(existing)
+            else:
+                try:
+                    raw = zpath.read_bytes()
+                    info = inspect_mod_package(zpath.name, raw)
+                    info.pop("payload_bytes", None)
+                except Exception as err:
+                    info = {"valid": False, "error": str(err), "format": "invalid", "id": "", "version": ""}
+                rec = {
+                    **info,
+                    "staged_id": uuid.uuid4().hex[:10],
+                    "stored_filename": zpath.name,
+                    "filename": zpath.name,
+                    "disk_size": st.st_size,
+                    "force": False,
+                    "any_car": False,
+                    "restart_services_opt": True,
+                    "source": "Folder",
+                    "staged_at": int(st.st_mtime),
+                    "last_error": "",
+                }
+                changed = True
+            discovered.append(rec)
+
+        discovered.sort(key=lambda r: (int(r.get("staged_at") or 0), str(r.get("stored_filename") or "")))
+        if changed:
+            try:
+                self._write_atomic_sync(self._staged_meta_file, json.dumps(discovered, indent=2))
+            except Exception as err:
+                _LOGGER.debug("Failed saving staging metadata: %s", err)
+
+        installed_mods = self.state.get("installed_mods")
+        return [annotate_package_with_installed(r, installed_mods) for r in discovered]
+
+    async def async_refresh_staged_packages(self) -> list[dict[str, Any]]:
+        if self.hass is not None:
+            items = await self.hass.async_add_executor_job(self.list_staged_packages_sync)
+        else:
+            items = self.list_staged_packages_sync()
+        self.staged_packages = items
+        return items
+
+    async def async_stage_package(
+        self,
+        filename: str,
+        zip_bytes: bytes,
+        *,
+        force: bool = False,
+        any_car: bool = False,
+        restart_services: bool = True,
+        source: str = "Sidebar",
+    ) -> dict[str, Any]:
+        """Validate and save a .zip package into the per-vehicle staging folder (deduplicating by package id)."""
+        if self.hass is not None:
+            info = await self.hass.async_add_executor_job(inspect_mod_package, filename, zip_bytes)
+        else:
+            info = inspect_mod_package(filename, zip_bytes)
+        if not info.get("valid"):
+            raise ValueError(str(info.get("error") or "Invalid package archive"))
+        info.pop("payload_bytes", None)
+
+        safe_base = "".join(c for c in Path(filename).name if c.isalnum() or c in "._-").lstrip(".") or "mod.zip"
+        if not safe_base.lower().endswith(".zip"):
+            safe_base += ".zip"
+        pkg_id = str(info.get("id") or "")
+        staged_id = uuid.uuid4().hex[:10]
+        stored_name = f"{staged_id}__{safe_base}"
+
+        def _write_sync() -> list[dict[str, Any]]:
+            self.staging_dir.mkdir(parents=True, exist_ok=True)
+            saved_raw = self._load_json(self._staged_meta_file, [])
+            kept: list[dict[str, Any]] = []
+            if isinstance(saved_raw, list):
+                for rec in saved_raw:
+                    if not isinstance(rec, dict):
+                        continue
+                    old_file = str(rec.get("stored_filename") or "")
+                    if pkg_id and rec.get("id") == pkg_id and old_file:
+                        try:
+                            (self.staging_dir / old_file).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        continue
+                    kept.append(rec)
+            dest = self.staging_dir / stored_name
+            tmp = dest.with_suffix(".zip.tmp")
+            tmp.write_bytes(zip_bytes)
+            tmp.replace(dest)
+            new_rec = {
+                **info,
+                "staged_id": staged_id,
+                "stored_filename": stored_name,
+                "filename": Path(filename).name,
+                "disk_size": len(zip_bytes),
+                "force": bool(force),
+                "any_car": bool(any_car),
+                "restart_services_opt": bool(restart_services),
+                "source": source,
+                "staged_at": int(time.time()),
+                "last_error": "",
+            }
+            kept.append(new_rec)
+            self._write_atomic_sync(self._staged_meta_file, json.dumps(kept, indent=2))
+            return self.list_staged_packages_sync()
+
+        if self.hass is not None:
+            self.staged_packages = await self.hass.async_add_executor_job(_write_sync)
+        else:
+            self.staged_packages = _write_sync()
+
+        created = next((r for r in self.staged_packages if r.get("staged_id") == staged_id), info)
+        label = " ".join(p for p in (pkg_id or safe_base, info.get("version")) if p)
+        await self.async_log_activity(
+            "adb",
+            source,
+            "stage_zip",
+            f"Staged {label} for next wake",
+            status="queued",
+            detail=str(info.get("format") or "mod"),
+        )
+        return created
+
+    async def async_remove_staged_package(self, staged_id: str) -> bool:
+        """Delete a staged package from disk and remove it from queue.json."""
+        def _remove_sync() -> tuple[bool, list[dict[str, Any]]]:
+            if not self.staging_dir.is_dir():
+                return False, []
+            saved_raw = self._load_json(self._staged_meta_file, [])
+            removed = False
+            kept: list[dict[str, Any]] = []
+            if isinstance(saved_raw, list):
+                for rec in saved_raw:
+                    if isinstance(rec, dict) and rec.get("staged_id") == staged_id:
+                        fname = str(rec.get("stored_filename") or "")
+                        if fname:
+                            try:
+                                (self.staging_dir / fname).unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                        removed = True
+                        continue
+                    kept.append(rec)
+            if removed:
+                self._write_atomic_sync(self._staged_meta_file, json.dumps(kept, indent=2))
+            return removed, self.list_staged_packages_sync()
+
+        if self.hass is not None:
+            removed, items = await self.hass.async_add_executor_job(_remove_sync)
+        else:
+            removed, items = _remove_sync()
+        self.staged_packages = items
+        if removed:
+            self.notify_listeners()
+        return removed
+
+    async def async_install_staged_packages(
+        self,
+        *,
+        host: str | None = None,
+        port: int | None = None,
+        staged_ids: list[str] | None = None,
+        source: str = "Sidebar",
+    ) -> dict[str, Any]:
+        """Install staged .zip packages over ADB; removes succeeded files and preserves failed ones with last_error."""
+        target_host = str(host or self.car_ip).strip()
+        target_port = int(port or self.adb_port)
+        if not target_host:
+            return {"ok": False, "error": "No Car Home Wi-Fi IP known yet", "results": []}
+
+        async with self._adb_lock:
+            items = await self.async_refresh_staged_packages()
+            id_filter = set(staged_ids) if staged_ids else None
+            selected = [r for r in items if (id_filter is None or r.get("staged_id") in id_filter)]
+            if not selected:
+                return {"ok": True, "error": "", "results": [], "installed_count": 0, "failed_count": 0}
+
+            await self.async_request_short_keep_awake(10)
+
+            # Group by (force, any_car, restart_services_opt) so compatible packages share one `engine apply`.
+            groups: dict[tuple[bool, bool, bool], list[dict[str, Any]]] = {}
+            for rec in selected:
+                key = (
+                    bool(rec.get("force", False)),
+                    bool(rec.get("any_car", False)),
+                    bool(rec.get("restart_services_opt", True)),
+                )
+                groups.setdefault(key, []).append(rec)
+
+            all_results: list[dict[str, Any]] = []
+            succeeded_ids: set[str] = set()
+            errors_by_id: dict[str, str] = {}
+            reboot_recommended = False
+            reboot_reasons: list[str] = []
+            restarted_services: list[str] = []
+
+            for (force, any_car, restart_svc), recs in groups.items():
+                payloads: list[tuple[str, bytes]] = []
+                rec_by_name: dict[str, dict[str, Any]] = {}
+                for rec in recs:
+                    zpath = self.staging_dir / str(rec["stored_filename"])
+                    if not zpath.is_file():
+                        errors_by_id[str(rec["staged_id"])] = "Staged file missing on disk"
+                        continue
+                    raw = (
+                        await self.hass.async_add_executor_job(zpath.read_bytes)
+                        if self.hass is not None
+                        else zpath.read_bytes()
+                    )
+                    tag_name = str(rec["stored_filename"])
+                    payloads.append((tag_name, raw))
+                    rec_by_name[tag_name] = rec
+                if not payloads:
+                    continue
+                try:
+                    batch = await install_mod_zips_batch_over_adb(
+                        target_host,
+                        target_port,
+                        payloads,
+                        force=force,
+                        any_car=any_car,
+                        restart_services=restart_svc,
+                    )
+                except Exception as err:
+                    for rec in recs:
+                        errors_by_id[str(rec["staged_id"])] = str(err)
+                    all_results.append({"ok": False, "error": str(err)})
+                    continue
+
+                reboot_recommended = reboot_recommended or bool(batch.get("reboot_recommended"))
+                reboot_reasons.extend(batch.get("reboot_reasons") or [])
+                restarted_services.extend(batch.get("restarted_services") or [])
+                batch_apply_failed = not batch.get("ok") and batch.get("stage") == "apply"
+
+                for res in batch.get("results") or []:
+                    all_results.append(res)
+                    rec = rec_by_name.get(str(res.get("filename") or ""))
+                    if rec is None:
+                        continue
+                    sid = str(rec["staged_id"])
+                    if res.get("ok") and not batch_apply_failed:
+                        succeeded_ids.add(sid)
+                    else:
+                        errors_by_id[sid] = str(res.get("error") or batch.get("error") or "Install failed")
+
+            def _finalize_sync() -> list[dict[str, Any]]:
+                saved_raw = self._load_json(self._staged_meta_file, [])
+                kept: list[dict[str, Any]] = []
+                if isinstance(saved_raw, list):
+                    for rec in saved_raw:
+                        if not isinstance(rec, dict):
+                            continue
+                        sid = str(rec.get("staged_id") or "")
+                        if sid in succeeded_ids:
+                            fname = str(rec.get("stored_filename") or "")
+                            if fname:
+                                try:
+                                    (self.staging_dir / fname).unlink(missing_ok=True)
+                                except OSError:
+                                    pass
+                            continue
+                        if sid in errors_by_id:
+                            rec["last_error"] = errors_by_id[sid][:300]
+                        kept.append(rec)
+                if self.staging_dir.is_dir():
+                    self._write_atomic_sync(self._staged_meta_file, json.dumps(kept, indent=2))
+                return self.list_staged_packages_sync()
+
+            if self.hass is not None:
+                self.staged_packages = await self.hass.async_add_executor_job(_finalize_sync)
+            else:
+                self.staged_packages = _finalize_sync()
+
+            ok = len(errors_by_id) == 0
+            detail = f"{len(succeeded_ids)} installed, {len(errors_by_id)} failed"
+            if reboot_recommended:
+                detail += " • reboot recommended"
+            await self.async_log_activity(
+                "adb",
+                source,
+                "staged_install",
+                f"Installed staged package(s) ({len(succeeded_ids)}/{len(selected)})",
+                status="ok" if ok else "error",
+                detail=detail,
+            )
+            return {
+                "ok": ok,
+                "error": "" if ok else "; ".join(errors_by_id.values())[:300],
+                "installed_count": len(succeeded_ids),
+                "failed_count": len(errors_by_id),
+                "results": all_results,
+                "restarted_services": list(dict.fromkeys(restarted_services)),
+                "reboot_recommended": reboot_recommended,
+                "reboot_reasons": list(dict.fromkeys(reboot_reasons)),
+                "staged_packages": self.staged_packages,
+            }
+
+    def _maybe_schedule_auto_staged_install(self, payload: dict[str, Any]) -> None:
+        if not self.auto_install_staged or self._adb_lock.locked():
+            return
+        if not self.staged_packages or not self.car_ip:
+            return
+        net = payload.get("network") if isinstance(payload.get("network"), dict) else {}
+        veh = payload.get("vehicle") if isinstance(payload.get("vehicle"), dict) else {}
+        if not net.get("adb_active"):
+            return
+        if str(veh.get("power_mode") or "").lower() == "driving":
+            return
+        pending = [r for r in self.staged_packages if r.get("valid") and not r.get("last_error")]
+        if not pending:
+            return
+        now = time.time()
+        if now - self._last_auto_stage_attempt < 300.0:
+            return
+        self._last_auto_stage_attempt = now
+        if self.hass is not None and hasattr(self.hass, "async_create_task"):
+            self.hass.async_create_task(self._async_auto_drain_staged([str(r["staged_id"]) for r in pending]))
+
+    async def _async_auto_drain_staged(self, staged_ids: list[str]) -> None:
+        try:
+            await self.async_install_staged_packages(staged_ids=staged_ids, source="AutoWake")
+        except Exception as err:
+            _LOGGER.warning("Gen5W auto-install of staged packages failed: %s", err)
 
     def _prune_expired_commands(self) -> None:
         cutoff = int(time.time()) - COMMAND_QUEUE_TTL_SEC

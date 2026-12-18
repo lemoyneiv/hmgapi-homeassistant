@@ -15,6 +15,7 @@ from .adb_manager import (
     download_url_bytes_sync,
     fetch_latest_github_release_sync,
     install_mod_zip_over_adb,
+    version_is_newer,
 )
 from .const import DOMAIN, MOD_ID, VERSION
 from .coordinator import Gen5wVehicleCoordinator
@@ -54,6 +55,9 @@ class Gen5wModUpdateEntity(Gen5wBaseEntity, UpdateEntity):
             return str(rel["version"])
         return self.installed_version
 
+    def version_is_newer(self, latest_version: str, installed_version: str) -> bool:
+        return version_is_newer(latest_version, installed_version)
+
     @property
     def release_url(self) -> str | None:
         rel = self.coordinator.latest_github_release
@@ -64,7 +68,12 @@ class Gen5wModUpdateEntity(Gen5wBaseEntity, UpdateEntity):
         return str(rel.get("body") or "") if rel else None
 
     async def async_update(self) -> None:
-        rel = await self.hass.async_add_executor_job(fetch_latest_github_release_sync)
+        rel = await self.hass.async_add_executor_job(
+            lambda: fetch_latest_github_release_sync(
+                include_prereleases=self.coordinator.include_prereleases,
+                token=self.coordinator.github_logs_token,
+            )
+        )
         if rel:
             self.coordinator.latest_github_release = rel
 
@@ -73,15 +82,25 @@ class Gen5wModUpdateEntity(Gen5wBaseEntity, UpdateEntity):
         if not host:
             raise HomeAssistantError("Car Home Wi-Fi IP is unknown; wait for Home Wi-Fi connection first")
         rel = self.coordinator.latest_github_release or await self.hass.async_add_executor_job(
-            fetch_latest_github_release_sync
+            lambda: fetch_latest_github_release_sync(
+                include_prereleases=self.coordinator.include_prereleases,
+                token=self.coordinator.github_logs_token,
+            )
         )
         if not rel or not rel.get("asset_url"):
             raise HomeAssistantError("No signed mod .zip found on latest GitHub Release")
+        ver = str(rel.get("version") or "latest")
+        if ver != "latest" and version is None and not version_is_newer(ver, self.installed_version):
+            raise HomeAssistantError(
+                f"Refusing to overwrite {self.installed_version} with {ver} (not newer)"
+            )
         zip_bytes = await self.hass.async_add_executor_job(download_url_bytes_sync, rel["asset_url"])
-        ver = rel.get("version") or "latest"
-        await install_mod_zip_over_adb(
+        res = await install_mod_zip_over_adb(
             host,
             self.coordinator.adb_port,
             f"{MOD_ID}-v{ver}.hmgapi.zip",
             zip_bytes,
+            force=bool(version),
         )
+        if not res.get("ok"):
+            raise HomeAssistantError(str(res.get("error") or res.get("output") or "ADB mod install failed"))

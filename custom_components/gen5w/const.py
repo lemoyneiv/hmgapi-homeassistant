@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 DOMAIN = "gen5w"
-VERSION = "0.1.14"
+VERSION = "0.1.15"
 GITHUB_REPO = "lemoyneiv/hmgapi-homeassistant"
 MOD_ID = "hmgapi-homeassistant"
 LEGACY_OPENLINK_MOD_ID = "hmgapi-openlink"
@@ -17,6 +17,8 @@ CONF_ADB_PORT = "adb_port"
 CONF_UNLOCK_PIN = "unlock_pin"
 CONF_QUICK_ACTIONS = "quick_actions"
 CONF_ENABLE_DEV_ADB = "enable_dev_adb"
+CONF_INCLUDE_PRERELEASES = "include_prereleases"
+CONF_AUTO_INSTALL_STAGED = "auto_install_staged"
 CONF_DISABLE_OPENLINK_ON_BOOTSTRAP = "disable_openlink"
 CONF_GITHUB_LOGS_REPO = "github_logs_repo"
 CONF_GITHUB_LOGS_BRANCH = "github_logs_branch"
@@ -38,6 +40,8 @@ DEFAULT_EVSE_ENERGY_ENTITY = "sensor.front_room_black_energy_today"
 DEFAULT_SECONDARY_EVSE_ENERGY_ENTITY = "sensor.front_room_white_energy_today"
 COMMAND_QUEUE_TTL_SEC = 12 * 3600
 MAX_QUEUED_COMMANDS = 25
+MAX_MOD_UPLOAD_BYTES = 128 * 1024 * 1024
+STAGING_SUBDIR = "staging"
 
 EVENT_BUTTON_PRESSED = "gen5w_button_pressed"
 EVENT_TRIP_UPLOADED = "gen5w_trip_uploaded"

@@ -24,6 +24,31 @@ class Gen5wGaragePanel extends HTMLElement {
     this._logFilter = "";
     this._toast = null; // { kind: "ok"|"info"|"err", text: string }
     this._adbOutput = "";
+    this._adbOutputKind = "info";
+    this._adbOutputTitle = "";
+    this._adbOutputFilename = "adb-output.txt";
+    this._adbRebootPrompt = null;
+    this._adbIpDraft = null;
+    this._adbTab = "mods"; // "mods" | "logs" | "screenshots" | "shell"
+    this._adbLogSource = "logcat";
+    this._adbLogLines = "500";
+    this._adbCarReport = null;
+    this._adbLiveStatus = null;
+    this._adbPendingFiles = null;
+    this._adbPreview = null;
+    this._adbOptForce = false;
+    this._adbOptAnyCar = false;
+    this._adbOptRestart = true;
+    this._adbDragOver = false;
+    this._adbShowUrlBar = false;
+    this._adbUrlInput = "";
+    this._adbGhRepo = "lemoyneiv/hmgapi-homeassistant";
+    this._adbGhPre = null;
+    this._adbGhReleases = [];
+    this._adbGhSelectedUrl = "";
+    this._adbScreenshots = [];
+    this._adbScreenshotsScanned = false;
+    this._adbShellCmd = "";
     this._busy = false;
     this._ghScope = "24h";
     this._ghNote = "";
@@ -61,6 +86,7 @@ class Gen5wGaragePanel extends HTMLElement {
       window.clearInterval(this._pollTimer);
       this._pollTimer = null;
     }
+    this._revokeScreenshotUrls();
   }
 
   _readSaved(key, fallback) {
@@ -277,6 +303,18 @@ class Gen5wGaragePanel extends HTMLElement {
     this._selectedSessionId = "";
     this._sessionDetail = null;
     this._adbOutput = "";
+    this._adbOutputKind = "info";
+    this._adbOutputTitle = "";
+    this._adbRebootPrompt = null;
+    this._adbIpDraft = null;
+    this._adbCarReport = null;
+    this._adbLiveStatus = null;
+    this._adbPendingFiles = null;
+    this._adbPreview = null;
+    this._adbGhPre = null;
+    this._revokeScreenshotUrls();
+    this._adbScreenshots = [];
+    this._adbScreenshotsScanned = false;
     this._toast = null;
     this._ghIncludeAdb = null;
     this._ghScrub = null;
@@ -476,10 +514,10 @@ class Gen5wGaragePanel extends HTMLElement {
           note: this._ghNote,
           include_adb: this._ghIncludeAdb,
           scrub_pii: this._ghScrub,
-          car_ip: (ipInput && ipInput.value.trim()) || v.car_ip || "",
+          car_ip: this._adbCarIp(v),
         }),
       });
-      const data = await res.json();
+      const data = await this._readJsonSafe(res);
       if (!res.ok || !data || !data.ok) {
         this._ghError = (data && data.error) || `Upload failed (HTTP ${res.status})`;
         this._ghStatus = "";
@@ -497,13 +535,124 @@ class Gen5wGaragePanel extends HTMLElement {
     }
   }
 
+  _isAdmin(v) {
+    if (v && v.is_admin === false) return false;
+    if (this._hass && this._hass.user && this._hass.user.is_admin === false) return false;
+    return true;
+  }
+
+  _adbCarIp(v) {
+    const draft = this._adbIpDraft !== null ? String(this._adbIpDraft).trim() : "";
+    if (draft) return draft;
+    const ipInput = this.shadowRoot && this.shadowRoot.getElementById("adb-ip-input");
+    const typed = ipInput ? ipInput.value.trim() : "";
+    return typed || (v && v.car_ip) || "";
+  }
+
+  async _readJsonSafe(res) {
+    const text = await res.text();
+    try {
+      return JSON.parse(text);
+    } catch (_) {
+      const snippet = (text || "").replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 240);
+      return { ok: false, error: `HTTP ${res.status}${snippet ? `: ${snippet}` : ""}` };
+    }
+  }
+
+  _fmtBytes(bytes) {
+    const n = Number(bytes) || 0;
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  _downloadTextFile(content, filename, mime = "text/plain;charset=utf-8") {
+    const blob = new Blob([content || ""], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename || "download.txt";
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  _revokeScreenshotUrls() {
+    for (const s of this._adbScreenshots || []) {
+      if (s && s.blobUrl) {
+        try {
+          URL.revokeObjectURL(s.blobUrl);
+        } catch (_) {}
+        s.blobUrl = "";
+      }
+    }
+  }
+
+  _setAdbOutput(kind, title, text, filename = "adb-output.txt") {
+    this._adbOutputKind = kind;
+    this._adbOutputTitle = title;
+    this._adbOutput = text;
+    this._adbOutputFilename = filename;
+  }
+
+  _formatInstallResponse(data) {
+    const results = Array.isArray(data.results) ? data.results : data.package_id || data.filename ? [data] : [];
+    const lines = [];
+    for (const r of results) {
+      const statusTag = r.ok ? "[OK]" : "[FAIL]";
+      const pkg = [r.package_id || r.filename, r.package_version].filter(Boolean).join(" ");
+      const unwrap = Array.isArray(r.unwrapped_from) && r.unwrapped_from.length
+        ? ` (unwrapped from ${r.unwrapped_from.join(" → ")})`
+        : "";
+      const fmt = r.is_hmgapi_core ? "HMG-API core" : r.package_format === "nemesis" ? "NEMESIS" : "HMG-API mod";
+      lines.push(`${statusTag} ${pkg} [${fmt}]${unwrap}`);
+      if (r.error) lines.push(`  Error: ${r.error}`);
+      if (r.output) lines.push(r.output.trim());
+    }
+    if (data.apply_output) {
+      lines.push("--- engine apply / apps ---");
+      lines.push(String(data.apply_output).trim());
+    }
+    if (Array.isArray(data.restarted_services) && data.restarted_services.length) {
+      lines.push(`Restarted services: ${data.restarted_services.join(", ")}`);
+    }
+    if (Array.isArray(data.warnings) && data.warnings.length) {
+      lines.push("Warnings:");
+      for (const w of data.warnings) lines.push(`  ⚠ ${w}`);
+    }
+    if (data.reboot_recommended) {
+      const reasons = Array.isArray(data.reboot_reasons) && data.reboot_reasons.length
+        ? data.reboot_reasons.join(", ")
+        : "runtime changes applied";
+      lines.push(`⚠ Reboot recommended: ${reasons}`);
+      this._adbRebootPrompt = { reasons: data.reboot_reasons || [reasons], gearUnknown: false };
+    } else {
+      this._adbRebootPrompt = null;
+    }
+    const ok = Boolean(data.ok);
+    const hasWarn = Array.isArray(data.warnings) && data.warnings.length > 0;
+    const kind = !ok ? "err" : hasWarn || data.reboot_recommended ? "warn" : "ok";
+    const title = !ok
+      ? `Install failed${data.error ? ` — ${data.error}` : ""}`
+      : results.length === 1
+      ? `Installed ${[results[0].package_id || results[0].filename, results[0].package_version].filter(Boolean).join(" ")}${hasWarn ? " (with warnings)" : ""}`
+      : `Installed ${results.filter((r) => r.ok).length}/${results.length} package(s)${hasWarn ? " (with warnings)" : ""}`;
+    this._setAdbOutput(kind, title, lines.join("\n") || (ok ? "OK" : data.error || "Failed"), "gen5w-install.log");
+  }
+
   async _runAdbAction(action, extra = {}) {
     const v = this._currentVehicle();
-    if (!v || this._busy) return;
-    const ipInput = this.shadowRoot.getElementById("adb-ip-input");
-    const carIp = (ipInput && ipInput.value.trim()) || v.car_ip || "";
+    if (!v || this._busy) return null;
+    const carIp = this._adbCarIp(v);
     this._busy = true;
-    this._adbOutput = `Running Wireless ADB '${action}' against ${carIp || "(no IP)"}:${v.adb_port}...`;
+    const offlineActions = new Set(["github_releases", "staged_list", "staged_remove"]);
+    const isOffline = offlineActions.has(action) || (action === "install_url" && extra.stage);
+    this._setAdbOutput(
+      "info",
+      `Running '${action}'...`,
+      isOffline
+        ? `Running '${action}'...`
+        : `Running Wireless ADB '${action}' against ${carIp || "(no IP)"}:${v.adb_port}...`
+    );
     this._updateView();
     try {
       const res = await this._apiFetch(`/api/gen5w/admin/adb/${encodeURIComponent(v.vehicle_id)}`, {
@@ -511,44 +660,287 @@ class Gen5wGaragePanel extends HTMLElement {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action, car_ip: carIp, ...extra }),
       });
-      const data = await res.json();
-      if (!data.ok) {
-        this._adbOutput = `ADB ${action} error: ${data.error || JSON.stringify(data)}`;
+      const data = await this._readJsonSafe(res);
+      if (action === "install_zip" || action === "staged_install" || (action === "install_url" && !extra.stage)) {
+        this._formatInstallResponse(data);
+      } else if (!data.ok) {
+        if (action === "reboot" && data.gear_unknown) {
+          this._adbRebootPrompt = { reasons: [data.error], gearUnknown: true };
+        }
+        this._setAdbOutput(
+          "err",
+          `ADB ${action} failed`,
+          data.error || data.output || JSON.stringify(data, null, 2)
+        );
       } else if (action === "bootstrap") {
-        this._adbOutput = "Wireless ADB Bootstrap complete:\n• " + (data.steps || []).join("\n• ");
-      } else if (action === "logcat") {
-        this._adbOutput = data.logcat || "(empty logcat)";
+        this._setAdbOutput(
+          "ok",
+          "Wireless ADB Bootstrap complete",
+          "• " + (data.steps || []).join("\n• "),
+          "gen5w-bootstrap.log"
+        );
+      } else if (action === "logcat" || action === "pull_log") {
+        const lbl = data.label || "log";
+        this._setAdbOutput(
+          "ok",
+          `Pulled ${lbl} (${data.line_count || 0} lines)`,
+          data.text || data.logcat || "(empty log)",
+          `${lbl}.log`
+        );
       } else if (action === "car_report") {
-        this._adbOutput = `Pulled ${data.filename}:\n` + JSON.stringify(data.report, null, 2).slice(0, 6000);
-      } else if (action === "install_zip") {
-        const fmtLabel = data.package_format === "nemesis" ? "NEMESIS package" : "HMG-API mod";
-        const pkgDesc = [data.package_id || data.filename, data.package_version].filter(Boolean).join(" ");
-        const rebootNote = data.reboot_recommended
-          ? "\n\n⚠ Reboot the head unit so the updated HMG-API core runtime loads."
-          : "";
-        this._adbOutput = `Installed (${fmtLabel}: ${pkgDesc}):\n${data.output || "OK"}${rebootNote}`;
+        this._adbCarReport = {
+          filename: data.filename || "car-report.json",
+          report: data.report,
+          md_filename: data.md_filename || "",
+          markdown: data.markdown || "",
+        };
+        const fullJson = JSON.stringify(data.report, null, 2);
+        const preview = fullJson.length > 20000
+          ? `${fullJson.slice(0, 20000)}\n\n... [truncated preview at 20,000 of ${fullJson.length} chars — use Download JSON for the complete report]`
+          : fullJson;
+        this._setAdbOutput(
+          "ok",
+          `Pulled ${data.filename}${data.md_filename ? " (+ Markdown)" : ""}`,
+          preview,
+          data.filename || "car-report.json"
+        );
+      } else if (action === "mods_status") {
+        this._adbLiveStatus = { ...data, fetched_at: Date.now() };
+        const svcCnt = (data.services || []).length;
+        const runningCnt = (data.services || []).filter((s) => s.state === "running").length;
+        this._setAdbOutput(
+          data.safe_mode || data.journal_pending ? "warn" : "ok",
+          `Live status refreshed — HMG-API ${data.hmgapi_version || "?"} • ${runningCnt}/${svcCnt} services running`,
+          data.engine_status || data.safe_status || "OK",
+          "hmgapi-status.txt"
+        );
+      } else if (action === "mod_toggle" || action === "service_ctl" || action === "engine_action") {
+        if (data.reboot_recommended) {
+          this._adbRebootPrompt = { reasons: ["Engine or mod change requires a head unit restart"], gearUnknown: false };
+        }
+        this._setAdbOutput("ok", `${action.replace(/_/g, " ")} succeeded`, data.output || "OK");
+      } else if (action === "reboot") {
+        this._adbRebootPrompt = null;
+        this._setAdbOutput("ok", "Head unit reboot triggered", data.output || "Restarting...");
+      } else if (action === "github_releases") {
+        this._adbGhReleases = data.releases || [];
+        const firstAsset = this._adbGhReleases.find((r) => r.asset_url);
+        const fallbackAsset = this._adbGhReleases.flatMap((r) => r.assets || []).find((a) => a && a.url);
+        this._adbGhSelectedUrl = firstAsset ? firstAsset.asset_url : fallbackAsset ? fallbackAsset.url : "";
+        this._setAdbOutput(
+          "ok",
+          `Loaded ${this._adbGhReleases.length} release(s) from ${data.repo}`,
+          this._adbGhReleases.length
+            ? this._adbGhReleases
+                .map((r) => `${r.tag_name}${r.prerelease ? " [pre-release]" : ""} — ${r.asset_name || "(no .zip asset)"}`)
+                .join("\n")
+            : "No matching releases found."
+        );
+      } else if (action === "install_url" && extra.stage) {
+        this._setAdbOutput("ok", "Staged package for next wake", `Queued ${data.package && (data.package.filename || data.package.id)}.`);
+      } else if (action === "staged_remove") {
+        this._setAdbOutput("info", "Removed staged package", "Removed from staging queue.");
+      } else if (action === "screenshots_list") {
+        this._revokeScreenshotUrls();
+        this._adbScreenshots = (data.screenshots || []).map((s) => ({ ...s, blobUrl: "" }));
+        this._adbScreenshotsScanned = true;
+        this._setAdbOutput(
+          "ok",
+          `Found ${this._adbScreenshots.length} screenshot(s)`,
+          this._adbScreenshots.map((s) => `${s.folder}/${s.filename} (${this._fmtBytes(s.size_bytes)})`).join("\n") ||
+            "No PNG screenshots found in /dev/synesthesia-screenshots or USB folders."
+        );
+      } else if (action === "shell") {
+        this._setAdbOutput(
+          "ok",
+          `Shell command exited 0`,
+          data.output || "(no output)",
+          "adb-shell.txt"
+        );
       } else {
-        this._adbOutput = JSON.stringify(data, null, 2);
+        this._setAdbOutput("ok", `ADB ${action} complete`, JSON.stringify(data, null, 2));
       }
       await this._loadVehicles(true);
+      return data;
     } catch (err) {
-      this._adbOutput = `ADB request failed: ${err}`;
+      this._setAdbOutput("err", `ADB ${action} request failed`, String(err));
+      return null;
     } finally {
       this._busy = false;
       this._updateView();
     }
   }
 
-  async _uploadModZip(file) {
-    if (!file) return;
-    const buf = await file.arrayBuffer();
-    const bytes = new Uint8Array(buf);
-    let bin = "";
-    for (let i = 0; i < bytes.length; i += 0x8000) {
-      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  async _runAdbBootstrap() {
+    const v = this._currentVehicle();
+    if (!v || this._busy) return;
+    if (
+      !window.confirm(
+        "Wireless Bootstrap & Pair is a one-time setup action that writes the car's Home Assistant config vault and checks the latest GitHub release. Continue?"
+      )
+    ) {
+      return;
     }
-    const zipB64 = btoa(bin);
-    await this._runAdbAction("install_zip", { filename: file.name, zip_b64: zipB64 });
+    const data = await this._runAdbAction("bootstrap", {
+      disable_openlink: true,
+      include_prereleases: Boolean(v.include_prereleases),
+      allow_downgrade: false,
+    });
+    if (data && data.downgrade_blocked) {
+      if (window.confirm(`${data.error}\n\nProceed anyway?`)) {
+        await this._runAdbAction("bootstrap", {
+          disable_openlink: true,
+          include_prereleases: Boolean(v.include_prereleases),
+          allow_downgrade: true,
+        });
+      }
+    }
+  }
+
+  async _runAdbReboot(gearUnknownOk = false) {
+    const msg = gearUnknownOk
+      ? "Gear position could not be read. Confirm the vehicle is physically parked in P before forcing reboot with --gear-unknown-ok."
+      : "Reboot the head unit now? (HMG-API will refuse if the car is not in Park.)";
+    if (!window.confirm(msg)) return;
+    await this._runAdbAction("reboot", { gear_unknown_ok: Boolean(gearUnknownOk) });
+  }
+
+  async _selectModFiles(fileList) {
+    const v = this._currentVehicle();
+    const files = Array.from(fileList || []);
+    if (!v || !files.length || this._busy) return;
+    this._adbPendingFiles = files;
+    this._adbPreview = null;
+    this._adbOptForce = false;
+    this._adbOptAnyCar = false;
+    this._adbOptRestart = true;
+    this._busy = true;
+    this._setAdbOutput("info", "Inspecting selected archive(s)...", files.map((f) => `${f.name} (${this._fmtBytes(f.size)})`).join("\n"));
+    this._updateView();
+    try {
+      const fd = new FormData();
+      fd.append("mode", "inspect");
+      for (const f of files) fd.append("file", f, f.name);
+      const res = await this._apiFetch(`/api/gen5w/admin/adb_upload/${encodeURIComponent(v.vehicle_id)}`, {
+        method: "POST",
+        body: fd,
+      });
+      const data = await this._readJsonSafe(res);
+      if (!data.ok || !Array.isArray(data.packages)) {
+        this._adbPendingFiles = null;
+        this._setAdbOutput("err", "Archive inspection failed", data.error || `HTTP ${res.status}`);
+      } else {
+        this._adbPreview = data.packages;
+        const validCnt = data.packages.filter((p) => p.valid).length;
+        this._setAdbOutput(
+          validCnt === data.packages.length ? "info" : "warn",
+          `Ready to install ${validCnt}/${data.packages.length} package(s) — review preview above`,
+          ""
+        );
+      }
+    } catch (err) {
+      this._adbPendingFiles = null;
+      this._setAdbOutput("err", "Archive inspection request failed", String(err));
+    } finally {
+      this._busy = false;
+      this._updateView();
+    }
+  }
+
+  async _commitPendingModFiles(mode) {
+    const v = this._currentVehicle();
+    if (!v || this._busy || !this._adbPendingFiles || !this._adbPendingFiles.length) return;
+    const files = this._adbPendingFiles;
+    const totalBytes = files.reduce((a, f) => a + (f.size || 0), 0);
+    this._busy = true;
+    this._setAdbOutput(
+      "info",
+      mode === "stage" ? `Staging ${files.length} package(s)...` : `Pushing & installing ${files.length} package(s) (${this._fmtBytes(totalBytes)})...`,
+      mode === "stage"
+        ? "Saving validated package(s) to the vehicle staging folder..."
+        : `Uploading binary archive(s) to Home Assistant and pushing to ${this._adbCarIp(v) || "(no IP)"}:${v.adb_port} with MD5 verification...`
+    );
+    this._updateView();
+    try {
+      const fd = new FormData();
+      fd.append("mode", mode);
+      fd.append("car_ip", this._adbCarIp(v));
+      fd.append("force", this._adbOptForce ? "1" : "0");
+      fd.append("any_car", this._adbOptAnyCar ? "1" : "0");
+      fd.append("restart_services", this._adbOptRestart ? "1" : "0");
+      for (const f of files) fd.append("file", f, f.name);
+      const res = await this._apiFetch(`/api/gen5w/admin/adb_upload/${encodeURIComponent(v.vehicle_id)}`, {
+        method: "POST",
+        body: fd,
+      });
+      const data = await this._readJsonSafe(res);
+      if (mode === "stage") {
+        if (data.ok) {
+          this._adbPendingFiles = null;
+          this._adbPreview = null;
+          this._setAdbOutput(
+            "ok",
+            `Staged ${(data.staged || []).length} package(s) for next wake`,
+            (data.staged || []).map((p) => `${p.id || p.filename} ${p.version || ""}`.trim()).join("\n")
+          );
+        } else {
+          this._setAdbOutput("err", "Staging failed", data.error || `HTTP ${res.status}`);
+        }
+      } else {
+        this._formatInstallResponse(data);
+        if (data.ok) {
+          this._adbPendingFiles = null;
+          this._adbPreview = null;
+        }
+      }
+      await this._loadVehicles(true);
+    } catch (err) {
+      this._setAdbOutput("err", `Upload / ${mode} failed`, String(err));
+    } finally {
+      this._busy = false;
+      this._updateView();
+    }
+  }
+
+  async _loadScreenshotBlob(shot) {
+    const v = this._currentVehicle();
+    if (!v || !shot || shot.blobUrl) return;
+    try {
+      const url = `/api/gen5w/admin/adb_screenshot/${encodeURIComponent(v.vehicle_id)}?path=${encodeURIComponent(shot.path)}&car_ip=${encodeURIComponent(this._adbCarIp(v))}`;
+      const res = await this._apiFetch(url);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      shot.blobUrl = URL.createObjectURL(blob);
+      this._updateView();
+    } catch (err) {
+      this._setToast("err", `Failed loading ${shot.filename}: ${err}`);
+      this._updateView();
+    }
+  }
+
+  async _downloadScreenshot(shot) {
+    const v = this._currentVehicle();
+    if (!v || !shot) return;
+    try {
+      let href = shot.blobUrl;
+      let temp = false;
+      if (!href) {
+        const url = `/api/gen5w/admin/adb_screenshot/${encodeURIComponent(v.vehicle_id)}?path=${encodeURIComponent(shot.path)}&car_ip=${encodeURIComponent(this._adbCarIp(v))}`;
+        const res = await this._apiFetch(url);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const blob = await res.blob();
+        href = URL.createObjectURL(blob);
+        temp = true;
+      }
+      const a = document.createElement("a");
+      a.href = href;
+      a.download = shot.filename;
+      a.click();
+      if (temp) URL.revokeObjectURL(href);
+    } catch (err) {
+      this._setToast("err", `Screenshot download failed: ${err}`);
+      this._updateView();
+    }
   }
 
   _currentVehicle() {
@@ -1196,6 +1588,143 @@ class Gen5wGaragePanel extends HTMLElement {
           border-color: var(--primary-color, #38bdf8);
           box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary-color, #38bdf8) 18%, transparent);
         }
+        .file-label.primary {
+          background: var(--gen5w-primary-btn-bg, var(--primary-color, #0284c7));
+          border-color: transparent;
+          color: var(--gen5w-primary-btn-color, var(--text-primary-color, #fff));
+        }
+        .file-label.disabled {
+          opacity: 0.52;
+          pointer-events: none;
+          cursor: not-allowed;
+        }
+        .pill.danger {
+          background: rgba(239,68,68,0.16);
+          color: var(--error-color, #fca5a5);
+          border: 1px solid rgba(248,113,113,0.45);
+        }
+        .adb-card.dragover {
+          border-color: var(--primary-color, #38bdf8) !important;
+          box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary-color, #38bdf8) 32%, transparent);
+        }
+        .adb-subbox {
+          margin-top: 12px;
+          padding: 12px 14px;
+          border-radius: 12px;
+          background: var(--gen5w-well-bg, var(--secondary-background-color, #16191f));
+          border: 1px solid var(--divider-color, rgba(148,163,184,0.18));
+        }
+        .adb-subbox.warn {
+          border-color: rgba(251,191,36,0.45);
+          background: rgba(245,158,11,0.08);
+        }
+        .adb-subbox.err {
+          border-color: rgba(248,113,113,0.45);
+          background: rgba(239,68,68,0.09);
+        }
+        .adb-table-wrap { overflow-x: auto; margin-top: 8px; }
+        table.adb-table {
+          width: 100%;
+          border-collapse: collapse;
+          font-size: 12px;
+        }
+        table.adb-table th {
+          text-align: left;
+          font-size: 10.5px;
+          text-transform: uppercase;
+          letter-spacing: 0.05em;
+          color: var(--secondary-text-color, #8ba0bc);
+          padding: 6px 8px;
+          border-bottom: 1px solid var(--divider-color, rgba(148,163,184,0.18));
+          white-space: nowrap;
+        }
+        table.adb-table td {
+          padding: 7px 8px;
+          border-bottom: 1px solid var(--divider-color, rgba(148,163,184,0.1));
+          vertical-align: middle;
+        }
+        table.adb-table tr:last-child td { border-bottom: none; }
+        .svc-chip {
+          display: inline-flex;
+          align-items: center;
+          gap: 5px;
+          padding: 2px 7px;
+          border-radius: 8px;
+          font-size: 11px;
+          background: var(--gen5w-btn-bg, rgba(148,163,184,0.12));
+          border: 1px solid var(--divider-color, rgba(148,163,184,0.2));
+          margin: 2px 4px 2px 0;
+        }
+        .svc-chip button {
+          padding: 1px 5px;
+          font-size: 10.5px;
+          border-radius: 5px;
+          background: transparent;
+          border-color: transparent;
+        }
+        .svc-chip button:hover:not(:disabled) {
+          background: rgba(148,163,184,0.18);
+          transform: none;
+        }
+        button.xs {
+          padding: 3px 8px;
+          font-size: 11px;
+          border-radius: 7px;
+        }
+        .adb-out-wrap {
+          margin-top: 12px;
+          border-radius: 11px;
+          border: 1px solid var(--divider-color, rgba(148,163,184,0.2));
+          overflow: hidden;
+        }
+        .adb-out-wrap.ok { border-color: rgba(74,222,128,0.4); }
+        .adb-out-wrap.warn { border-color: rgba(251,191,36,0.48); }
+        .adb-out-wrap.err { border-color: rgba(248,113,113,0.48); }
+        .adb-out-head {
+          display: flex;
+          flex-wrap: wrap;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+          padding: 7px 12px;
+          font-size: 12px;
+          font-weight: 650;
+          background: var(--gen5w-seg-bg, var(--secondary-background-color, #16191f));
+          border-bottom: 1px solid var(--divider-color, rgba(148,163,184,0.14));
+        }
+        .adb-out-wrap.ok .adb-out-head { color: var(--success-color, #86efac); }
+        .adb-out-wrap.warn .adb-out-head { color: var(--warning-color, #fde68a); }
+        .adb-out-wrap.err .adb-out-head { color: var(--error-color, #fecaca); }
+        .adb-out-wrap pre.logbox {
+          margin: 0;
+          border: none;
+          border-radius: 0;
+          max-height: 300px;
+        }
+        .shot-grid {
+          display: grid;
+          grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+          gap: 10px;
+          margin-top: 10px;
+        }
+        .shot-card {
+          border-radius: 10px;
+          overflow: hidden;
+          border: 1px solid var(--divider-color, rgba(148,163,184,0.18));
+          background: var(--gen5w-log-bg, var(--secondary-background-color, #111318));
+        }
+        .shot-thumb {
+          height: 92px;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          background: rgba(0,0,0,0.28);
+          cursor: pointer;
+          font-size: 11.5px;
+          color: var(--secondary-text-color, #94a3b8);
+        }
+        .shot-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+        .shot-meta { padding: 7px 9px; font-size: 11px; }
         @media (prefers-reduced-motion: reduce) {
           *, *::before, *::after { animation: none !important; transition: none !important; }
         }
@@ -1434,6 +1963,9 @@ class Gen5wGaragePanel extends HTMLElement {
         </div>
       </div>
 
+      ${
+        this._isAdmin(v)
+          ? `
       <div class="card" style="margin-bottom: 16px;">
         <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;">
           <div>
@@ -1493,25 +2025,9 @@ class Gen5wGaragePanel extends HTMLElement {
         }
       </div>
 
-      <div class="card">
-        <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;">
-          <div>
-            <div style="font-weight:700;">Wireless ADB (:5555) Zero-USB Mod Manager & Diagnostics</div>
-            <div class="subtitle">Works automatically whenever Home Wi-Fi is connected with HMG-API ADB over TCP enabled.</div>
-          </div>
-          <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
-            <input id="adb-ip-input" type="text" placeholder="Car IP (e.g. 192.168.1.44)" value="${this._esc(v.car_ip || "")}" />
-            <button id="btn-adb-bootstrap" class="primary">Wireless Bootstrap & Pair</button>
-            <label class="file-label" title="Auto-detects HMG-API (.hmgapi.zip) and NEMESIS (*-nemesis-package.zip) packages, including --update upgrades">
-              Install Mod / NEMESIS .zip
-              <input id="mod-zip-input" type="file" accept=".zip" style="display:none;" />
-            </label>
-            <button id="btn-adb-report">Pull HMG-API Car Report</button>
-            <button id="btn-adb-logcat">Pull Live Logcat</button>
-          </div>
-        </div>
-        ${this._adbOutput ? `<pre class="logbox">${this._esc(this._adbOutput)}</pre>` : ""}
-      </div>
+      ${this._renderAdbCard(v)}`
+          : ""
+      }
     `;
 
     this._bindEvents(v, det);
@@ -1548,19 +2064,7 @@ class Gen5wGaragePanel extends HTMLElement {
     const ghBtn = this.shadowRoot.getElementById("btn-gh-upload");
     if (ghBtn) ghBtn.onclick = () => this._uploadLogsToGithub();
 
-    const btnBoot = this.shadowRoot.getElementById("btn-adb-bootstrap");
-    if (btnBoot) btnBoot.onclick = () => this._runAdbAction("bootstrap", { disable_openlink: true });
-    const btnReport = this.shadowRoot.getElementById("btn-adb-report");
-    if (btnReport) btnReport.onclick = () => this._runAdbAction("car_report");
-    const btnLogcat = this.shadowRoot.getElementById("btn-adb-logcat");
-    if (btnLogcat) btnLogcat.onclick = () => this._runAdbAction("logcat", { lines: 500 });
-
-    const zipInput = this.shadowRoot.getElementById("mod-zip-input");
-    if (zipInput) {
-      zipInput.onchange = (ev) => {
-        if (ev.target.files && ev.target.files[0]) this._uploadModZip(ev.target.files[0]);
-      };
-    }
+    this._bindAdbEvents(v);
 
     const keepMinsEl = this.shadowRoot.getElementById("keep-awake-mins");
     if (keepMinsEl) {
@@ -1655,6 +2159,727 @@ class Gen5wGaragePanel extends HTMLElement {
     }
 
     this._bindChartHover();
+  }
+
+  _renderAdbCard(v) {
+    const net = (v.state && v.state.network) || {};
+    const inst = (v.state && v.state.installed_mods) || {};
+    const live = this._adbLiveStatus;
+    const adbReady = Boolean(v.online && net.adb_active);
+    const adbPillCls = adbReady ? "online" : v.online ? "awake" : "offline";
+    const adbPillText = adbReady
+      ? `● ADB :${v.adb_port} Ready`
+      : v.online
+      ? `○ ADB :${v.adb_port} Closed`
+      : "○ Car Asleep";
+    const safeMode = Boolean((live && live.safe_mode) || inst.safe === true);
+    const journalPending = Boolean(live && live.journal_pending);
+    const ipVal = this._adbIpDraft !== null ? this._adbIpDraft : v.car_ip || "";
+    const dis = this._busy ? "disabled" : "";
+    const staged = Array.isArray(v.staged_packages) ? v.staged_packages : [];
+    const modsMap = (inst && inst.mods && typeof inst.mods === "object") ? inst.mods : {};
+    const modCount = Object.keys(modsMap).length;
+    const activeTab = !v.dev_adb_enabled && this._adbTab === "shell" ? "mods" : this._adbTab;
+    const preview = this._adbPreview;
+    const hasValidPreview = Array.isArray(preview) && preview.length > 0 && preview.every((p) => p.valid);
+
+    const relBadge = (rel) => {
+      if (rel === "upgrade") return `<span class="st-pill st-ok">Upgrade</span>`;
+      if (rel === "downgrade") return `<span class="st-pill st-error">Downgrade</span>`;
+      if (rel === "same") return `<span class="st-pill st-queued">Same</span>`;
+      if (rel === "new") return `<span class="st-pill st-sent">New</span>`;
+      return `<span class="st-pill st-info">—</span>`;
+    };
+
+    const previewHtml = Array.isArray(preview)
+      ? `
+        <div class="adb-subbox ${hasValidPreview ? "" : "err"}">
+          <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;">
+            <span style="font-weight:700;font-size:13px;">Package Preview (${preview.length} file${preview.length === 1 ? "" : "s"})</span>
+            <span style="font-size:11.5px;color:var(--secondary-text-color,#94a3b8);">
+              Batch HMG-API mods share a single <code>engine apply --gear-unknown-ok</code> + MD5 push verification.
+            </span>
+          </div>
+          <div class="adb-table-wrap">
+            <table class="adb-table">
+              <thead>
+                <tr>
+                  <th>File</th>
+                  <th>Package / Format</th>
+                  <th>Version</th>
+                  <th>Signer</th>
+                  <th>Size</th>
+                  <th>Notes</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${preview
+                  .map((p) => {
+                    if (!p.valid) {
+                      return `
+                        <tr>
+                          <td><code>${this._esc(p.filename)}</code></td>
+                          <td colspan="5" style="color:var(--error-color,#fca5a5);">${this._esc(p.error || "Invalid archive")}</td>
+                        </tr>`;
+                    }
+                    const fmt = p.is_hmgapi_core ? "HMG-API Core" : p.format === "nemesis" ? "NEMESIS" : "HMG-API Mod";
+                    const unwrap = Array.isArray(p.unwrapped_from) && p.unwrapped_from.length
+                      ? `<div style="font-size:10.5px;color:var(--secondary-text-color,#94a3b8);">unwrapped: ${this._esc(p.unwrapped_from.join(" → "))}</div>`
+                      : "";
+                    const verStr = p.installed_version
+                      ? `${this._esc(p.installed_version)} → <b>${this._esc(p.version || "?")}</b>`
+                      : `<b>${this._esc(p.version || "?")}</b>`;
+                    const uuidShort = p.author_uuid ? `${p.author_uuid.slice(0, 8)}…` : p.format === "nemesis" ? "—" : "unsigned";
+                    const notes = [];
+                    if (p.reboot_recommended) notes.push(`⚠ Reboot (${(p.reboot_reasons || []).join(", ")})`);
+                    if (Array.isArray(p.restart_services) && p.restart_services.length) {
+                      notes.push(`↻ ${p.restart_services.join(", ")}`);
+                    }
+                    for (const w of p.warnings || []) notes.push(`⚠ ${w}`);
+                    return `
+                      <tr>
+                        <td><code>${this._esc(p.filename)}</code>${unwrap}</td>
+                        <td><b>${this._esc(p.id || p.name)}</b><div style="font-size:10.5px;color:var(--secondary-text-color,#94a3b8);">${this._esc(fmt)}</div></td>
+                        <td style="white-space:nowrap;">${verStr} ${relBadge(p.version_relation)}</td>
+                        <td title="${this._esc(p.author_uuid || "")}"><code>${this._esc(uuidShort)}</code></td>
+                        <td style="white-space:nowrap;">${this._esc(this._fmtBytes(p.size_bytes))}</td>
+                        <td style="font-size:11px;color:var(--secondary-text-color,#cbd5e1);">${notes.length ? this._esc(notes.join(" • ")) : "—"}</td>
+                      </tr>`;
+                  })
+                  .join("")}
+              </tbody>
+            </table>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;margin-top:10px;">
+            <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;">
+              <label class="check-label" title="Pass --force (required for downgrades or forced engine reinstalls)">
+                <input id="adb-opt-force" type="checkbox" ${this._adbOptForce ? "checked" : ""} ${dis} />
+                Force (--force)
+              </label>
+              <label class="check-label" title="Pass --any-car to bypass vehicle model restriction in mod.json">
+                <input id="adb-opt-anycar" type="checkbox" ${this._adbOptAnyCar ? "checked" : ""} ${dis} />
+                Any car (--any-car)
+              </label>
+              <label class="check-label" title="Restart updated background services via hmgapid service-restart">
+                <input id="adb-opt-restart" type="checkbox" ${this._adbOptRestart ? "checked" : ""} ${dis} />
+                Restart services
+              </label>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+              <button id="btn-adb-install-confirm" class="primary" ${this._busy || !hasValidPreview ? "disabled" : ""}>
+                ${this._busy ? "Working..." : `Install Now (${preview.length})`}
+              </button>
+              <button id="btn-adb-stage-confirm" ${this._busy || !hasValidPreview ? "disabled" : ""}>
+                Queue for Next Wake
+              </button>
+              <button id="btn-adb-preview-cancel" ${dis}>Cancel</button>
+            </div>
+          </div>
+        </div>`
+      : "";
+
+    const urlBarHtml = this._adbShowUrlBar
+      ? `
+        <div class="adb-subbox">
+          <div style="font-weight:650;font-size:12.5px;margin-bottom:8px;">Install from GitHub Release or Direct .zip URL</div>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px;">
+            <input id="adb-gh-repo" type="text" list="gen5w-repo-list" style="min-width:250px;" value="${this._esc(this._adbGhRepo)}" placeholder="owner/repo" ${dis} />
+            <datalist id="gen5w-repo-list">
+              <option value="lemoyneiv/hmgapi-homeassistant"></option>
+              <option value="lemoyneiv/hmgapi-synesthesia"></option>
+              <option value="lemoyneiv/hmgapi-wireless-cp-aa"></option>
+              <option value="lemoyneiv/hmgapi-comfort"></option>
+              <option value="lemoyneiv/brake-indicator-gen5w"></option>
+              <option value="lemoyneiv/hmgapi-tile-manager"></option>
+              <option value="lemoyneiv/hmgapi-bounce"></option>
+              <option value="lemoyneiv/hmg-aa-dpi"></option>
+              <option value="lemoyneiv/egmp-aa-ev-hmg-api"></option>
+              <option value="lemoyneiv/HMG-API"></option>
+              <option value="lemoyneiv/gen5w-suite"></option>
+            </datalist>
+            <label class="check-label">
+              <input id="adb-gh-pre" type="checkbox" ${(this._adbGhPre === null ? Boolean(v.include_prereleases) : this._adbGhPre) ? "checked" : ""} ${dis} />
+              Include pre-releases
+            </label>
+            <button id="btn-adb-gh-fetch" ${dis}>Fetch Releases</button>
+          </div>
+          ${
+            this._adbGhReleases.length
+              ? `
+            <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px;">
+              <select id="adb-gh-asset" style="max-width:460px;flex:1;" ${dis}>
+                ${this._adbGhReleases
+                  .flatMap((r) => {
+                    const assets = (r.assets || []).length
+                      ? r.assets
+                      : r.asset_url
+                      ? [{ name: r.asset_name, url: r.asset_url, size: 0 }]
+                      : [];
+                    return assets.map((a) => {
+                      const lbl = `${r.tag_name}${r.prerelease ? " [pre]" : ""} — ${a.name}${a.size ? ` (${this._fmtBytes(a.size)})` : ""}`;
+                      return `<option value="${this._esc(a.url)}" ${a.url === this._adbGhSelectedUrl ? "selected" : ""}>${this._esc(lbl)}</option>`;
+                    });
+                  })
+                  .join("")}
+              </select>
+              <button id="btn-adb-gh-install" class="primary" ${dis}>Install Asset</button>
+              <button id="btn-adb-gh-stage" ${dis}>Queue Asset</button>
+            </div>`
+              : ""
+          }
+          <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+            <input id="adb-url-input" type="text" style="min-width:260px;flex:1;" value="${this._esc(this._adbUrlInput)}" placeholder="https://.../mod-v1.0.0.hmgapi.zip" ${dis} />
+            <button id="btn-adb-url-install" ${dis}>Install URL</button>
+            <button id="btn-adb-url-stage" ${dis}>Queue URL</button>
+          </div>
+        </div>`
+      : "";
+
+    const stagedHtml = staged.length > 0
+      ? `
+        <div class="adb-subbox warn">
+          <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;">
+            <div>
+              <span style="font-weight:700;font-size:12.5px;">Queued for Next Wake (${staged.length})</span>
+              <span style="font-size:11px;margin-left:6px;color:var(--secondary-text-color,#94a3b8);">
+                ${v.auto_install_staged ? "Auto-install on parked wake: ON" : "Auto-install: OFF (manual approval)"} •
+                <code>${this._esc(v.staging_dir || "")}</code>
+              </span>
+            </div>
+            <div style="display:flex;gap:6px;">
+              <button id="btn-adb-staged-refresh" class="xs" ${dis}>Rescan</button>
+              <button id="btn-adb-staged-install" class="xs primary" ${dis}>Install All Now</button>
+            </div>
+          </div>
+          <div style="margin-top:6px;display:flex;flex-direction:column;gap:4px;">
+            ${staged
+              .map(
+                (s) => `
+              <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;font-size:12px;padding:4px 0;border-top:1px solid rgba(148,163,184,0.12);">
+                <span>
+                  <b>${this._esc(s.id || s.filename)}</b>
+                  ${s.version ? `<code>${this._esc(s.version)}</code>` : ""}
+                  <span style="color:var(--secondary-text-color,#94a3b8);font-size:11px;">(${this._esc(this._fmtBytes(s.disk_size || s.size_bytes))} • ${this._esc(s.source || "Folder")}${s.force ? " • --force" : ""})</span>
+                  ${s.valid ? relBadge(s.version_relation) : `<span class="st-pill st-error">Invalid</span>`}
+                  ${s.last_error ? `<div style="color:var(--error-color,#fca5a5);font-size:11px;">Last error: ${this._esc(s.last_error)}</div>` : ""}
+                </span>
+                <button class="danger-sm" data-rm-staged="${this._esc(s.staged_id)}" ${dis}>Remove</button>
+              </div>`
+              )
+              .join("")}
+          </div>
+        </div>`
+      : "";
+
+    const rebootHtml = this._adbRebootPrompt
+      ? `
+        <div class="adb-subbox warn" style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;">
+          <div style="font-size:12.5px;">
+            <b>${this._adbRebootPrompt.gearUnknown ? "⚠ Gear position unreadable" : "⚠ Reboot recommended"}:</b>
+            ${this._esc((this._adbRebootPrompt.reasons || []).join(" • "))}
+          </div>
+          <div style="display:flex;gap:8px;">
+            ${
+              this._adbRebootPrompt.gearUnknown
+                ? `<button id="btn-adb-reboot-force" class="accent-amber" ${dis}>Retry Reboot (--gear-unknown-ok)</button>`
+                : `<button id="btn-adb-reboot-banner" class="accent-amber" ${dis}>Reboot Head Unit Now</button>`
+            }
+            <button id="btn-adb-reboot-dismiss" class="xs">Dismiss</button>
+          </div>
+        </div>`
+      : "";
+
+    const outHtml = this._adbOutput || this._adbOutputTitle
+      ? `
+        <div class="adb-out-wrap ${this._esc(this._adbOutputKind || "info")}">
+          <div class="adb-out-head">
+            <span>${this._esc(this._adbOutputTitle || "ADB Output")}</span>
+            <div style="display:flex;gap:4px;">
+              ${this._adbOutput ? `<button id="btn-adb-out-copy" class="ghost">Copy</button>` : ""}
+              ${this._adbOutput ? `<button id="btn-adb-out-dl" class="ghost">Download</button>` : ""}
+              <button id="btn-adb-out-clear" class="ghost">Clear</button>
+            </div>
+          </div>
+          ${this._adbOutput ? `<pre class="logbox">${this._esc(this._adbOutput)}</pre>` : ""}
+        </div>`
+      : "";
+
+    return `
+      <div id="adb-drop-card" class="card adb-card ${this._adbDragOver ? "dragover" : ""}">
+        <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;">
+          <div>
+            <div style="font-weight:700;">Wireless ADB (:5555) Mod Manager & Diagnostics</div>
+            <div class="subtitle">
+              Drop one or more <code>.hmgapi.zip</code>, <code>*-nemesis-package.zip</code>, or single-package USB wrapper zips anywhere on this card (up to 128 MB).
+            </div>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
+            <span class="pill ${adbPillCls}">${this._esc(adbPillText)}</span>
+            ${safeMode ? `<span class="pill danger" title="HMG-API safe mode is active — no mod hooks load until cleared">⚠ Safe Mode ON</span>` : ""}
+            ${journalPending ? `<span class="pill awake" title="An earlier engine apply is unfinished or waiting in trial mode">⚠ Apply Journal Pending</span>` : ""}
+          </div>
+        </div>
+
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:12px;">
+          <input id="adb-ip-input" type="text" placeholder="Car IP (e.g. 192.168.1.44)" value="${this._esc(ipVal)}" style="width:165px;" ${dis} />
+          <label class="file-label primary ${dis}" title="Inspect, unwrap, and install one or more HMG-API / NEMESIS .zip packages">
+            Install Mod / NEMESIS .zip
+            <input id="mod-zip-input" type="file" accept=".zip" multiple style="display:none;" ${dis} />
+          </label>
+          <button id="btn-adb-url-toggle" ${dis}>${this._adbShowUrlBar ? "Hide URL / GitHub" : "From GitHub / URL"}</button>
+          <button id="btn-adb-engine-status" ${dis}>Engine Status</button>
+          <button id="btn-adb-engine-apply" ${dis}>Apply</button>
+          ${journalPending ? `<button id="btn-adb-engine-keep" class="accent-amber" ${dis}>Keep Trial</button><button id="btn-adb-engine-recover" class="danger-sm" ${dis}>Recover</button>` : ""}
+          <button id="btn-adb-reboot" ${dis}>Reboot Head Unit</button>
+          <button id="btn-adb-bootstrap" title="One-time setup: writes config vault and checks latest GitHub release" ${dis}>Bootstrap & Pair</button>
+        </div>
+
+        ${previewHtml}
+        ${urlBarHtml}
+        ${stagedHtml}
+        ${rebootHtml}
+
+        <div style="margin-top:14px;border-top:1px solid var(--divider-color,rgba(148,163,184,0.14));padding-top:12px;">
+          <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
+            <div class="tab-strip">
+              <button class="tab-btn ${activeTab === "mods" ? "active" : ""}" data-adbtab="mods">Installed Mods <span class="badge-cnt">${modCount}</span></button>
+              <button class="tab-btn ${activeTab === "logs" ? "active" : ""}" data-adbtab="logs">Logs & Car Report</button>
+              <button class="tab-btn ${activeTab === "screenshots" ? "active" : ""}" data-adbtab="screenshots">Screenshots${this._adbScreenshotsScanned ? ` <span class="badge-cnt">${this._adbScreenshots.length}</span>` : ""}</button>
+              ${v.dev_adb_enabled ? `<button class="tab-btn ${activeTab === "shell" ? "active" : ""}" data-adbtab="shell">Dev Shell</button>` : ""}
+            </div>
+            ${
+              activeTab === "mods"
+                ? `<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
+                    ${(live && live.hmgapi_version) || inst.hmgapi_version ? `<span class="meta-chip">HMG-API <b>${this._esc((live && live.hmgapi_version) || inst.hmgapi_version)}</b></span>` : ""}
+                    <button id="btn-adb-mods-refresh" class="xs" ${dis}>Refresh Live Status</button>
+                  </div>`
+                : ""
+            }
+          </div>
+          ${this._renderAdbTabBody(v, activeTab)}
+        </div>
+
+        ${outHtml}
+      </div>
+    `;
+  }
+
+  _renderAdbTabBody(v, activeTab) {
+    const dis = this._busy ? "disabled" : "";
+    const inst = (v.state && v.state.installed_mods) || {};
+    const modsMap = (inst && inst.mods && typeof inst.mods === "object") ? inst.mods : {};
+    const live = this._adbLiveStatus;
+
+    if (activeTab === "mods") {
+      const liveServices = (live && Array.isArray(live.services)) ? live.services : [];
+      const svcByMod = {};
+      for (const s of liveServices) {
+        if (!svcByMod[s.mod]) svcByMod[s.mod] = [];
+        svcByMod[s.mod].push(s);
+      }
+      const allIds = Array.from(
+        new Set([...Object.keys(modsMap), ...Object.keys((live && live.mods_enabled) || {})])
+      ).sort();
+
+      if (!allIds.length) {
+        return `<div class="empty-note">No installed mods reported yet. Click <b>Refresh Live Status</b> when the car is awake on Home Wi-Fi.</div>`;
+      }
+
+      const renderSvcChips = (svcs) => {
+        if (!svcs || !svcs.length) {
+          return live ? `<span style="color:var(--secondary-text-color,#64748b);font-size:11px;">—</span>` : `<span style="color:var(--secondary-text-color,#64748b);font-size:11px;">click Refresh Live</span>`;
+        }
+        return svcs
+          .map((s) => {
+            const dotCls = s.state === "running" ? "dot-on" : "dot-off";
+            const tip = `${s.mod}/${s.name}: ${s.state}${s.pid ? ` (pid ${s.pid})` : ""}${s.restarts ? `, restarts=${s.restarts}` : ""}`;
+            return `
+              <span class="svc-chip" title="${this._esc(tip)}">
+                <span class="${dotCls}">●</span>
+                <span>${this._esc(s.name)}</span>
+                <button data-svc-act="restart" data-svc-mod="${this._esc(s.mod)}" data-svc-name="${this._esc(s.name)}" title="Restart ${this._esc(s.mod)}/${this._esc(s.name)}" ${dis}>↻</button>
+                <button data-svc-log-mod="${this._esc(s.mod)}" data-svc-log-name="${this._esc(s.name)}" title="View service log" ${dis}>Log</button>
+              </span>`;
+          })
+          .join("");
+      };
+
+      const hmgSvcs = svcByMod["hmgapi"] || [];
+      return `
+        <div class="adb-table-wrap">
+          <table class="adb-table">
+            <thead>
+              <tr>
+                <th>Mod</th>
+                <th>Version</th>
+                <th>State</th>
+                <th>Services</th>
+                <th style="text-align:right;">Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${
+                hmgSvcs.length
+                  ? `
+                <tr>
+                  <td><b>hmgapi</b> <span style="font-size:10.5px;color:var(--secondary-text-color,#94a3b8);">(core)</span></td>
+                  <td><code>${this._esc((live && live.hmgapi_version) || inst.hmgapi_version || "—")}</code></td>
+                  <td><span class="st-pill ${live && live.safe_mode ? "st-error" : "st-ok"}">${live && live.safe_mode ? "Safe Mode" : "Active"}</span></td>
+                  <td>${renderSvcChips(hmgSvcs)}</td>
+                  <td style="text-align:right;">
+                    ${live && live.safe_mode ? `<button class="xs" data-eng-cmd="safe_off" ${dis}>Exit Safe</button>` : `<button class="xs" data-eng-cmd="safe_status" ${dis}>Safe Check</button>`}
+                  </td>
+                </tr>`
+                  : ""
+              }
+              ${allIds
+                .map((id) => {
+                  const m = (modsMap[id] && typeof modsMap[id] === "object") ? modsMap[id] : {};
+                  const enabled = live && live.mods_enabled && Object.prototype.hasOwnProperty.call(live.mods_enabled, id)
+                    ? Boolean(live.mods_enabled[id])
+                    : m.enabled !== false;
+                  const ver = m.version || "—";
+                  return `
+                    <tr>
+                      <td><b>${this._esc(id)}</b></td>
+                      <td><code>${this._esc(ver)}</code></td>
+                      <td><span class="st-pill ${enabled ? "st-ok" : "st-cancelled"}">${enabled ? "Enabled" : "Disabled"}</span></td>
+                      <td>${renderSvcChips(svcByMod[id])}</td>
+                      <td style="text-align:right;white-space:nowrap;">
+                        <button class="xs" data-mod-toggle="${this._esc(id)}" data-mod-enable="${enabled ? "0" : "1"}" ${dis}>
+                          ${enabled ? "Disable" : "Enable"}
+                        </button>
+                      </td>
+                    </tr>`;
+                })
+                .join("")}
+            </tbody>
+          </table>
+        </div>`;
+    }
+
+    if (activeTab === "logs") {
+      const rep = this._adbCarReport;
+      return `
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+          <select id="adb-log-source" ${dis}>
+            <option value="logcat" ${this._adbLogSource === "logcat" ? "selected" : ""}>Live Logcat (threadtime)</option>
+            <option value="hmgapid" ${this._adbLogSource === "hmgapid" ? "selected" : ""}>HMG-API Log (persistent)</option>
+            <option value="wifi" ${this._adbLogSource === "wifi" ? "selected" : ""}>HMG-API Wi-Fi Log</option>
+            <option value="vehicle" ${this._adbLogSource === "vehicle" ? "selected" : ""}>HMG-API Vehicle Log</option>
+            <option value="micom" ${this._adbLogSource === "micom" ? "selected" : ""}>HMG-API MICOM Log</option>
+            <option value="net" ${this._adbLogSource === "net" ? "selected" : ""}>HMG-API Net Log</option>
+            <option value="services" ${this._adbLogSource === "services" ? "selected" : ""}>Services Status</option>
+            <option value="hmgapid_daemon" ${this._adbLogSource === "hmgapid_daemon" ? "selected" : ""}>hmgapid.log</option>
+            <option value="nemesis" ${this._adbLogSource === "nemesis" ? "selected" : ""}>nemesis.log</option>
+          </select>
+          <select id="adb-log-lines" ${dis}>
+            <option value="500" ${this._adbLogLines === "500" ? "selected" : ""}>500 lines</option>
+            <option value="1500" ${this._adbLogLines === "1500" ? "selected" : ""}>1,500 lines</option>
+            <option value="3000" ${this._adbLogLines === "3000" ? "selected" : ""}>3,000 lines</option>
+          </select>
+          <button id="btn-adb-pull-log" class="primary" ${dis}>Pull Log</button>
+          <span class="action-sep"></span>
+          <button id="btn-adb-report" ${dis}>Pull HMG-API Car Report</button>
+          ${rep ? `<button id="btn-adb-dl-report-json" class="xs">Download ${this._esc(rep.filename)}</button>` : ""}
+          ${rep && rep.markdown ? `<button id="btn-adb-dl-report-md" class="xs">Download ${this._esc(rep.md_filename)}</button>` : ""}
+        </div>`;
+    }
+
+    if (activeTab === "screenshots") {
+      return `
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;">
+          <span style="font-size:12px;color:var(--secondary-text-color,#94a3b8);">
+            Scans <code>/dev/synesthesia-screenshots</code> and USB <code>SynesthesiaScreenshots</code> / <code>DashcamFootage</code>.
+          </span>
+          <button id="btn-adb-shots-scan" class="primary" ${dis}>Scan Head Unit</button>
+        </div>
+        ${
+          this._adbScreenshots.length
+            ? `
+          <div class="shot-grid">
+            ${this._adbScreenshots
+              .map(
+                (s, idx) => `
+              <div class="shot-card">
+                <div class="shot-thumb" data-shot-preview="${idx}" title="Click to load preview over ADB">
+                  ${s.blobUrl ? `<img src="${this._esc(s.blobUrl)}" alt="${this._esc(s.filename)}" />` : `Click to preview (${this._esc(this._fmtBytes(s.size_bytes))})`}
+                </div>
+                <div class="shot-meta">
+                  <div style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${this._esc(s.path)}">${this._esc(s.filename)}</div>
+                  <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;color:var(--secondary-text-color,#94a3b8);">
+                    <span>${this._esc(s.folder)} • ${this._esc(this._fmtBytes(s.size_bytes))}</span>
+                    <button class="xs" data-shot-dl="${idx}" ${dis}>Save</button>
+                  </div>
+                </div>
+              </div>`
+              )
+              .join("")}
+          </div>`
+            : this._adbScreenshotsScanned
+            ? `<div class="empty-note" style="margin-top:10px;">No PNG screenshots found on the head unit.</div>`
+            : ""
+        }`;
+    }
+
+    if (activeTab === "shell" && v.dev_adb_enabled) {
+      const presets = [
+        "/system/bin/hmgapid engine status",
+        "/system/bin/hmgapid services",
+        "/system/bin/hmgapid wifi status",
+        "/system/bin/hmgapid engine safe",
+      ];
+      return `
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+          <input id="adb-shell-input" type="text" style="flex:1;min-width:260px;font-family:monospace;" value="${this._esc(this._adbShellCmd)}" placeholder="/system/bin/hmgapid engine status" ${dis} />
+          <button id="btn-adb-shell-run" class="primary" ${dis}>Run</button>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;">
+          ${presets.map((p) => `<button class="ghost" data-shell-preset="${this._esc(p)}" ${dis}><code>${this._esc(p)}</code></button>`).join("")}
+        </div>`;
+    }
+    return "";
+  }
+
+  _bindAdbEvents(v) {
+    const ipEl = this.shadowRoot.getElementById("adb-ip-input");
+    if (ipEl) {
+      ipEl.oninput = (e) => { this._adbIpDraft = e.target.value; };
+    }
+
+    const zipInput = this.shadowRoot.getElementById("mod-zip-input");
+    if (zipInput) {
+      zipInput.onchange = (ev) => {
+        const files = ev.target.files ? Array.from(ev.target.files) : [];
+        ev.target.value = "";
+        if (files.length) this._selectModFiles(files);
+      };
+    }
+
+    const dropCard = this.shadowRoot.getElementById("adb-drop-card");
+    if (dropCard) {
+      dropCard.ondragover = (e) => {
+        e.preventDefault();
+        if (!this._adbDragOver) {
+          this._adbDragOver = true;
+          dropCard.classList.add("dragover");
+        }
+      };
+      dropCard.ondragleave = (e) => {
+        if (e.target === dropCard && this._adbDragOver) {
+          this._adbDragOver = false;
+          dropCard.classList.remove("dragover");
+        }
+      };
+      dropCard.ondrop = (e) => {
+        e.preventDefault();
+        this._adbDragOver = false;
+        dropCard.classList.remove("dragover");
+        if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+          this._selectModFiles(e.dataTransfer.files);
+        }
+      };
+    }
+
+    const btnBoot = this.shadowRoot.getElementById("btn-adb-bootstrap");
+    if (btnBoot) btnBoot.onclick = () => this._runAdbBootstrap();
+    const btnUrlToggle = this.shadowRoot.getElementById("btn-adb-url-toggle");
+    if (btnUrlToggle) btnUrlToggle.onclick = () => { this._adbShowUrlBar = !this._adbShowUrlBar; this._updateView(); };
+    const btnEngStatus = this.shadowRoot.getElementById("btn-adb-engine-status");
+    if (btnEngStatus) btnEngStatus.onclick = () => this._runAdbAction("engine_action", { subcmd: "status" });
+    const btnEngApply = this.shadowRoot.getElementById("btn-adb-engine-apply");
+    if (btnEngApply) btnEngApply.onclick = () => this._runAdbAction("engine_action", { subcmd: "apply" });
+    const btnEngKeep = this.shadowRoot.getElementById("btn-adb-engine-keep");
+    if (btnEngKeep) btnEngKeep.onclick = () => this._runAdbAction("engine_action", { subcmd: "keep" });
+    const btnEngRecover = this.shadowRoot.getElementById("btn-adb-engine-recover");
+    if (btnEngRecover) btnEngRecover.onclick = () => this._runAdbAction("engine_action", { subcmd: "recover" });
+    const btnReboot = this.shadowRoot.getElementById("btn-adb-reboot");
+    if (btnReboot) btnReboot.onclick = () => this._runAdbReboot(false);
+    const btnRebootBanner = this.shadowRoot.getElementById("btn-adb-reboot-banner");
+    if (btnRebootBanner) btnRebootBanner.onclick = () => this._runAdbReboot(false);
+    const btnRebootForce = this.shadowRoot.getElementById("btn-adb-reboot-force");
+    if (btnRebootForce) btnRebootForce.onclick = () => this._runAdbReboot(true);
+    const btnRebootDismiss = this.shadowRoot.getElementById("btn-adb-reboot-dismiss");
+    if (btnRebootDismiss) btnRebootDismiss.onclick = () => { this._adbRebootPrompt = null; this._updateView(); };
+
+    const optForce = this.shadowRoot.getElementById("adb-opt-force");
+    if (optForce) optForce.onchange = (e) => { this._adbOptForce = !!e.target.checked; };
+    const optAnyCar = this.shadowRoot.getElementById("adb-opt-anycar");
+    if (optAnyCar) optAnyCar.onchange = (e) => { this._adbOptAnyCar = !!e.target.checked; };
+    const optRestart = this.shadowRoot.getElementById("adb-opt-restart");
+    if (optRestart) optRestart.onchange = (e) => { this._adbOptRestart = !!e.target.checked; };
+    const btnInstConfirm = this.shadowRoot.getElementById("btn-adb-install-confirm");
+    if (btnInstConfirm) btnInstConfirm.onclick = () => this._commitPendingModFiles("install");
+    const btnStageConfirm = this.shadowRoot.getElementById("btn-adb-stage-confirm");
+    if (btnStageConfirm) btnStageConfirm.onclick = () => this._commitPendingModFiles("stage");
+    const btnPrevCancel = this.shadowRoot.getElementById("btn-adb-preview-cancel");
+    if (btnPrevCancel) btnPrevCancel.onclick = () => { this._adbPendingFiles = null; this._adbPreview = null; this._updateView(); };
+
+    const ghRepoEl = this.shadowRoot.getElementById("adb-gh-repo");
+    if (ghRepoEl) ghRepoEl.oninput = (e) => { this._adbGhRepo = e.target.value; };
+    const ghPreEl = this.shadowRoot.getElementById("adb-gh-pre");
+    if (ghPreEl) ghPreEl.onchange = (e) => { this._adbGhPre = !!e.target.checked; };
+    const btnGhFetch = this.shadowRoot.getElementById("btn-adb-gh-fetch");
+    if (btnGhFetch) {
+      btnGhFetch.onclick = () =>
+        this._runAdbAction("github_releases", {
+          repo: this._adbGhRepo,
+          include_prereleases: this._adbGhPre === null ? Boolean(v.include_prereleases) : this._adbGhPre,
+        });
+    }
+    const ghAssetEl = this.shadowRoot.getElementById("adb-gh-asset");
+    if (ghAssetEl) ghAssetEl.onchange = (e) => { this._adbGhSelectedUrl = e.target.value; };
+    const btnGhInstall = this.shadowRoot.getElementById("btn-adb-gh-install");
+    if (btnGhInstall) btnGhInstall.onclick = () => { if (this._adbGhSelectedUrl) this._runAdbAction("install_url", { url: this._adbGhSelectedUrl }); };
+    const btnGhStage = this.shadowRoot.getElementById("btn-adb-gh-stage");
+    if (btnGhStage) btnGhStage.onclick = () => { if (this._adbGhSelectedUrl) this._runAdbAction("install_url", { url: this._adbGhSelectedUrl, stage: true }); };
+    const urlEl = this.shadowRoot.getElementById("adb-url-input");
+    if (urlEl) urlEl.oninput = (e) => { this._adbUrlInput = e.target.value; };
+    const btnUrlInst = this.shadowRoot.getElementById("btn-adb-url-install");
+    if (btnUrlInst) btnUrlInst.onclick = () => { if (this._adbUrlInput.trim()) this._runAdbAction("install_url", { url: this._adbUrlInput.trim() }); };
+    const btnUrlStage = this.shadowRoot.getElementById("btn-adb-url-stage");
+    if (btnUrlStage) btnUrlStage.onclick = () => { if (this._adbUrlInput.trim()) this._runAdbAction("install_url", { url: this._adbUrlInput.trim(), stage: true }); };
+
+    const btnStagedRefresh = this.shadowRoot.getElementById("btn-adb-staged-refresh");
+    if (btnStagedRefresh) btnStagedRefresh.onclick = () => this._runAdbAction("staged_list");
+    const btnStagedInstall = this.shadowRoot.getElementById("btn-adb-staged-install");
+    if (btnStagedInstall) btnStagedInstall.onclick = () => this._runAdbAction("staged_install");
+    this.shadowRoot.querySelectorAll("[data-rm-staged]").forEach((btn) => {
+      btn.onclick = () => this._runAdbAction("staged_remove", { staged_id: btn.dataset.rmStaged });
+    });
+
+    this.shadowRoot.querySelectorAll("[data-adbtab]").forEach((btn) => {
+      btn.onclick = () => {
+        this._adbTab = btn.dataset.adbtab;
+        this._updateView();
+      };
+    });
+
+    const btnModsRefresh = this.shadowRoot.getElementById("btn-adb-mods-refresh");
+    if (btnModsRefresh) btnModsRefresh.onclick = () => this._runAdbAction("mods_status");
+    this.shadowRoot.querySelectorAll("[data-mod-toggle]").forEach((btn) => {
+      btn.onclick = () => {
+        const mid = btn.dataset.modToggle;
+        const enable = btn.dataset.modEnable === "1";
+        this._runAdbAction("mod_toggle", { mod_id: mid, enable, apply: true });
+      };
+    });
+    this.shadowRoot.querySelectorAll("[data-svc-act]").forEach((btn) => {
+      btn.onclick = () =>
+        this._runAdbAction("service_ctl", {
+          mod_id: btn.dataset.svcMod,
+          service: btn.dataset.svcName,
+          service_action: btn.dataset.svcAct,
+        });
+    });
+    this.shadowRoot.querySelectorAll("[data-svc-log-mod]").forEach((btn) => {
+      btn.onclick = () =>
+        this._runAdbAction("pull_log", {
+          source: "mod_service",
+          mod_id: btn.dataset.svcLogMod,
+          service: btn.dataset.svcLogName,
+          lines: 500,
+        });
+    });
+    this.shadowRoot.querySelectorAll("[data-eng-cmd]").forEach((btn) => {
+      btn.onclick = () => this._runAdbAction("engine_action", { subcmd: btn.dataset.engCmd });
+    });
+
+    const logSrcEl = this.shadowRoot.getElementById("adb-log-source");
+    if (logSrcEl) logSrcEl.onchange = (e) => { this._adbLogSource = e.target.value; };
+    const logLinesEl = this.shadowRoot.getElementById("adb-log-lines");
+    if (logLinesEl) logLinesEl.onchange = (e) => { this._adbLogLines = e.target.value; };
+    const btnPullLog = this.shadowRoot.getElementById("btn-adb-pull-log");
+    if (btnPullLog) {
+      btnPullLog.onclick = () =>
+        this._runAdbAction("pull_log", {
+          source: this._adbLogSource,
+          lines: parseInt(this._adbLogLines, 10) || 500,
+        });
+    }
+    const btnReport = this.shadowRoot.getElementById("btn-adb-report");
+    if (btnReport) btnReport.onclick = () => this._runAdbAction("car_report");
+    const btnDlRepJson = this.shadowRoot.getElementById("btn-adb-dl-report-json");
+    if (btnDlRepJson && this._adbCarReport) {
+      btnDlRepJson.onclick = () =>
+        this._downloadTextFile(
+          JSON.stringify(this._adbCarReport.report, null, 2),
+          this._adbCarReport.filename,
+          "application/json;charset=utf-8"
+        );
+    }
+    const btnDlRepMd = this.shadowRoot.getElementById("btn-adb-dl-report-md");
+    if (btnDlRepMd && this._adbCarReport && this._adbCarReport.markdown) {
+      btnDlRepMd.onclick = () =>
+        this._downloadTextFile(
+          this._adbCarReport.markdown,
+          this._adbCarReport.md_filename,
+          "text/markdown;charset=utf-8"
+        );
+    }
+
+    const btnShotsScan = this.shadowRoot.getElementById("btn-adb-shots-scan");
+    if (btnShotsScan) btnShotsScan.onclick = () => this._runAdbAction("screenshots_list");
+    this.shadowRoot.querySelectorAll("[data-shot-preview]").forEach((el) => {
+      el.onclick = () => {
+        const idx = parseInt(el.dataset.shotPreview, 10);
+        if (this._adbScreenshots[idx]) this._loadScreenshotBlob(this._adbScreenshots[idx]);
+      };
+    });
+    this.shadowRoot.querySelectorAll("[data-shot-dl]").forEach((btn) => {
+      btn.onclick = () => {
+        const idx = parseInt(btn.dataset.shotDl, 10);
+        if (this._adbScreenshots[idx]) this._downloadScreenshot(this._adbScreenshots[idx]);
+      };
+    });
+
+    const shellInput = this.shadowRoot.getElementById("adb-shell-input");
+    if (shellInput) {
+      shellInput.oninput = (e) => { this._adbShellCmd = e.target.value; };
+      shellInput.onkeydown = (e) => {
+        if (e.key === "Enter" && this._adbShellCmd.trim()) {
+          this._runAdbAction("shell", { command: this._adbShellCmd.trim() });
+        }
+      };
+    }
+    const btnShellRun = this.shadowRoot.getElementById("btn-adb-shell-run");
+    if (btnShellRun) {
+      btnShellRun.onclick = () => {
+        if (this._adbShellCmd.trim()) this._runAdbAction("shell", { command: this._adbShellCmd.trim() });
+      };
+    }
+    this.shadowRoot.querySelectorAll("[data-shell-preset]").forEach((btn) => {
+      btn.onclick = () => {
+        this._adbShellCmd = btn.dataset.shellPreset || "";
+        this._runAdbAction("shell", { command: this._adbShellCmd });
+      };
+    });
+
+    const btnOutCopy = this.shadowRoot.getElementById("btn-adb-out-copy");
+    if (btnOutCopy) btnOutCopy.onclick = () => this._copyText(this._adbOutput, "ADB output copied");
+    const btnOutDl = this.shadowRoot.getElementById("btn-adb-out-dl");
+    if (btnOutDl) {
+      btnOutDl.onclick = () => {
+        if (this._adbCarReport && this._adbOutputFilename === this._adbCarReport.filename) {
+          this._downloadTextFile(
+            JSON.stringify(this._adbCarReport.report, null, 2),
+            this._adbCarReport.filename,
+            "application/json;charset=utf-8"
+          );
+          return;
+        }
+        this._downloadTextFile(this._adbOutput, this._adbOutputFilename);
+      };
+    }
+    const btnOutClear = this.shadowRoot.getElementById("btn-adb-out-clear");
+    if (btnOutClear) {
+      btnOutClear.onclick = () => {
+        this._adbOutput = "";
+        this._adbOutputTitle = "";
+        this._adbRebootPrompt = null;
+        this._updateView();
+      };
+    }
   }
 
   _renderRightPane(v, det) {

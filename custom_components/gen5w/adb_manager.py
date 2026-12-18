@@ -1,17 +1,29 @@
-"""Pure-Python asyncio Wireless ADB (:5555) client & HMG-API mod OTA bootstrapper for Gen5W."""
+"""Pure-Python asyncio Wireless ADB (:5555) client & HMG-API mod OTA manager for Gen5W."""
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import json
+import posixpath
+import re
+import shlex
 import struct
 import time
+import urllib.parse
 import urllib.request
 import zipfile
 from typing import Any
 
-from .const import DEFAULT_ADB_PORT, GITHUB_REPO, LEGACY_OPENLINK_MOD_ID, MOD_ID
+from .const import (
+    DEFAULT_ADB_PORT,
+    GITHUB_REPO,
+    LEGACY_OPENLINK_MOD_ID,
+    MAX_MOD_UPLOAD_BYTES,
+    MOD_ID,
+    VERSION,
+)
 
 CMD_SYNC = 0x434E5953
 CMD_CNXN = 0x4E584E43
@@ -32,9 +44,172 @@ SYNC_OKAY = b"OKAY"
 SYNC_FAIL = b"FAIL"
 SYNC_QUIT = b"QUIT"
 
+RC_SENTINEL = "__GEN5W_RC__="
+USER_AGENT = f"gen5w-homeassistant/{VERSION}"
+
+_HMGAPID_LOCATE = 'H=/system/bin/hmgapid; [ -x "$H" ] || H=/data/hmgapi/bin/hmgapid; [ -x "$H" ] || H=hmgapid'
+_JOURNAL_PATH = "/data/hmgapi/state/journal.json"
+_STATE_JSON_PATH = "/data/hmgapi/public/state.json"
+
+_VALID_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_VALID_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_RC_LINE_RE = re.compile(r"__GEN5W_RC__=(-?\d+)\s*$")
+_MD5_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+_MOD_APP_WARN_RE = re.compile(r"^\s*apps:\s*WARNING:.*$", re.IGNORECASE)
+
+# Stock HMG-API mknemesismod.sh preinstall.sh active lines (ignoring comments/whitespace).
+_STOCK_PREINSTALL_LINES = (
+    'if [ ! -x "${ROOT:-}/system/bin/hmgapid" ] || [ ! -f "${ROOT:-}/data/hmgapi/uninstall.sh" ]; then',
+    'echo "HMG-API isn\'t installed on this unit: install HMG-API first, then this mod"',
+    "exit 1",
+    "fi",
+    '[ -f mod/id ] && { [ -f mod/package.zip ] || [ -f registered ]; } || { echo "not a HMG-API mod package (no mod/package.zip)"; exit 1; }',
+    "exit 0",
+)
+
+# Services that should trigger a reboot instead of a live restart (e.g. mediaserver bind mount).
+_REBOOT_ONLY_SERVICES = {("eq-engine", "boot")}
+
+# Allowlisted screenshot directories searched & served over Wireless ADB.
+_SCREENSHOT_USB_BASES = (
+    "/storage/usb0",
+    "/storage/usb1",
+    "/storage/usb2",
+    "/mnt/media_rw/usb0",
+    "/mnt/media_rw/usb1",
+    "/mnt/usb0",
+    "/mnt/usb1",
+    "/storage/ext_sd",
+)
+SCREENSHOT_ROOTS: tuple[str, ...] = (
+    "/dev/synesthesia-screenshots",
+    *(f"{base}/SynesthesiaScreenshots" for base in _SCREENSHOT_USB_BASES),
+    *(f"{base}/DashcamFootage" for base in _SCREENSHOT_USB_BASES),
+)
+
+ALLOWED_ENGINE_ACTIONS: dict[str, list[str]] = {
+    "status": ["engine", "status"],
+    "apply": ["engine", "apply", "--gear-unknown-ok"],
+    "plan": ["engine", "plan"],
+    "keep": ["engine", "keep"],
+    "recover": ["engine", "recover"],
+    "safe_status": ["engine", "safe"],
+    "safe_on": ["engine", "safe", "on"],
+    "safe_off": ["engine", "safe", "off"],
+}
+
 
 class Gen5wAdbError(RuntimeError):
     """Raised when a Wireless ADB connection or command fails."""
+
+
+def _validate_id(value: str, label: str = "identifier") -> str:
+    cleaned = str(value or "").strip()
+    if not _VALID_ID_RE.match(cleaned) or cleaned in (".", ".."):
+        raise Gen5wAdbError(f"Invalid {label}: {value!r}")
+    return cleaned
+
+
+def _wrap_root_sh(inner: str) -> str:
+    """Wrap a POSIX shell snippet to run as full root via hmgapid (preferred) or non-SUID NEMESIS copy."""
+    quoted = shlex.quote(inner)
+    return (
+        f"{_HMGAPID_LOCATE}; "
+        f'if [ -x "$H" ]; then "$H" sh {quoted}; '
+        'elif [ -x /system/xbin/nemesis ]; then '
+        'cp /system/xbin/nemesis /data/local/tmp/nemesis-d 2>/dev/null && '
+        'chmod 755 /data/local/tmp/nemesis-d 2>/dev/null && '
+        f'/data/local/tmp/nemesis-d root -c {quoted}; '
+        f"else {inner}; fi"
+    )
+
+
+def parse_shell_rc(raw: str) -> tuple[int | None, str]:
+    """Strip the trailing __GEN5W_RC__=<n> sentinel from ADB shell output and return (rc, cleaned_text)."""
+    normalized = (raw or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n")
+    # Walk past trailing blank lines to find the sentinel.
+    idx = len(lines) - 1
+    while idx >= 0 and not lines[idx].strip():
+        idx -= 1
+    if idx >= 0:
+        m = _RC_LINE_RE.search(lines[idx])
+        if m:
+            rc = int(m.group(1))
+            prefix = lines[idx][: m.start()]
+            kept = lines[:idx]
+            if prefix:
+                kept.append(prefix)
+            return rc, "\n".join(kept).strip()
+    return None, normalized.strip()
+
+
+def extract_mod_app_warnings(output: str) -> list[str]:
+    """Return any ModApps WARNING lines (which HMG-API prints while still exiting 0)."""
+    warnings: list[str] = []
+    for line in (output or "").splitlines():
+        if _MOD_APP_WARN_RE.match(line):
+            warnings.append(line.strip())
+    return warnings
+
+
+def parse_version_tuple(version: str) -> tuple[tuple[int, ...], int, tuple[tuple[int, Any], ...]]:
+    """Parse a semver-like version string into a comparable tuple (pre-releases sort below finals)."""
+    raw = str(version or "").strip()
+    if raw.startswith(("v", "V")):
+        raw = raw[1:]
+    # Strip trailing parenthetical build label (e.g. "2.0.0-alpha.8 (abc1234)") and +build metadata.
+    raw = raw.split(" ", 1)[0].split("+", 1)[0]
+    if not raw:
+        return ((0,), 0, ())
+    if "-" in raw:
+        core_str, pre_str = raw.split("-", 1)
+        is_release = 0
+    else:
+        core_str, pre_str = raw, ""
+        is_release = 1
+
+    core_parts: list[int] = []
+    for part in core_str.split("."):
+        m = re.match(r"^(\d+)", part)
+        if m:
+            core_parts.append(int(m.group(1)))
+    if not core_parts:
+        core_parts = [0]
+
+    pre_parts: list[tuple[int, Any]] = []
+    if pre_str:
+        for tok in re.split(r"[.-]", pre_str):
+            if not tok:
+                continue
+            if tok.isdigit():
+                pre_parts.append((0, int(tok)))
+            else:
+                pre_parts.append((1, tok.lower()))
+    return (tuple(core_parts), is_release, tuple(pre_parts))
+
+
+def compare_versions(a: str, b: str) -> int:
+    """Compare version strings a and b, returning -1 (a < b), 0 (a == b), or 1 (a > b)."""
+    ac, ar, ap = parse_version_tuple(a)
+    bc, br, bp = parse_version_tuple(b)
+    max_len = max(len(ac), len(bc))
+    ac_pad = ac + (0,) * (max_len - len(ac))
+    bc_pad = bc + (0,) * (max_len - len(bc))
+    ta = (ac_pad, ar, ap)
+    tb = (bc_pad, br, bp)
+    if ta < tb:
+        return -1
+    if ta > tb:
+        return 1
+    return 0
+
+
+def version_is_newer(latest: str, installed: str) -> bool:
+    """Return True strictly when latest is a newer semantic version than installed."""
+    if not str(latest or "").strip() or not str(installed or "").strip():
+        return False
+    return compare_versions(latest, installed) > 0
 
 
 def _pack_adb_packet(command: int, arg0: int, arg1: int, payload: bytes = b"") -> bytes:
@@ -111,6 +286,15 @@ class AsyncGen5wAdbClient:
         raw = await self._run_stream(f"shell:{command}\x00".encode("utf-8"), timeout=timeout)
         return raw.decode("utf-8", errors="replace")
 
+    async def shell_checked(self, command: str, timeout: float | None = None) -> tuple[int, str]:
+        """Run a shell command in a subshell and recover its exit code via sentinel (classic ADB v1 drops it)."""
+        wrapped = f"({command}\n); printf '\\n{RC_SENTINEL}%d\\n' \"$?\""
+        raw = await self.shell(wrapped, timeout=timeout)
+        rc, cleaned = parse_shell_rc(raw)
+        if rc is None:
+            return -1, cleaned
+        return rc, cleaned
+
     async def push_bytes(
         self,
         remote_path: str,
@@ -126,7 +310,8 @@ class AsyncGen5wAdbClient:
             sync_buf.extend(struct.pack("<4sI", SYNC_SEND, len(spec)))
             sync_buf.extend(spec)
 
-            chunk_limit = min(2048, self._maxdata - 16)
+            # Keep ADB transport packets strictly <= KITKAT_SAFE_MAXDATA (4096) while minimizing DATA headers.
+            chunk_limit = max(256, self._maxdata - 8)
             offset = 0
             while offset < len(content):
                 piece = content[offset : offset + chunk_limit]
@@ -155,6 +340,45 @@ class AsyncGen5wAdbClient:
             await self._write_stream_chunk(local_id, remote_id, struct.pack("<4sI", SYNC_QUIT, 0))
         finally:
             await self._send(CMD_CLSE, local_id, remote_id)
+
+    async def push_and_verify(
+        self,
+        remote_path: str,
+        content: bytes,
+        mode: int = 0o644,
+    ) -> None:
+        """Push bytes and verify size + MD5 digest on the head unit (compatible with KitKat toolbox md5)."""
+        await self.push_bytes(remote_path, content, mode=mode)
+        expected_size = len(content)
+        expected_md5 = hashlib.md5(content).hexdigest()
+        qp = shlex.quote(remote_path)
+        check_cmd = (
+            f"P={qp}; "
+            'if [ ! -f "$P" ]; then echo "MISSING"; else '
+            'SZ=$(stat -c %s "$P" 2>/dev/null || wc -c < "$P" 2>/dev/null); '
+            'SZ=$(echo "$SZ" | tr -d " \\t\\r\\n"); '
+            'MD=$(set -- $(md5 "$P" 2>/dev/null); echo "$1"); '
+            '[ -n "$MD" ] || MD=$(set -- $(md5sum "$P" 2>/dev/null); echo "$1"); '
+            'echo "SIZE=$SZ MD5=$MD"; fi'
+        )
+        raw = (await self.shell(check_cmd, timeout=30.0)).replace("\r", "").strip()
+        if "MISSING" in raw:
+            raise Gen5wAdbError(f"ADB transfer verification failed: {remote_path} missing after push")
+        m_sz = re.search(r"SIZE=(\d+)", raw)
+        m_md = re.search(r"MD5=([0-9a-fA-F]{32})", raw)
+        if m_sz and int(m_sz.group(1)) != expected_size:
+            await self.shell(f"rm -f {qp}", timeout=10.0)
+            raise Gen5wAdbError(
+                f"ADB transfer size mismatch for {remote_path}: got {m_sz.group(1)}, expected {expected_size}"
+            )
+        if m_md and m_md.group(1).lower() != expected_md5.lower():
+            await self.shell(f"rm -f {qp}", timeout=10.0)
+            raise Gen5wAdbError(
+                f"ADB transfer MD5 mismatch for {remote_path}: got {m_md.group(1).lower()}, expected {expected_md5}"
+            )
+        if not m_sz and not m_md:
+            await self.shell(f"rm -f {qp}", timeout=10.0)
+            raise Gen5wAdbError(f"ADB transfer verification returned unreadable output: {raw[:120]}")
 
     async def pull_bytes(self, remote_path: str) -> bytes:
         """Pull a file from the head unit via the ADB SYNC RECV subprotocol."""
@@ -267,6 +491,587 @@ class AsyncGen5wAdbClient:
         return cmd, arg0, arg1, payload
 
 
+async def _run_checked(adb: Any, command: str, timeout: float = 90.0) -> tuple[int, str]:
+    """Invoke adb.shell_checked when available, or fall back to sentinel-wrapped adb.shell."""
+    if hasattr(adb, "shell_checked"):
+        return await adb.shell_checked(command, timeout=timeout)
+    wrapped = f"({command}\n); printf '\\n{RC_SENTINEL}%d\\n' \"$?\""
+    raw = await adb.shell(wrapped, timeout=timeout)
+    rc, cleaned = parse_shell_rc(raw)
+    return (-1 if rc is None else rc), cleaned
+
+
+async def _push_verified(adb: Any, remote_path: str, content: bytes, mode: int = 0o644) -> None:
+    if hasattr(adb, "push_and_verify"):
+        await adb.push_and_verify(remote_path, content, mode=mode)
+    else:
+        await adb.push_bytes(remote_path, content, mode=mode)
+
+
+def _safe_filename(filename: str, fallback: str = "mod-update.zip") -> str:
+    base = posixpath.basename(str(filename or "").replace("\\", "/"))
+    safe = "".join(c for c in base if c.isalnum() or c in "._-").lstrip(".")
+    return safe or fallback
+
+
+def _parse_nemesis_data(raw: str) -> dict[str, dict[str, str]]:
+    """Parse section-scoped key=value pairs from NEMESIS.data without letting [app.0]/[service.0] clobber [nemesis]."""
+    sections: dict[str, dict[str, str]] = {"": {}}
+    cur = ""
+    for line in (raw or "").splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or s.startswith(";"):
+            continue
+        if s.startswith("[") and s.endswith("]"):
+            cur = s[1:-1].strip().lower()
+            sections.setdefault(cur, {})
+            continue
+        if "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        k = k.strip().lower()
+        v = v.strip().strip('"').strip("'")
+        if k and k not in sections[cur]:
+            sections[cur][k] = v
+    return sections
+
+
+def _is_stock_nemesis_mod_preinstall(text: str | None) -> bool:
+    """Return True if a NEMESIS mod wrapper's preinstall.sh is absent or identical to stock mknemesismod.sh."""
+    if not text:
+        return True
+    active = []
+    for line in text.replace("\r", "").splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        active.append(s)
+    return tuple(active) == _STOCK_PREINSTALL_LINES
+
+
+def _inspect_hmgapi_mod_zip(zf: zipfile.ZipFile, lower_map: dict[str, str]) -> dict[str, Any]:
+    """Extract mod.json, META-HMGAPI signing metadata, services, and reboot indicators from an HMG-API mod zip."""
+    meta: dict[str, Any] = {}
+    if "mod.json" in lower_map:
+        try:
+            parsed = json.loads(zf.read(lower_map["mod.json"]).decode("utf-8", errors="replace"))
+            if isinstance(parsed, dict):
+                meta = parsed
+        except ValueError:
+            meta = {}
+
+    mod_id = str(meta.get("id") or "").strip()
+    mod_name = str(meta.get("name") or "").strip()
+    mod_version = str(meta.get("version") or "").strip()
+
+    author_uuid = ""
+    if "meta-hmgapi/manifest.json" in lower_map:
+        try:
+            sig_manifest = json.loads(zf.read(lower_map["meta-hmgapi/manifest.json"]).decode("utf-8", errors="replace"))
+            if isinstance(sig_manifest, dict):
+                author_uuid = str(sig_manifest.get("uuid") or "").strip()
+        except ValueError:
+            pass
+    signed = "meta-hmgapi/signature" in lower_map and bool(author_uuid)
+
+    restart_services: list[str] = []
+    reboot_reasons: list[str] = []
+
+    raw_services = meta.get("services") if isinstance(meta.get("services"), list) else []
+    for svc in raw_services:
+        if not isinstance(svc, dict):
+            continue
+        sname = str(svc.get("name") or "").strip()
+        if not sname or not _VALID_ID_RE.match(sname):
+            continue
+        start_mode = str(svc.get("start") or "").strip().lower()
+        if start_mode == "manual":
+            continue
+        if (mod_id, sname) in _REBOOT_ONLY_SERVICES:
+            reboot_reasons.append(f"{mod_id}/{sname} service binds at boot")
+            continue
+        if svc.get("restart", True) is not False:
+            if sname not in restart_services:
+                restart_services.append(sname)
+
+    hooks = meta.get("hooks")
+    has_hooks = bool(hooks) and (not isinstance(hooks, (list, dict)) or len(hooks) > 0)
+    if has_hooks or any(n.startswith("hooks/") for n in lower_map):
+        reboot_reasons.append("contains runtime hooks")
+    if "patches.json" in lower_map or any(n.startswith("patches/") for n in lower_map):
+        reboot_reasons.append("contains /system patches")
+    if meta.get("live") is False and not reboot_reasons:
+        reboot_reasons.append("mod declares live=false")
+
+    apps: list[str] = []
+    for app in (meta.get("apps") if isinstance(meta.get("apps"), list) else []):
+        if isinstance(app, dict) and app.get("package"):
+            apps.append(str(app["package"]))
+
+    return {
+        "id": mod_id,
+        "name": mod_name,
+        "version": mod_version,
+        "author_uuid": author_uuid,
+        "signed": signed,
+        "has_hooks": has_hooks,
+        "apps": apps,
+        "restart_services": restart_services,
+        "reboot_reasons": reboot_reasons,
+        "reboot_recommended": bool(reboot_reasons),
+    }
+
+
+def _invalid_package(filename: str, size_bytes: int, error: str, *, fmt: str = "invalid") -> dict[str, Any]:
+    return {
+        "valid": False,
+        "error": error,
+        "format": fmt,
+        "filename": filename,
+        "payload_filename": _safe_filename(filename),
+        "id": "",
+        "name": "",
+        "version": "",
+        "nemesis_version": "",
+        "author_uuid": "",
+        "signed": False,
+        "is_hmgapi_core": False,
+        "has_custom_preinstall": False,
+        "unwrapped_from": [],
+        "restart_services": [],
+        "reboot_recommended": False,
+        "reboot_reasons": [],
+        "apps": [],
+        "warnings": [],
+        "size_bytes": size_bytes,
+        "sha256": "",
+        "payload_bytes": b"",
+    }
+
+
+def inspect_mod_package(
+    filename: str,
+    zip_bytes: bytes,
+    *,
+    _depth: int = 0,
+    _unwrapped_from: list[str] | None = None,
+) -> dict[str, Any]:
+    """Validate, inspect, and auto-unwrap an HMG-API mod zip, NEMESIS package, or single-package USB wrapper.
+
+    Rejects corrupt zips, multi-package bundles, SDK zips, and unknown archives before touching ADB.
+    Always preserves the outer uploaded filename in 'filename' while placing the unwrapped name in 'payload_filename'.
+    """
+    res = _inspect_mod_package_impl(filename, zip_bytes, _depth=_depth, _unwrapped_from=_unwrapped_from)
+    if _depth == 0:
+        res["filename"] = filename
+    return res
+
+
+def _inspect_mod_package_impl(
+    filename: str,
+    zip_bytes: bytes,
+    *,
+    _depth: int = 0,
+    _unwrapped_from: list[str] | None = None,
+) -> dict[str, Any]:
+    chain = list(_unwrapped_from or [])
+    if not zip_bytes:
+        return _invalid_package(filename, 0, "Uploaded file is empty")
+    if _depth > 3:
+        return _invalid_package(filename, len(zip_bytes), "Archive is nested too deeply to unwrap safely")
+
+    try:
+        zf_ctx = zipfile.ZipFile(io.BytesIO(zip_bytes))
+    except (zipfile.BadZipFile, OSError, ValueError):
+        return _invalid_package(filename, len(zip_bytes), "Not a valid .zip archive (corrupt or incomplete)")
+
+    with zf_ctx as zf:
+        names = [n for n in zf.namelist() if n and not n.endswith("/")]
+        lower_map = {n.lower(): n for n in names}
+
+        # 1. Direct HMG-API mod archive (root mod.json).
+        if "mod.json" in lower_map:
+            info = _inspect_hmgapi_mod_zip(zf, lower_map)
+            if not info["id"]:
+                return _invalid_package(filename, len(zip_bytes), "mod.json is missing required 'id' field")
+            warnings: list[str] = []
+            if not info["signed"]:
+                warnings.append("Package is missing META-HMGAPI signature or author UUID")
+            sha = hashlib.sha256(zip_bytes).hexdigest()
+            return {
+                "valid": True,
+                "error": "",
+                "format": "hmgapi",
+                "filename": filename,
+                "payload_filename": _safe_filename(filename if filename.lower().endswith(".zip") else f"{info['id']}.hmgapi.zip"),
+                "id": info["id"],
+                "name": info["name"],
+                "version": info["version"],
+                "nemesis_version": "",
+                "author_uuid": info["author_uuid"],
+                "signed": info["signed"],
+                "is_hmgapi_core": False,
+                "has_custom_preinstall": False,
+                "unwrapped_from": chain,
+                "restart_services": info["restart_services"],
+                "reboot_recommended": info["reboot_recommended"],
+                "reboot_reasons": info["reboot_reasons"],
+                "apps": info["apps"],
+                "warnings": warnings,
+                "size_bytes": len(zip_bytes),
+                "sha256": sha,
+                "payload_bytes": zip_bytes,
+            }
+
+        # 2. NEMESIS descriptor at root (NEMESIS.data).
+        if "nemesis.data" in lower_map:
+            raw_nd = zf.read(lower_map["nemesis.data"]).decode("utf-8", errors="replace")
+            sections = _parse_nemesis_data(raw_nd)
+            nem = sections.get("nemesis") or sections.get("") or {}
+            nem_type = nem.get("type", "").lower()
+            nem_path = nem.get("path", "").lstrip("/")
+
+            # 2a. Single-package NEMESIS USB wrapper (type=install, path=packages/<pkg>.zip).
+            if nem_type == "install" and nem_path:
+                target = lower_map.get(nem_path.lower())
+                if not target:
+                    return _invalid_package(
+                        filename,
+                        len(zip_bytes),
+                        f"NEMESIS USB wrapper references missing package '{nem_path}'",
+                    )
+                inner_bytes = zf.read(target)
+                inner_name = posixpath.basename(target)
+                return inspect_mod_package(
+                    inner_name,
+                    inner_bytes,
+                    _depth=_depth + 1,
+                    _unwrapped_from=chain + ["nemesis-usb"],
+                )
+
+            # 2b. Multi-package NEMESIS list (e.g. hmgapi-*-nemesis.zip or suite store) -> reject cleanly.
+            if nem_type == "list":
+                listed = [
+                    posixpath.basename(sec.get("path") or sec.get("name") or k)
+                    for k, sec in sections.items()
+                    if k.startswith("package.")
+                ]
+                preview = ", ".join(listed[:5]) + ("..." if len(listed) > 5 else "")
+                return _invalid_package(
+                    filename,
+                    len(zip_bytes),
+                    f"Multi-package NEMESIS list archive ({preview or 'multiple packages'}). "
+                    "Upload an individual .hmgapi.zip or *-nemesis-package.zip instead.",
+                    fmt="nemesis-list",
+                )
+
+            # 2c. USB execute script bundle (e.g. gen5w-suite-*-usb.zip with NEMESIS.sh).
+            if nem_type == "execute":
+                return _invalid_package(
+                    filename,
+                    len(zip_bytes),
+                    "USB installer script bundle (type=execute, e.g. gen5w-suite). "
+                    "Upload individual .hmgapi.zip or *-nemesis-package.zip files instead.",
+                    fmt="nemesis-execute",
+                )
+
+            pkg_id = nem.get("id", "").strip()
+            pkg_name = nem.get("name", "").strip()
+            pkg_ver = nem.get("package-version", "").strip()
+            if not pkg_id:
+                return _invalid_package(filename, len(zip_bytes), "NEMESIS.data is missing 'id' field")
+
+            # 2d. HMG-API core NEMESIS package (id=hmgapi).
+            if pkg_id == "hmgapi":
+                core_ver = pkg_ver
+                if "payload/version" in lower_map:
+                    v_txt = zf.read(lower_map["payload/version"]).decode("utf-8", errors="replace").strip()
+                    if v_txt:
+                        b_txt = ""
+                        if "payload/build" in lower_map:
+                            b_raw = zf.read(lower_map["payload/build"]).decode("utf-8", errors="replace").strip()
+                            b_txt = b_raw.split()[0][:10] if b_raw else ""
+                        core_ver = f"{v_txt} ({b_txt})" if b_txt else v_txt
+                sha = hashlib.sha256(zip_bytes).hexdigest()
+                return {
+                    "valid": True,
+                    "error": "",
+                    "format": "nemesis",
+                    "filename": filename,
+                    "payload_filename": _safe_filename(filename),
+                    "id": "hmgapi",
+                    "name": pkg_name or "HMG-API",
+                    "version": core_ver,
+                    "nemesis_version": pkg_ver,
+                    "author_uuid": "",
+                    "signed": False,
+                    "is_hmgapi_core": True,
+                    "has_custom_preinstall": False,
+                    "unwrapped_from": chain,
+                    "restart_services": [],
+                    "reboot_recommended": True,
+                    "reboot_reasons": ["HMG-API core runtime update"],
+                    "apps": [],
+                    "warnings": [],
+                    "size_bytes": len(zip_bytes),
+                    "sha256": sha,
+                    "payload_bytes": zip_bytes,
+                }
+
+            # 2e. Standard HMG-API mod wrapped in NEMESIS (hmgapi.<id> + mod/package.zip).
+            has_inner_mod = "mod/package.zip" in lower_map
+            preinst_text = None
+            if "scripts/preinstall.sh" in lower_map:
+                preinst_text = zf.read(lower_map["scripts/preinstall.sh"]).decode("utf-8", errors="replace")
+            custom_preinst = has_inner_mod and not _is_stock_nemesis_mod_preinstall(preinst_text)
+
+            if has_inner_mod and pkg_id.startswith("hmgapi.") and not custom_preinst:
+                inner_bytes = zf.read(lower_map["mod/package.zip"])
+                mod_slug = pkg_id[len("hmgapi.") :] or "mod"
+                return inspect_mod_package(
+                    f"{mod_slug}-v{pkg_ver}.hmgapi.zip" if pkg_ver else f"{mod_slug}.hmgapi.zip",
+                    inner_bytes,
+                    _depth=_depth + 1,
+                    _unwrapped_from=chain + ["nemesis-wrapper"],
+                )
+
+            # 2f. Standalone NEMESIS package OR HMG-API wrapper with custom preinstall migration script.
+            author_uuid = ""
+            signed = False
+            restart_services: list[str] = []
+            reboot_reasons: list[str] = []
+            apps: list[str] = []
+            warnings = []
+            if has_inner_mod:
+                inner_info = inspect_mod_package("package.zip", zf.read(lower_map["mod/package.zip"]), _depth=_depth + 1)
+                if inner_info.get("valid"):
+                    author_uuid = inner_info["author_uuid"]
+                    signed = inner_info["signed"]
+                    restart_services = inner_info["restart_services"]
+                    reboot_reasons = inner_info["reboot_reasons"]
+                    apps = inner_info["apps"]
+                    if custom_preinst:
+                        warnings.append(
+                            "Includes custom preinstall.sh migration script; installing via NEMESIS to preserve it"
+                        )
+
+            sha = hashlib.sha256(zip_bytes).hexdigest()
+            return {
+                "valid": True,
+                "error": "",
+                "format": "nemesis",
+                "filename": filename,
+                "payload_filename": _safe_filename(filename),
+                "id": pkg_id,
+                "name": pkg_name or pkg_id,
+                "version": pkg_ver,
+                "nemesis_version": pkg_ver,
+                "author_uuid": author_uuid,
+                "signed": signed,
+                "is_hmgapi_core": False,
+                "has_custom_preinstall": custom_preinst,
+                "unwrapped_from": chain,
+                "restart_services": restart_services,
+                "reboot_recommended": bool(reboot_reasons),
+                "reboot_reasons": reboot_reasons,
+                "apps": apps,
+                "warnings": warnings,
+                "size_bytes": len(zip_bytes),
+                "sha256": sha,
+                "payload_bytes": zip_bytes,
+            }
+
+        # 3. HMG-API core ADB/USB folder archive (contains payload/install.sh + payload/VERSION).
+        # Checked before HMGAPI/updates/*.zip because hmgapi-*-usb.zip also bundles example mods (e.g. aa-dpi).
+        payload_versions = [n for n in names if n.lower().endswith("/payload/version") or n.lower() == "payload/version"]
+        if payload_versions:
+            prefix = payload_versions[0][: -len("VERSION")]
+            if f"{prefix.lower()}install.sh" in lower_map:
+                v_txt = zf.read(payload_versions[0]).decode("utf-8", errors="replace").strip() or "<ver>"
+                return _invalid_package(
+                    filename,
+                    len(zip_bytes),
+                    f"HMG-API core folder archive ({v_txt}, {len(names)} files). "
+                    f"Upload hmgapi-{v_txt}-nemesis-package.zip instead, or run hmgapi-adb.sh from a computer.",
+                    fmt="hmgapi-core-folder",
+                )
+
+        # 4. HMG-API USB update wrapper (HMGAPI/updates/*.zip).
+        update_zips = [n for n in names if n.lower().startswith("hmgapi/updates/") and n.lower().endswith(".zip")]
+        if len(update_zips) == 1:
+            inner_bytes = zf.read(update_zips[0])
+            inner_name = posixpath.basename(update_zips[0])
+            return inspect_mod_package(
+                inner_name,
+                inner_bytes,
+                _depth=_depth + 1,
+                _unwrapped_from=chain + ["hmgapi-usb"],
+            )
+        if len(update_zips) > 1:
+            listed = ", ".join(posixpath.basename(u) for u in sorted(update_zips)[:6])
+            suffix = "..." if len(update_zips) > 6 else ""
+            return _invalid_package(
+                filename,
+                len(zip_bytes),
+                f"Multi-mod HMGAPI/updates archive ({listed}{suffix}). "
+                "Select the individual .hmgapi.zip files directly (multi-select is supported).",
+                fmt="hmgapi-usb-multi",
+            )
+
+        # 5. Unrecognized zip (e.g. hmgapi-mod-sdk-*.zip).
+        return _invalid_package(
+            filename,
+            len(zip_bytes),
+            "Unrecognized .zip archive (expected mod.json, NEMESIS.data, or a single HMGAPI/updates/*.zip).",
+        )
+
+
+def detect_mod_package_format(filename: str, zip_bytes: bytes) -> dict[str, Any]:
+    """Return JSON-serializable inspection metadata for an uploaded mod/NEMESIS .zip (without payload_bytes)."""
+    info = inspect_mod_package(filename, zip_bytes)
+    info.pop("payload_bytes", None)
+    return info
+
+
+def annotate_package_with_installed(meta: dict[str, Any], installed_mods: dict[str, Any] | None) -> dict[str, Any]:
+    """Compare inspected package metadata against state['installed_mods'] and attach version diff flags."""
+    enriched = dict(meta)
+    mods_map = (installed_mods or {}).get("mods") if isinstance(installed_mods, dict) else {}
+    if not isinstance(mods_map, dict):
+        mods_map = {}
+
+    pkg_id = str(meta.get("id") or "")
+    lookup_id = pkg_id[len("hmgapi.") :] if pkg_id.startswith("hmgapi.") else pkg_id
+    cur_ver = ""
+    if meta.get("is_hmgapi_core"):
+        cur_ver = str((installed_mods or {}).get("hmgapi_version") or "").strip()
+    elif lookup_id and isinstance(mods_map.get(lookup_id), dict):
+        cur_ver = str(mods_map[lookup_id].get("version") or "").strip()
+
+    inc_ver = str(meta.get("version") or "").strip()
+    if not cur_ver:
+        relation = "new"
+    elif not inc_ver:
+        relation = "unknown"
+    else:
+        cmp_val = compare_versions(inc_ver, cur_ver)
+        relation = "upgrade" if cmp_val > 0 else ("downgrade" if cmp_val < 0 else "same")
+
+    enriched["installed_version"] = cur_ver
+    enriched["version_relation"] = relation
+    enriched["mod_id"] = lookup_id or pkg_id
+    return enriched
+
+
+async def _check_journal_pending(adb: Any) -> bool:
+    out = (await adb.shell(f'[ -f "{_JOURNAL_PATH}" ] && echo PENDING || echo OK', timeout=15.0)).strip()
+    return "PENDING" in out.splitlines()[-1:] if out else False
+
+
+async def _restart_mod_services(adb: Any, restart_pairs: list[tuple[str, str]], has_self_mod: bool) -> list[str]:
+    restarted: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for mod_id, svc_name in restart_pairs:
+        key = (mod_id, svc_name)
+        if key in seen or (mod_id, svc_name) in _REBOOT_ONLY_SERVICES:
+            continue
+        if not _VALID_ID_RE.match(mod_id) or not _VALID_ID_RE.match(svc_name):
+            continue
+        seen.add(key)
+        cmd = f'{_HMGAPID_LOCATE}; "$H" service-restart {shlex.quote(mod_id)} {shlex.quote(svc_name)} 2>&1'
+        rc, _ = await _run_checked(adb, cmd, timeout=30.0)
+        if rc == 0:
+            restarted.append(f"{mod_id}/{svc_name}")
+    if has_self_mod:
+        await _run_checked(
+            adb,
+            "/system/bin/am startservice --user 0 -n dev.lemoyne.homeassistant/.HaService 2>&1 || true",
+            timeout=15.0,
+        )
+    return restarted
+
+
+async def _install_single_nemesis_on_adb(
+    adb: Any,
+    info: dict[str, Any],
+    *,
+    force: bool,
+    restart_services: bool,
+) -> dict[str, Any]:
+    safe_name = info["payload_filename"]
+    remote_zip = f"/data/local/tmp/{safe_name}"
+    is_core = bool(info["is_hmgapi_core"])
+    await _push_verified(adb, remote_zip, info["payload_bytes"], mode=0o644)
+
+    env_parts: list[str] = []
+    if is_core:
+        env_parts.extend(["HMGAPI_SOURCE=adb", "HMGAPI_WITH_NEMESIS=1"])
+        if force:
+            env_parts.append("HMGAPI_FORCE=1")
+    env_prefix = (" ".join(env_parts) + " ") if env_parts else ""
+    qr = shlex.quote(remote_zip)
+    inner = (
+        'N=/system/xbin/nemesis; [ -x "$N" ] || N=nemesis; '
+        f'OUT=$({env_prefix}"$N" install {qr} 2>&1); rc=$?; '
+        'case "$OUT" in '
+        '*"already installed"*|*"pass --update"*|*"same version"*|*"downgrade"*) '
+        'echo "$OUT"; '
+        f'{env_prefix}"$N" install --update --force --accept-risk {qr} 2>&1; rc=$? ;; '
+        '*) echo "$OUT" ;; '
+        "esac; "
+        f"rm -f {qr}; "
+        "exit $rc"
+    )
+    cmd = _wrap_root_sh(inner)
+    timeout = 240.0 if is_core else 120.0
+    rc, out = await _run_checked(adb, cmd, timeout=timeout)
+
+    warnings = list(info.get("warnings") or [])
+    warnings.extend(extract_mod_app_warnings(out))
+    reboot_recommended = bool(info.get("reboot_recommended")) or ("restart the head unit" in out.lower())
+    reboot_reasons = list(info.get("reboot_reasons") or [])
+    if "restart the head unit" in out.lower() and not reboot_reasons:
+        reboot_reasons.append("HMG-API engine requested a restart")
+
+    restarted: list[str] = []
+    if rc == 0 and restart_services and info.get("restart_services"):
+        mod_slug = info["id"][len("hmgapi.") :] if info["id"].startswith("hmgapi.") else info["id"]
+        pairs = [(mod_slug, s) for s in info["restart_services"]]
+        restarted = await _restart_mod_services(adb, pairs, has_self_mod=(mod_slug == MOD_ID))
+
+    ok = rc == 0
+    error = ""
+    if not ok:
+        if rc == -1:
+            error = "ADB shell ended without returning an exit status (possible disconnect or timeout)"
+        elif out:
+            last_lines = [ln.strip() for ln in out.splitlines() if ln.strip()][-2:]
+            error = f"NEMESIS install exited {rc}: " + " | ".join(last_lines)
+        else:
+            error = f"NEMESIS install exited {rc}"
+
+    return {
+        "ok": ok,
+        "exit_code": rc,
+        "stage": "install" if not ok else "done",
+        "error": error,
+        "filename": info["filename"],
+        "package_format": "nemesis",
+        "package_id": info["id"],
+        "package_name": info["name"],
+        "package_version": info["version"],
+        "is_hmgapi_core": is_core,
+        "author_uuid": info["author_uuid"],
+        "signed": info["signed"],
+        "unwrapped_from": info["unwrapped_from"],
+        "restarted_services": restarted,
+        "reboot_recommended": reboot_recommended,
+        "reboot_reasons": reboot_reasons,
+        "warnings": warnings,
+        "output": out,
+    }
+
+
 async def bootstrap_vehicle_over_adb(
     host: str,
     port: int,
@@ -278,102 +1083,66 @@ async def bootstrap_vehicle_over_adb(
     steps: list[str] = []
     config_bytes = json.dumps(config_payload, indent=2).encode("utf-8")
 
+    payload_bytes = mod_zip_bytes
+    if mod_zip_bytes:
+        info = inspect_mod_package(f"{MOD_ID}-bootstrap.zip", mod_zip_bytes)
+        if info["valid"] and info["format"] == "hmgapi":
+            payload_bytes = info["payload_bytes"]
+        elif not info["valid"] and not mod_zip_bytes.startswith(b"PK\x03\x04"):
+            return {"ok": False, "error": info["error"], "steps": steps}
+
     async with AsyncGen5wAdbClient(host, port, timeout=45.0) as adb:
-        ver_out = (await adb.shell("H=/data/hmgapi/bin/hmgapid; [ -x \"$H\" ] || H=hmgapid; \"$H\" version")).strip()
+        ver_out = (await adb.shell(f'{_HMGAPID_LOCATE}; "$H" version')).replace("\r", "").strip()
         steps.append(f"Connected to head unit ({ver_out or adb.banner})")
 
-        if mod_zip_bytes:
+        if payload_bytes:
             remote_zip = f"/data/local/tmp/{MOD_ID}-bootstrap.zip"
-            await adb.push_bytes(remote_zip, mod_zip_bytes, mode=0o644)
+            await adb.push_bytes(remote_zip, payload_bytes, mode=0o644)
             install_cmd = (
-                "H=/data/hmgapi/bin/hmgapid; [ -x \"$H\" ] || H=hmgapid; "
-                f"\"$H\" engine install {remote_zip} && "
-                f"rm -f {remote_zip}"
+                f"{_HMGAPID_LOCATE}; "
+                f'"$H" engine install {shlex.quote(remote_zip)} 2>&1; rc=$?; '
+                f"rm -f {shlex.quote(remote_zip)}; exit $rc"
             )
-            inst_out = (await adb.shell(install_cmd, timeout=60.0)).strip()
-            steps.append(f"Mod install: {inst_out or 'OK'}")
+            rc, inst_out = await _run_checked(adb, install_cmd, timeout=90.0)
+            steps.append(f"Mod install (rc={rc}): {inst_out or 'OK'}")
+            if rc != 0:
+                return {"ok": False, "error": f"Mod install failed (rc={rc}): {inst_out[:240]}", "steps": steps}
 
         if disable_openlink:
-            dis_cmd = (
-                "H=/data/hmgapi/bin/hmgapid; [ -x \"$H\" ] || H=hmgapid; "
-                f"\"$H\" disable {LEGACY_OPENLINK_MOD_ID} 2>/dev/null || true"
-            )
+            dis_cmd = f'{_HMGAPID_LOCATE}; "$H" disable {LEGACY_OPENLINK_MOD_ID} 2>/dev/null || true'
             await adb.shell(dis_cmd, timeout=20.0)
             steps.append(f"Disabled {LEGACY_OPENLINK_MOD_ID}")
 
         await adb.push_bytes("/data/local/tmp/gen5w-ha-config.json", config_bytes, mode=0o600)
         vault_cmd = (
-            "H=/data/hmgapi/bin/hmgapid; [ -x \"$H\" ] || H=hmgapid; "
-            f"\"$H\" sh 'mkdir -p /data/hmgapi/mods-data/{MOD_ID} && "
+            f"{_HMGAPID_LOCATE}; "
+            f'"$H" sh \'mkdir -p /data/hmgapi/mods-data/{MOD_ID} && '
             f"chmod 700 /data/hmgapi/mods-data/{MOD_ID} && "
             f"cp /data/local/tmp/gen5w-ha-config.json /data/hmgapi/mods-data/{MOD_ID}/config.json && "
             f"chmod 600 /data/hmgapi/mods-data/{MOD_ID}/config.json && "
             "rm -f /data/local/tmp/gen5w-ha-config.json'"
         )
-        await adb.shell(vault_cmd, timeout=20.0)
+        v_rc, v_out = await _run_checked(adb, vault_cmd, timeout=20.0)
+        if v_rc != 0:
+            steps.append(f"Config vault failed (rc={v_rc}): {v_out}")
+            return {"ok": False, "error": f"Config vault provisioning failed (rc={v_rc})", "steps": steps}
         steps.append("Provisioned scoped Home Assistant config vault")
 
         apply_cmd = (
-            "H=/data/hmgapi/bin/hmgapid; [ -x \"$H\" ] || H=hmgapid; "
-            "\"$H\" engine apply && \"$H\" engine apps && "
-            f"(\"$H\" service-restart {MOD_ID} daemon 2>/dev/null || \"$H\" service-start {MOD_ID} daemon 2>/dev/null || true) && "
-            "(/system/bin/am startservice --user 0 -n dev.lemoyne.homeassistant/.HaService 2>/dev/null || true)"
+            f"{_HMGAPID_LOCATE}; "
+            '"$H" engine apply --gear-unknown-ok 2>&1; rc=$?; '
+            '[ $rc -eq 0 ] && { "$H" engine apps 2>&1; rc=$?; }; '
+            f'[ $rc -eq 0 ] && (("$H" service-restart {MOD_ID} daemon 2>/dev/null || "$H" service-start {MOD_ID} daemon 2>/dev/null || true) && '
+            "(/system/bin/am startservice --user 0 -n dev.lemoyne.homeassistant/.HaService 2>/dev/null || true)); "
+            "exit $rc"
         )
-        apply_out = (await adb.shell(apply_cmd, timeout=60.0)).strip()
-        steps.append(f"Engine apply & service restart: {apply_out.splitlines()[-1] if apply_out else 'OK'}")
+        a_rc, apply_out = await _run_checked(adb, apply_cmd, timeout=90.0)
+        tail = apply_out.splitlines()[-1] if apply_out else "OK"
+        steps.append(f"Engine apply & service restart (rc={a_rc}): {tail}")
+        if a_rc != 0:
+            return {"ok": False, "error": f"Engine apply failed (rc={a_rc}): {apply_out[:240]}", "steps": steps}
 
     return {"ok": True, "steps": steps}
-
-
-def detect_mod_package_format(filename: str, zip_bytes: bytes) -> dict[str, str]:
-    """Auto-detect whether an uploaded .zip is a NEMESIS package or an HMG-API mod archive."""
-    pkg_id = ""
-    pkg_name = ""
-    pkg_version = ""
-    fmt = ""
-
-    try:
-        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
-            names = zf.namelist()
-            lower_map = {n.lower(): n for n in names}
-            if "nemesis.data" in lower_map:
-                fmt = "nemesis"
-                raw = zf.read(lower_map["nemesis.data"]).decode("utf-8", errors="replace")
-                for line in raw.splitlines():
-                    s = line.strip()
-                    if not s or s.startswith("#") or s.startswith("[") or "=" not in s:
-                        continue
-                    k, v = s.split("=", 1)
-                    k = k.strip().lower()
-                    v = v.strip().strip('"').strip("'")
-                    if k == "id" and not pkg_id:
-                        pkg_id = v
-                    elif k == "name" and not pkg_name:
-                        pkg_name = v
-                    elif k == "package-version" and not pkg_version:
-                        pkg_version = v
-            elif "mod.json" in lower_map:
-                fmt = "hmgapi"
-                try:
-                    meta = json.loads(zf.read(lower_map["mod.json"]).decode("utf-8", errors="replace"))
-                    if isinstance(meta, dict):
-                        pkg_id = str(meta.get("id") or "")
-                        pkg_name = str(meta.get("name") or "")
-                        pkg_version = str(meta.get("version") or "")
-                except ValueError:
-                    pass
-    except zipfile.BadZipFile:
-        pass
-
-    if not fmt:
-        fmt = "nemesis" if "nemesis" in (filename or "").lower() else "hmgapi"
-
-    return {
-        "format": fmt,
-        "id": pkg_id,
-        "name": pkg_name,
-        "version": pkg_version,
-    }
 
 
 async def install_mod_zip_over_adb(
@@ -381,92 +1150,655 @@ async def install_mod_zip_over_adb(
     port: int,
     filename: str,
     zip_bytes: bytes,
+    *,
+    force: bool = False,
+    any_car: bool = False,
+    restart_services: bool = True,
 ) -> dict[str, Any]:
-    """Push any signed HMG-API mod .zip or NEMESIS package .zip over Wireless ADB and apply live."""
-    safe_name = "".join(c for c in filename if c.isalnum() or c in "._-") or "mod-update.zip"
-    remote_zip = f"/data/local/tmp/{safe_name}"
-    meta = detect_mod_package_format(safe_name, zip_bytes)
-    pkg_format = meta["format"]
-    is_hmgapi_core = meta["id"] == "hmgapi"
-    is_self_mod = (
-        MOD_ID in safe_name
-        or safe_name == "mod-update.zip"
-        or meta["id"] in (MOD_ID, f"hmgapi.{MOD_ID}")
+    """Validate, unwrap, push (verified), and install a single HMG-API mod or NEMESIS package over Wireless ADB."""
+    batch = await install_mod_zips_batch_over_adb(
+        host,
+        port,
+        [(filename, zip_bytes)],
+        force=force,
+        any_car=any_car,
+        restart_services=restart_services,
     )
-    restart_tail = (
-        f" && (H=/system/bin/hmgapid; [ -x \"$H\" ] || H=/data/hmgapi/bin/hmgapid; [ -x \"$H\" ] || H=hmgapid; "
-        f"\"$H\" service-restart {MOD_ID} daemon 2>/dev/null || true)"
-        " && (/system/bin/am startservice --user 0 -n dev.lemoyne.homeassistant/.HaService 2>/dev/null || true)"
-        if is_self_mod
-        else ""
-    )
-
-    shell_timeout = 180.0 if is_hmgapi_core else 90.0
-    async with AsyncGen5wAdbClient(host, port, timeout=shell_timeout) as adb:
-        await adb.push_bytes(remote_zip, zip_bytes, mode=0o644)
-        if pkg_format == "nemesis":
-            env_prefix = "HMGAPI_WITH_NEMESIS=1 " if is_hmgapi_core else ""
-            inner = (
-                "N=/system/xbin/nemesis; [ -x \"$N\" ] || N=nemesis; "
-                f"OUT=$({env_prefix}\"$N\" install {remote_zip} 2>&1); rc=$?; "
-                "case \"$OUT\" in "
-                "*\"already installed\"*|*\"pass --update\"*) "
-                "echo \"$OUT\"; "
-                f"{env_prefix}\"$N\" install --update {remote_zip} 2>&1; rc=$? ;; "
-                "*) echo \"$OUT\" ;; "
-                "esac; "
-                f"rm -f {remote_zip}; "
-                f"[ $rc -eq 0 ]{restart_tail}; exit $rc"
+    results = batch.get("results") or []
+    if results:
+        item = dict(results[0])
+        if batch.get("apply_output"):
+            sep = "\n" if item.get("output") else ""
+            item["output"] = f"{item.get('output') or ''}{sep}{batch['apply_output']}"
+        if batch.get("restarted_services") and not item.get("restarted_services"):
+            item["restarted_services"] = batch["restarted_services"]
+        if batch.get("warnings"):
+            merged_w = list(dict.fromkeys(list(item.get("warnings") or []) + list(batch["warnings"])))
+            item["warnings"] = merged_w
+        if batch.get("reboot_recommended"):
+            item["reboot_recommended"] = True
+            item["reboot_reasons"] = list(
+                dict.fromkeys(list(item.get("reboot_reasons") or []) + list(batch.get("reboot_reasons") or []))
             )
-            inner_sq = inner.replace("'", "'\"'\"'")
-            cmd = (
-                "H=/system/bin/hmgapid; [ -x \"$H\" ] || H=/data/hmgapi/bin/hmgapid; "
-                f"if [ -x \"$H\" ]; then \"$H\" sh '{inner_sq}'; else {inner}; fi"
+        if not batch.get("ok") and item.get("ok"):
+            item["ok"] = False
+            item["exit_code"] = batch.get("exit_code", -1)
+            item["stage"] = batch.get("stage", "apply")
+            item["error"] = batch.get("error", "Engine apply failed")
+        return item
+    return {
+        "ok": False,
+        "exit_code": batch.get("exit_code", 1),
+        "stage": batch.get("stage", "inspect"),
+        "error": batch.get("error", "No package installed"),
+        "filename": filename,
+        "output": "",
+        "warnings": [],
+        "reboot_recommended": False,
+        "reboot_reasons": [],
+        "restarted_services": [],
+    }
+
+
+async def install_mod_zips_batch_over_adb(
+    host: str,
+    port: int,
+    items: list[tuple[str, bytes]],
+    *,
+    force: bool = False,
+    any_car: bool = False,
+    restart_services: bool = True,
+) -> dict[str, Any]:
+    """Inspect all zips upfront, then install over a single ADB session with one shared engine apply."""
+    if not items:
+        return {
+            "ok": False,
+            "stage": "inspect",
+            "error": "No .zip files provided",
+            "results": [],
+            "warnings": [],
+            "reboot_recommended": False,
+            "reboot_reasons": [],
+            "restarted_services": [],
+        }
+
+    inspected: list[dict[str, Any]] = []
+    invalid_results: list[dict[str, Any]] = []
+    for fname, raw in items:
+        info = inspect_mod_package(fname, raw)
+        if not info["valid"]:
+            invalid_results.append(
+                {
+                    "ok": False,
+                    "exit_code": 2,
+                    "stage": "inspect",
+                    "error": info["error"],
+                    "filename": fname,
+                    "package_format": info["format"],
+                    "package_id": "",
+                    "package_name": "",
+                    "package_version": "",
+                    "is_hmgapi_core": False,
+                    "warnings": [],
+                    "reboot_recommended": False,
+                    "reboot_reasons": [],
+                    "restarted_services": [],
+                    "output": "",
+                }
             )
         else:
-            cmd = (
-                "H=/system/bin/hmgapid; [ -x \"$H\" ] || H=/data/hmgapi/bin/hmgapid; [ -x \"$H\" ] || H=hmgapid; "
-                f"\"$H\" engine install {remote_zip}; rc=$?; rm -f {remote_zip}; "
-                f"[ $rc -eq 0 ] && \"$H\" engine apply && \"$H\" engine apps{restart_tail}; exit $rc"
+            inspected.append(info)
+
+    if invalid_results:
+        return {
+            "ok": False,
+            "stage": "inspect",
+            "exit_code": 2,
+            "error": "; ".join(f"{r['filename']}: {r['error']}" for r in invalid_results),
+            "results": invalid_results,
+            "warnings": [],
+            "reboot_recommended": False,
+            "reboot_reasons": [],
+            "restarted_services": [],
+        }
+
+    # Order: HMG-API core first (so the updated engine runs for mods), then HMG-API mods, then other NEMESIS pkgs.
+    core_items = [i for i in inspected if i["is_hmgapi_core"]]
+    hmg_items = [i for i in inspected if i["format"] == "hmgapi"]
+    nem_items = [i for i in inspected if i["format"] == "nemesis" and not i["is_hmgapi_core"]]
+
+    results: list[dict[str, Any]] = []
+    all_warnings: list[str] = []
+    reboot_reasons: list[str] = []
+    restarted_services: list[str] = []
+    pending_restarts: list[tuple[str, str]] = []
+    has_self_mod = False
+    apply_output = ""
+    stage_error = ""
+    stage_name = "done"
+    exit_code = 0
+
+    max_size = max(len(i["payload_bytes"]) for i in inspected)
+    conn_timeout = max(90.0, min(300.0, max_size / (64 * 1024) + 60.0))
+    if core_items:
+        conn_timeout = max(conn_timeout, 240.0)
+
+    async with AsyncGen5wAdbClient(host, port, timeout=conn_timeout) as adb:
+        # 1. HMG-API core updates first.
+        for info in core_items:
+            res = await _install_single_nemesis_on_adb(adb, info, force=force, restart_services=restart_services)
+            results.append(res)
+            all_warnings.extend(res["warnings"])
+            reboot_reasons.extend(res["reboot_reasons"])
+            restarted_services.extend(res["restarted_services"])
+            if not res["ok"]:
+                return {
+                    "ok": False,
+                    "stage": "install",
+                    "exit_code": res["exit_code"],
+                    "error": res["error"],
+                    "results": results,
+                    "apply_output": "",
+                    "warnings": list(dict.fromkeys(all_warnings)),
+                    "reboot_recommended": bool(reboot_reasons),
+                    "reboot_reasons": list(dict.fromkeys(reboot_reasons)),
+                    "restarted_services": list(dict.fromkeys(restarted_services)),
+                }
+
+        # 2. Pre-flight check for a pending/trial apply journal before installing HMG-API mods.
+        installed_any_hmg = False
+        if hmg_items and await _check_journal_pending(adb):
+            err = (
+                "An earlier HMG-API apply is unfinished or waiting in trial mode "
+                f"({_JOURNAL_PATH} exists). Run Engine Keep or Engine Recover first."
             )
-        out = (await adb.shell(cmd, timeout=shell_timeout)).strip()
+            for info in hmg_items:
+                results.append(
+                    {
+                        "ok": False,
+                        "exit_code": 1,
+                        "stage": "preflight",
+                        "error": err,
+                        "filename": info["filename"],
+                        "package_format": "hmgapi",
+                        "package_id": info["id"],
+                        "package_name": info["name"],
+                        "package_version": info["version"],
+                        "is_hmgapi_core": False,
+                        "author_uuid": info["author_uuid"],
+                        "signed": info["signed"],
+                        "unwrapped_from": info["unwrapped_from"],
+                        "warnings": list(info["warnings"]),
+                        "reboot_recommended": False,
+                        "reboot_reasons": [],
+                        "restarted_services": [],
+                        "output": err,
+                    }
+                )
+            return {
+                "ok": False,
+                "stage": "preflight",
+                "exit_code": 1,
+                "error": err,
+                "results": results,
+                "apply_output": "",
+                "warnings": list(dict.fromkeys(all_warnings)),
+                "reboot_recommended": bool(reboot_reasons),
+                "reboot_reasons": list(dict.fromkeys(reboot_reasons)),
+                "restarted_services": list(dict.fromkeys(restarted_services)),
+            }
+
+        # 3. Install each HMG-API mod zip via `engine install` (deferring apply/apps until all are staged).
+        for info in hmg_items:
+            safe_name = info["payload_filename"]
+            remote_zip = f"/data/local/tmp/{safe_name}"
+            qr = shlex.quote(remote_zip)
+            await _push_verified(adb, remote_zip, info["payload_bytes"], mode=0o644)
+
+            flags = ""
+            if force:
+                flags += " --force"
+            if any_car:
+                flags += " --any-car"
+            cmd = f'{_HMGAPID_LOCATE}; "$H" engine install {qr}{flags} 2>&1; rc=$?; rm -f {qr}; exit $rc'
+            rc, out = await _run_checked(adb, cmd, timeout=120.0)
+            w = list(info["warnings"]) + extract_mod_app_warnings(out)
+            all_warnings.extend(w)
+            ok = rc == 0
+            err = ""
+            if not ok:
+                if rc == -1:
+                    err = "ADB shell ended without returning an exit status"
+                elif out:
+                    tail = " | ".join(ln.strip() for ln in out.splitlines() if ln.strip())[-240:]
+                    err = f"engine install exited {rc}: {tail}"
+                else:
+                    err = f"engine install exited {rc}"
+                if not stage_error:
+                    stage_error = f"{info['id']}: {err}"
+                    stage_name = "install"
+                    exit_code = rc
+            else:
+                installed_any_hmg = True
+                reboot_reasons.extend(info["reboot_reasons"])
+                for svc in info["restart_services"]:
+                    pending_restarts.append((info["id"], svc))
+                if info["id"] == MOD_ID:
+                    has_self_mod = True
+
+            results.append(
+                {
+                    "ok": ok,
+                    "exit_code": rc,
+                    "stage": "done" if ok else "install",
+                    "error": err,
+                    "filename": info["filename"],
+                    "package_format": "hmgapi",
+                    "package_id": info["id"],
+                    "package_name": info["name"],
+                    "package_version": info["version"],
+                    "is_hmgapi_core": False,
+                    "author_uuid": info["author_uuid"],
+                    "signed": info["signed"],
+                    "unwrapped_from": info["unwrapped_from"],
+                    "restarted_services": [],
+                    "reboot_recommended": bool(info["reboot_reasons"]),
+                    "reboot_reasons": list(info["reboot_reasons"]),
+                    "warnings": w,
+                    "output": out,
+                }
+            )
+
+        # 4. Run ONE shared `engine apply --gear-unknown-ok` + `engine apps` for all newly installed HMG-API mods.
+        if installed_any_hmg:
+            apply_flags = " --force" if force else ""
+            apply_cmd = (
+                f"{_HMGAPID_LOCATE}; "
+                f'"$H" engine apply --gear-unknown-ok{apply_flags} 2>&1; rc=$?; '
+                '[ $rc -eq 0 ] && { "$H" engine apps 2>&1; rc=$?; }; '
+                "exit $rc"
+            )
+            a_rc, apply_output = await _run_checked(adb, apply_cmd, timeout=180.0)
+            all_warnings.extend(extract_mod_app_warnings(apply_output))
+            if "restart the head unit" in apply_output.lower():
+                reboot_reasons.append("HMG-API engine requested a restart")
+            if a_rc != 0:
+                tail = " | ".join(ln.strip() for ln in apply_output.splitlines() if ln.strip())[-240:]
+                a_err = f"engine apply/apps exited {a_rc}: {tail}" if tail else f"engine apply/apps exited {a_rc}"
+                if a_rc == 75:
+                    a_err = f"Refused: vehicle is not in Park (exit 75). {tail}"
+                stage_error = f"{stage_error}; {a_err}" if stage_error else a_err
+                stage_name = "apply"
+                exit_code = a_rc
+            elif restart_services and (pending_restarts or has_self_mod):
+                done_restarts = await _restart_mod_services(adb, pending_restarts, has_self_mod=has_self_mod)
+                restarted_services.extend(done_restarts)
+                for r in results:
+                    if r["ok"] and r["package_format"] == "hmgapi":
+                        prefix = f"{r['package_id']}/"
+                        r["restarted_services"] = [s for s in done_restarts if s.startswith(prefix)]
+
+        # 5. Remaining NEMESIS packages (standalone or custom preinstall.sh wrappers).
+        for info in nem_items:
+            res = await _install_single_nemesis_on_adb(adb, info, force=force, restart_services=restart_services)
+            results.append(res)
+            all_warnings.extend(res["warnings"])
+            reboot_reasons.extend(res["reboot_reasons"])
+            restarted_services.extend(res["restarted_services"])
+            if not res["ok"] and not stage_error:
+                stage_error = f"{info['id']}: {res['error']}"
+                stage_name = "install"
+                exit_code = res["exit_code"]
+
+    dedup_reasons = list(dict.fromkeys(reboot_reasons))
+    all_ok = all(r["ok"] for r in results) and not stage_error
+    return {
+        "ok": all_ok,
+        "exit_code": 0 if all_ok else (exit_code or 1),
+        "stage": "done" if all_ok else stage_name,
+        "error": "" if all_ok else stage_error,
+        "results": results,
+        "apply_output": apply_output,
+        "warnings": list(dict.fromkeys(all_warnings)),
+        "reboot_recommended": bool(dedup_reasons),
+        "reboot_reasons": dedup_reasons,
+        "restarted_services": list(dict.fromkeys(restarted_services)),
+    }
+
+
+def parse_services_output(raw: str) -> list[dict[str, Any]]:
+    """Parse `hmgapid services` / services.status lines (`<mod> <name> <state> <pid> <restarts>`)."""
+    out: list[dict[str, Any]] = []
+    text = (raw or "").lstrip("\ufeff").replace("\r", "")
+    for line in text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        parts = s.split()
+        if len(parts) < 3:
+            continue
+        mod_id, name, state = parts[0], parts[1], parts[2]
+        pid = int(parts[3]) if len(parts) >= 4 and parts[3].isdigit() else 0
+        restarts = int(parts[4]) if len(parts) >= 5 and parts[4].isdigit() else 0
+        out.append({"mod": mod_id, "name": name, "state": state, "pid": pid, "restarts": restarts})
+    return out
+
+
+async def get_live_mods_and_status_over_adb(host: str, port: int) -> dict[str, Any]:
+    """Fetch live HMG-API version, engine status, safe mode, journal flag, services, and state.json."""
+    async with AsyncGen5wAdbClient(host, port, timeout=30.0) as adb:
+        ver = (await adb.shell(f'{_HMGAPID_LOCATE}; "$H" version', timeout=15.0)).replace("\r", "").strip()
+        safe_txt = (await adb.shell(f'{_HMGAPID_LOCATE}; "$H" engine safe 2>&1', timeout=20.0)).replace("\r", "").strip()
+        eng_status = (
+            (await adb.shell(f'{_HMGAPID_LOCATE}; "$H" engine status 2>&1', timeout=30.0)).replace("\r", "").strip()
+        )
+        journal_pending = await _check_journal_pending(adb)
+        svc_raw = await adb.shell(f'{_HMGAPID_LOCATE}; "$H" services 2>/dev/null', timeout=15.0)
+        mods_raw = await adb.shell(f'{_HMGAPID_LOCATE}; "$H" mods 2>/dev/null', timeout=15.0)
+        state_raw = await adb.shell(f'cat "{_STATE_JSON_PATH}" 2>/dev/null', timeout=15.0)
+
+    mods_enabled: dict[str, bool] = {}
+    for line in mods_raw.replace("\r", "").splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2:
+            mods_enabled[parts[0]] = parts[1].lower() == "enabled"
+
+    installed_mods: dict[str, Any] | None = None
+    try:
+        parsed = json.loads(state_raw)
+        if isinstance(parsed, dict) and isinstance(parsed.get("mods"), dict):
+            installed_mods = parsed
+    except ValueError:
+        installed_mods = None
+
+    safe_mode = "safe mode: on" in safe_txt.lower() or "safe mode on" in eng_status.lower()
+    if installed_mods and installed_mods.get("safe") is True:
+        safe_mode = True
+
+    clean_ver = ver.removeprefix("hmgapid ").strip() if ver else ""
+    if installed_mods is not None and clean_ver and not installed_mods.get("hmgapi_version"):
+        installed_mods["hmgapi_version"] = clean_ver
+
     return {
         "ok": True,
-        "filename": safe_name,
-        "package_format": pkg_format,
-        "package_id": meta["id"],
-        "package_name": meta["name"],
-        "package_version": meta["version"],
-        "reboot_recommended": is_hmgapi_core,
+        "hmgapi_version": clean_ver,
+        "safe_mode": safe_mode,
+        "safe_status": safe_txt,
+        "journal_pending": journal_pending,
+        "engine_status": eng_status,
+        "services": parse_services_output(svc_raw),
+        "mods_enabled": mods_enabled,
+        "installed_mods": installed_mods,
+    }
+
+
+async def toggle_mod_over_adb(
+    host: str,
+    port: int,
+    mod_id: str,
+    enable: bool,
+    *,
+    apply: bool = True,
+) -> dict[str, Any]:
+    """Enable or disable a mod via hmgapid and optionally apply changes."""
+    mid = _validate_id(mod_id, "mod_id")
+    verb = "enable" if enable else "disable"
+    cmd = f'{_HMGAPID_LOCATE}; "$H" {verb} {shlex.quote(mid)} 2>&1; rc=$?'
+    if apply:
+        cmd += '; [ $rc -eq 0 ] && { "$H" engine apply --gear-unknown-ok 2>&1; rc=$?; }'
+    cmd += "; exit $rc"
+    async with AsyncGen5wAdbClient(host, port, timeout=90.0) as adb:
+        rc, out = await _run_checked(adb, cmd, timeout=90.0)
+    return {
+        "ok": rc == 0,
+        "exit_code": rc,
+        "mod_id": mid,
+        "enabled": bool(enable),
+        "reboot_recommended": "restart the head unit" in out.lower() or "next start" in out.lower(),
+        "output": out,
+        "error": "" if rc == 0 else f"hmgapid {verb} failed (rc={rc})",
+    }
+
+
+async def control_service_over_adb(
+    host: str,
+    port: int,
+    mod_id: str,
+    service: str,
+    action: str,
+) -> dict[str, Any]:
+    """Run hmgapid service-start / service-stop / service-restart for a validated mod & service."""
+    if action not in ("start", "stop", "restart"):
+        raise Gen5wAdbError(f"Unsupported service action: {action!r}")
+    mid = _validate_id(mod_id, "mod_id")
+    svc = _validate_id(service, "service")
+    cmd = f'{_HMGAPID_LOCATE}; "$H" service-{action} {shlex.quote(mid)} {shlex.quote(svc)} 2>&1'
+    async with AsyncGen5wAdbClient(host, port, timeout=30.0) as adb:
+        rc, out = await _run_checked(adb, cmd, timeout=30.0)
+    return {
+        "ok": rc == 0,
+        "exit_code": rc,
+        "mod_id": mid,
+        "service": svc,
+        "action": action,
+        "output": out,
+        "error": "" if rc == 0 else f"service-{action} {mid}/{svc} failed (rc={rc})",
+    }
+
+
+async def engine_action_over_adb(host: str, port: int, subcmd: str) -> dict[str, Any]:
+    """Run an allowlisted hmgapid engine subcommand."""
+    argv = ALLOWED_ENGINE_ACTIONS.get(str(subcmd or "").strip())
+    if not argv:
+        raise Gen5wAdbError(f"Unsupported engine action: {subcmd!r}")
+    joined = " ".join(shlex.quote(a) for a in argv)
+    cmd = f'{_HMGAPID_LOCATE}; "$H" {joined} 2>&1'
+    timeout = 150.0 if subcmd in ("apply", "recover") else 45.0
+    async with AsyncGen5wAdbClient(host, port, timeout=timeout) as adb:
+        rc, out = await _run_checked(adb, cmd, timeout=timeout)
+    return {
+        "ok": rc == 0,
+        "exit_code": rc,
+        "subcmd": subcmd,
+        "reboot_recommended": "restart the head unit" in out.lower(),
+        "output": out,
+        "error": "" if rc == 0 else f"engine {subcmd} exited {rc}",
+    }
+
+
+async def reboot_headunit_over_adb(
+    host: str,
+    port: int,
+    *,
+    gear_unknown_ok: bool = False,
+) -> dict[str, Any]:
+    """Request a park-gated reboot via hmgapid (exit 75 = not in P, exit 76 = gear unknown)."""
+    flag = " --gear-unknown-ok" if gear_unknown_ok else ""
+    cmd = f'{_HMGAPID_LOCATE}; "$H" reboot{flag} 2>&1'
+    async with AsyncGen5wAdbClient(host, port, timeout=20.0) as adb:
+        try:
+            rc, out = await _run_checked(adb, cmd, timeout=15.0)
+        except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError, Gen5wAdbError):
+            # Head unit commonly drops TCP mid-reboot right after accepting the command.
+            return {
+                "ok": True,
+                "exit_code": 0,
+                "output": "Reboot command sent (head unit closed ADB connection while restarting).",
+            }
+    if rc == 0 or "restarting" in out.lower():
+        return {"ok": True, "exit_code": 0, "output": out or "Restarting head unit."}
+    if rc == 75:
+        return {
+            "ok": False,
+            "exit_code": 75,
+            "not_in_park": True,
+            "error": out or "Refused: vehicle is not in Park (exit 75).",
+            "output": out,
+        }
+    if rc == 76:
+        return {
+            "ok": False,
+            "exit_code": 76,
+            "gear_unknown": True,
+            "error": out or "Refused: gear state is unreadable (exit 76). Confirm the car is in Park to retry.",
+            "output": out,
+        }
+    return {
+        "ok": False,
+        "exit_code": rc,
+        "error": out or f"Reboot command failed (rc={rc})",
         "output": out,
     }
 
 
 async def pull_car_report_over_adb(host: str, port: int) -> dict[str, Any]:
-    """Generate and retrieve an HMG-API Car Report over Wireless ADB."""
+    """Generate and retrieve an HMG-API Car Report (.json and optional companion .md) over Wireless ADB."""
     async with AsyncGen5wAdbClient(host, port, timeout=45.0) as adb:
         out = await adb.shell(
-            "H=/data/hmgapi/bin/hmgapid; [ -x \"$H\" ] || H=hmgapid; "
-            "\"$H\" engine report >/dev/null 2>&1 || true; "
+            f'{_HMGAPID_LOCATE}; '
+            '"$H" engine report >/dev/null 2>&1 || true; '
             "ls -1t /data/hmgapi/public/reports/car-report-*.json 2>/dev/null | head -1",
             timeout=45.0,
         )
-        latest = out.strip().splitlines()[-1].strip() if out.strip() else ""
+        latest = out.replace("\r", "").strip().splitlines()[-1].strip() if out.strip() else ""
         if not latest.startswith("/data/hmgapi/public/reports/"):
             raise Gen5wAdbError("No HMG-API car report generated on head unit")
         raw = await adb.pull_bytes(latest)
+        md_text = ""
+        md_filename = ""
+        md_path = latest[:-5] + ".md" if latest.endswith(".json") else ""
+        if md_path:
+            try:
+                has_md = (await adb.shell(f'[ -f {shlex.quote(md_path)} ] && echo YES', timeout=10.0)).strip()
+                if "YES" in has_md:
+                    md_bytes = await adb.pull_bytes(md_path)
+                    md_text = md_bytes.decode("utf-8", errors="replace")
+                    md_filename = md_path.rsplit("/", 1)[-1]
+            except Exception:
+                pass
         return {
             "ok": True,
             "filename": latest.rsplit("/", 1)[-1],
             "report": json.loads(raw.decode("utf-8", errors="replace")),
+            "markdown": md_text,
+            "md_filename": md_filename,
         }
 
 
 async def pull_live_logcat_over_adb(host: str, port: int, lines: int = 400) -> str:
     """Pull recent system logcat lines directly over Wireless ADB."""
-    capped = max(50, min(3000, int(lines)))
+    capped = max(50, min(5000, int(lines)))
     async with AsyncGen5wAdbClient(host, port, timeout=20.0) as adb:
         return await adb.shell(f"/system/bin/logcat -d -v time -t {capped}", timeout=20.0)
+
+
+async def pull_persistent_log_over_adb(
+    host: str,
+    port: int,
+    source: str,
+    lines: int = 500,
+    *,
+    mod_id: str = "",
+    service: str = "",
+) -> dict[str, Any]:
+    """Pull logcat, an HMG-API persistent keeper log, or a specific mod service log over ADB."""
+    src = str(source or "logcat").strip().lower()
+    capped = max(50, min(5000, int(lines or 500)))
+    label = src
+
+    if src == "logcat":
+        cmd = f"/system/bin/logcat -d -v threadtime -t {capped}"
+        label = "logcat"
+    elif src == "hmgapid":
+        cmd = f'{_HMGAPID_LOCATE}; "$H" log 2>&1'
+        label = "hmgapi-log"
+    elif src in ("wifi", "vehicle", "net"):
+        cmd = f'{_HMGAPID_LOCATE}; "$H" service-log hmgapi {src} 2>&1'
+        label = f"hmgapi-{src}"
+    elif src == "micom":
+        cmd = f'{_HMGAPID_LOCATE}; "$H" micom-log 2>&1'
+        label = "hmgapi-micom"
+    elif src == "services":
+        cmd = f'{_HMGAPID_LOCATE}; "$H" services 2>&1'
+        label = "services-status"
+    elif src == "mod_service":
+        mid = _validate_id(mod_id, "mod_id")
+        svc = _validate_id(service, "service")
+        cmd = f'{_HMGAPID_LOCATE}; "$H" service-log {shlex.quote(mid)} {shlex.quote(svc)} 2>&1'
+        label = f"{mid}-{svc}"
+    elif src == "hmgapid_daemon":
+        cmd = _wrap_root_sh(f"tail -n {capped} /data/hmgapi/hmgapid.log 2>/dev/null || cat /data/hmgapi/hmgapid.log 2>/dev/null")
+        label = "hmgapid-daemon"
+    elif src == "nemesis":
+        cmd = _wrap_root_sh(f"tail -n {capped} /data/nemesis/nemesis.log 2>/dev/null || cat /data/nemesis/nemesis.log 2>/dev/null")
+        label = "nemesis"
+    else:
+        raise Gen5wAdbError(f"Unsupported log source: {source!r}")
+
+    async with AsyncGen5wAdbClient(host, port, timeout=25.0) as adb:
+        text = (await adb.shell(cmd, timeout=25.0)).replace("\r", "")
+
+    if src != "services":
+        all_lines = text.splitlines()
+        if len(all_lines) > capped:
+            text = f"... [showing last {capped} of {len(all_lines)} lines] ...\n" + "\n".join(all_lines[-capped:])
+    return {"ok": True, "source": src, "label": label, "text": text, "line_count": len(text.splitlines())}
+
+
+def is_allowed_screenshot_path(remote_path: str) -> bool:
+    """Return True strictly when remote_path is a normalized .png inside an allowlisted screenshot folder."""
+    if not remote_path or "\x00" in remote_path or "\n" in remote_path or "\r" in remote_path:
+        return False
+    norm = posixpath.normpath(remote_path)
+    if norm != remote_path or not norm.lower().endswith(".png"):
+        return False
+    base = posixpath.basename(norm)
+    if base.startswith("."):
+        return False
+    for root in SCREENSHOT_ROOTS:
+        if norm.startswith(root + "/") and "/" not in norm[len(root) + 1 :]:
+            return True
+    return False
+
+
+async def list_screenshots_over_adb(host: str, port: int) -> list[dict[str, Any]]:
+    """List Synesthesia & FitcamX PNG screenshots currently present on the head unit (RAM tmpfs or USB)."""
+    roots_q = " ".join(shlex.quote(r) for r in SCREENSHOT_ROOTS)
+    inner = (
+        f"for d in {roots_q}; do "
+        '[ -d "$d" ] || continue; '
+        'for f in "$d"/*.png "$d"/*.PNG; do '
+        '[ -f "$f" ] || continue; '
+        'SZ=$(stat -c %s "$f" 2>/dev/null || wc -c < "$f" 2>/dev/null | tr -d " \\t\\r\\n"); '
+        'printf "%s\\t%s\\n" "${SZ:-0}" "$f"; '
+        "done; done"
+    )
+    async with AsyncGen5wAdbClient(host, port, timeout=20.0) as adb:
+        raw = await adb.shell(_wrap_root_sh(inner), timeout=20.0)
+    shots: list[dict[str, Any]] = []
+    for line in raw.replace("\r", "").splitlines():
+        if "\t" not in line:
+            continue
+        sz_str, path = line.split("\t", 1)
+        path = path.strip()
+        if not is_allowed_screenshot_path(path):
+            continue
+        size = int(sz_str.strip()) if sz_str.strip().isdigit() else 0
+        folder = posixpath.basename(posixpath.dirname(path))
+        shots.append({"path": path, "filename": posixpath.basename(path), "folder": folder, "size_bytes": size})
+    shots.sort(key=lambda s: s["filename"], reverse=True)
+    return shots
+
+
+async def pull_screenshot_over_adb(host: str, port: int, remote_path: str) -> bytes:
+    """Pull a single allowlisted screenshot PNG over Wireless ADB."""
+    if not is_allowed_screenshot_path(remote_path):
+        raise Gen5wAdbError("Screenshot path is not in an allowlisted directory")
+    async with AsyncGen5wAdbClient(host, port, timeout=45.0) as adb:
+        data = await adb.pull_bytes(remote_path)
+    if not data:
+        raise Gen5wAdbError(f"Screenshot {remote_path} is empty")
+    return data
 
 
 async def pull_diagnostic_logs_over_adb(
@@ -477,22 +1809,22 @@ async def pull_diagnostic_logs_over_adb(
 ) -> dict[str, bytes]:
     """Pull live HMG-API, mod, NEMESIS, and logcat diagnostic files sequentially over one ADB connection."""
     commands: list[tuple[str, str]] = [
-        ("hmgapi_wifi.log", "nemesis root -c 'cat /data/hmgapi/logs/hmgapi/wifi.log 2>/dev/null'"),
-        ("hmgapi_vehicle.log", "nemesis root -c 'cat /data/hmgapi/logs/hmgapi/vehicle.log 2>/dev/null'"),
-        ("hmgapi_log.log", "nemesis root -c 'cat /data/hmgapi/logs/hmgapi/log.log 2>/dev/null'"),
-        ("eq_engine_boot.log", "nemesis root -c 'cat /data/hmgapi/logs/eq-engine/boot.log 2>/dev/null'"),
-        ("comfort_welcome.log", "nemesis root -c 'cat /data/hmgapi/logs/hmgapi-comfort/welcome.log 2>/dev/null'"),
-        ("services.status", "nemesis root -c 'cat /data/hmgapi/state/services.status 2>/dev/null'"),
-        ("keepawake.json", "nemesis root -c 'cat /data/hmgapi/public/keepawake.json 2>/dev/null'"),
-        ("openlink-keepawake.json", "nemesis root -c 'cat /data/hmgapi/public/openlink-keepawake.json 2>/dev/null'"),
+        ("hmgapi_wifi.log", _wrap_root_sh("cat /data/hmgapi/logs/hmgapi/wifi.log 2>/dev/null")),
+        ("hmgapi_vehicle.log", _wrap_root_sh("cat /data/hmgapi/logs/hmgapi/vehicle.log 2>/dev/null")),
+        ("hmgapi_log.log", _wrap_root_sh("cat /data/hmgapi/logs/hmgapi/log.log 2>/dev/null")),
+        ("eq_engine_boot.log", _wrap_root_sh("cat /data/hmgapi/logs/eq-engine/boot.log 2>/dev/null")),
+        ("comfort_welcome.log", _wrap_root_sh("cat /data/hmgapi/logs/hmgapi-comfort/welcome.log 2>/dev/null")),
+        ("services.status", _wrap_root_sh("cat /data/hmgapi/state/services.status 2>/dev/null")),
+        ("keepawake.json", _wrap_root_sh("cat /data/hmgapi/public/keepawake.json 2>/dev/null")),
+        ("openlink-keepawake.json", _wrap_root_sh("cat /data/hmgapi/public/openlink-keepawake.json 2>/dev/null")),
         (
             "live_events.ndjson",
-            f"nemesis root -c 'cat /data/hmgapi/mods-data/{MOD_ID}/telemetry/telemetry-live/events.ndjson 2>/dev/null'",
+            _wrap_root_sh(f"cat /data/hmgapi/mods-data/{MOD_ID}/telemetry/telemetry-live/events.ndjson 2>/dev/null"),
         ),
-        ("manager_update.log", "nemesis root -c 'cat /data/nemesis/logs/manager/update.log 2>/dev/null'"),
-        ("manager_network.log", "nemesis root -c 'cat /data/nemesis/logs/manager/network.log 2>/dev/null'"),
-        ("nemesis.log", "nemesis root -c 'cat /data/nemesis/nemesis.log 2>/dev/null'"),
-        ("nemesis_info.txt", "nemesis version; nemesis pkg-list"),
+        ("manager_update.log", _wrap_root_sh("cat /data/nemesis/logs/manager/update.log 2>/dev/null")),
+        ("manager_network.log", _wrap_root_sh("cat /data/nemesis/logs/manager/network.log 2>/dev/null")),
+        ("nemesis.log", _wrap_root_sh("cat /data/nemesis/nemesis.log 2>/dev/null")),
+        ("nemesis_info.txt", "[ -x /system/xbin/nemesis ] && (nemesis version; nemesis pkg-list) || true"),
         ("ps.txt", "ps"),
         ("logcat_main.txt", "/system/bin/logcat -d -v threadtime -t 3000"),
     ]
@@ -512,40 +1844,120 @@ async def pull_diagnostic_logs_over_adb(
     return out
 
 
-def fetch_latest_github_release_sync(repo: str = GITHUB_REPO) -> dict[str, Any] | None:
+def _pick_preferred_release_asset(assets: list[dict[str, Any]], repo: str) -> dict[str, str]:
+    """Select the most direct installable .zip asset from a GitHub Release."""
+    repo_slug = repo.split("/", 1)[-1].lower()
+    zips = [a for a in assets if str(a.get("name") or "").lower().endswith(".zip")]
+    for predicate in (
+        lambda n: n.endswith(".hmgapi.zip"),
+        lambda n: n.endswith("-nemesis-package.zip"),
+        lambda n: n.startswith(f"{repo_slug}-v") and "usb" not in n and "nemesis" not in n and "sdk" not in n,
+        lambda n: "usb" not in n and "sdk" not in n and "store" not in n,
+    ):
+        for asset in zips:
+            name = str(asset.get("name") or "")
+            if predicate(name.lower()):
+                return {"name": name, "url": str(asset.get("browser_download_url") or "")}
+    return {"name": "", "url": ""}
+
+
+def _format_release_record(data: dict[str, Any], repo: str) -> dict[str, Any]:
+    tag = str(data.get("tag_name") or "").lstrip("v")
+    raw_assets = [a for a in (data.get("assets") or []) if isinstance(a, dict)]
+    picked = _pick_preferred_release_asset(raw_assets, repo)
+    zip_assets = [
+        {
+            "name": str(a.get("name") or ""),
+            "url": str(a.get("browser_download_url") or ""),
+            "size": int(a.get("size") or 0),
+        }
+        for a in raw_assets
+        if str(a.get("name") or "").lower().endswith(".zip")
+    ]
+    return {
+        "version": tag,
+        "tag_name": str(data.get("tag_name") or ""),
+        "name": str(data.get("name") or data.get("tag_name") or ""),
+        "prerelease": bool(data.get("prerelease", False)),
+        "published_at": str(data.get("published_at") or ""),
+        "html_url": str(data.get("html_url") or ""),
+        "asset_name": picked["name"],
+        "asset_url": picked["url"],
+        "assets": zip_assets,
+        "body": str(data.get("body") or ""),
+    }
+
+
+def fetch_github_releases_sync(
+    repo: str = GITHUB_REPO,
+    *,
+    include_prereleases: bool = False,
+    limit: int = 10,
+    token: str = "",
+) -> list[dict[str, Any]]:
+    """Fetch recent GitHub Releases (optionally including pre-releases, excluding drafts) in an executor."""
+    clean_repo = str(repo or GITHUB_REPO).strip()
+    if not _VALID_REPO_RE.match(clean_repo):
+        raise ValueError(f"Invalid GitHub repository: {repo!r}")
+    per_page = max(1, min(25, int(limit)))
+    url = f"https://api.github.com/repos/{clean_repo}/releases?per_page={per_page}"
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": USER_AGENT}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=12) as resp:
+        items = json.loads(resp.read().decode("utf-8"))
+    if not isinstance(items, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for data in items:
+        if not isinstance(data, dict) or data.get("draft"):
+            continue
+        if not include_prereleases and data.get("prerelease"):
+            continue
+        out.append(_format_release_record(data, clean_repo))
+    return out
+
+
+def fetch_latest_github_release_sync(
+    repo: str = GITHUB_REPO,
+    *,
+    include_prereleases: bool = False,
+    token: str = "",
+) -> dict[str, Any] | None:
     """Fetch latest GitHub Release metadata & signed .hmgapi.zip asset URL (runs in executor)."""
-    url = f"https://api.github.com/repos/{repo}/releases/latest"
-    req = urllib.request.Request(
-        url,
-        headers={"Accept": "application/vnd.github+json", "User-Agent": "gen5w-homeassistant/0.1.0"},
-    )
+    clean_repo = str(repo or GITHUB_REPO).strip()
+    if not _VALID_REPO_RE.match(clean_repo):
+        return None
     try:
+        if include_prereleases:
+            releases = fetch_github_releases_sync(clean_repo, include_prereleases=True, limit=10, token=token)
+            return releases[0] if releases else None
+        url = f"https://api.github.com/repos/{clean_repo}/releases/latest"
+        headers = {"Accept": "application/vnd.github+json", "User-Agent": USER_AGENT}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=10) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        tag = str(data.get("tag_name") or "").lstrip("v")
-        asset_url = ""
-        for asset in data.get("assets") or []:
-            name = str(asset.get("name") or "")
-            if name.endswith(".hmgapi.zip") or (
-                name.startswith(f"{MOD_ID}-v")
-                and name.endswith(".zip")
-                and "usb" not in name
-                and "nemesis" not in name
-            ):
-                asset_url = str(asset.get("browser_download_url") or "")
-                break
-        return {
-            "version": tag,
-            "html_url": str(data.get("html_url") or ""),
-            "asset_url": asset_url,
-            "body": str(data.get("body") or ""),
-        }
+        return _format_release_record(data, clean_repo) if isinstance(data, dict) else None
     except Exception:
         return None
 
 
-def download_url_bytes_sync(url: str) -> bytes:
-    """Download a signed mod .zip asset in a background executor thread."""
-    req = urllib.request.Request(url, headers={"User-Agent": "gen5w-homeassistant/0.1.0"})
-    with urllib.request.urlopen(req, timeout=25) as resp:
-        return resp.read()
+def download_url_bytes_sync(url: str, *, max_bytes: int = MAX_MOD_UPLOAD_BYTES, timeout: float = 60.0) -> bytes:
+    """Download a signed mod .zip asset in a background executor thread with a strict size cap."""
+    parsed = urllib.parse.urlparse(str(url or "").strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("Download URL must start with http:// or https://")
+    req = urllib.request.Request(parsed.geturl(), headers={"User-Agent": USER_AGENT})
+    buf = bytearray()
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) > max_bytes:
+                raise ValueError(f"Download exceeds maximum allowed size ({max_bytes // (1024 * 1024)} MiB)")
+    return bytes(buf)

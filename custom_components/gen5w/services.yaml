@@ -89,6 +89,79 @@ adb_bootstrap:
       default: true
       selector:
         boolean:
+    include_prereleases:
+      name: Include Pre-Releases
+      required: false
+      selector:
+        boolean:
+    allow_downgrade:
+      name: Allow Downgrade
+      required: false
+      default: false
+      selector:
+        boolean:
+
+adb_install_zip:
+  name: Install or Stage Mod / NEMESIS .zip over ADB
+  description: Inspect, push (with size & MD5 verification), and install a signed HMG-API mod .zip, NEMESIS package, or USB single-package wrapper over Home Wi-Fi ADB (:5555). Optionally stages the file for the next wake if the car is asleep.
+  fields:
+    vehicle_id:
+      name: Vehicle ID
+      required: false
+      selector:
+        text:
+    path:
+      name: Local File Path (on Home Assistant host)
+      description: Path to a .zip file on disk (e.g. /config/gen5w_data/staging/synesthesia-v0.9.2.hmgapi.zip). Mutually exclusive with url.
+      required: false
+      selector:
+        text:
+    url:
+      name: Download URL
+      description: HTTP/HTTPS URL to a signed .zip package (e.g. a GitHub Release asset). Mutually exclusive with path.
+      required: false
+      selector:
+        text:
+    filename:
+      name: Filename Override
+      required: false
+      selector:
+        text:
+    car_ip:
+      name: Car Home Wi-Fi IP Override
+      required: false
+      selector:
+        text:
+    force:
+      name: Force (allow same-version rebuild or downgrade)
+      required: false
+      default: false
+      selector:
+        boolean:
+    any_car:
+      name: Any Car (--any-car)
+      required: false
+      default: false
+      selector:
+        boolean:
+    restart_services:
+      name: Restart Updated Mod Services
+      required: false
+      default: true
+      selector:
+        boolean:
+    queue_if_asleep:
+      name: Stage for Next Wake if Asleep
+      required: false
+      default: false
+      selector:
+        boolean:
+    stage_only:
+      name: Stage Only (do not push now)
+      required: false
+      default: false
+      selector:
+        boolean:
 
 adb_command:
   name: Developer Wireless ADB Shell Command
@@ -102,6 +175,6 @@ adb_command:
     command:
       name: Shell Command
       required: true
-      example: "/data/hmgapi/bin/hmgapid mods"
+      example: "/system/bin/hmgapid mods"
       selector:
         text:

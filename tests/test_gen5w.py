@@ -302,10 +302,18 @@ class Gen5wIntegrationTest(unittest.TestCase):
                                 shell_commands.append(sh_cmd)
                                 if "car-report-" in sh_cmd:
                                     out = b"/data/hmgapi/public/reports/car-report-test.json\n"
+                                elif "SIZE=$SZ MD5=$MD" in sh_cmd:
+                                    import hashlib as _hl
+                                    last_data = next(reversed(pushed_files.values()), b"")
+                                    out = f"SIZE={len(last_data)} MD5={_hl.md5(last_data).hexdigest()}\n".encode("utf-8")
+                                elif ".md" in sh_cmd and "echo YES" in sh_cmd:
+                                    out = b"\n"
                                 elif "version" in sh_cmd:
-                                    out = b"hmgapid 2.0.0-alpha.6\n"
+                                    out = b"hmgapid 2.0.0-alpha.8\n"
                                 else:
                                     out = b"OK\n"
+                                if "__GEN5W_RC__=" in sh_cmd:
+                                    out += b"__GEN5W_RC__=0\n"
                                 writer.write(
                                     adb_manager._pack_adb_packet(adb_manager.CMD_WRTE, remote_id, local_id, out)
                                 )
@@ -748,11 +756,13 @@ class TestPackageAutoDetection(unittest.TestCase):
         self.assertEqual(mod_meta["id"], "hmgapi-homeassistant")
         self.assertEqual(mod_meta["version"], "0.1.13")
 
-        # Fallback when zip bytes aren't a valid zip archive
+        # Corrupt / non-zip bytes must be rejected before touching ADB
         fb_nem = adb_manager.detect_mod_package_format("foo-nemesis-package.zip", b"not-a-zip")
-        self.assertEqual(fb_nem["format"], "nemesis")
+        self.assertFalse(fb_nem["valid"])
+        self.assertEqual(fb_nem["format"], "invalid")
         fb_mod = adb_manager.detect_mod_package_format("foo.hmgapi.zip", b"not-a-zip")
-        self.assertEqual(fb_mod["format"], "hmgapi")
+        self.assertFalse(fb_mod["valid"])
+        self.assertEqual(fb_mod["format"], "invalid")
 
     def test_install_mod_zip_routes_nemesis_vs_hmgapi(self) -> None:
         import zipfile
@@ -765,11 +775,13 @@ class TestPackageAutoDetection(unittest.TestCase):
 
         mod_buf = io.BytesIO()
         with zipfile.ZipFile(mod_buf, "w") as zf:
-            zf.writestr("mod.json", json.dumps({"id": "eq-engine", "version": "0.8.5"}))
+            zf.writestr("mod.json", json.dumps({"id": "eq-engine", "version": "0.8.6"}))
 
         core_buf = io.BytesIO()
         with zipfile.ZipFile(core_buf, "w") as zf:
             zf.writestr("NEMESIS.data", "[nemesis]\nid=hmgapi\npackage-version=1.97.8\n")
+            zf.writestr("payload/VERSION", "2.0.0-alpha.8\n")
+            zf.writestr("payload/BUILD", "3138d6b4 2026-12-17\n")
 
         ran_cmds: list[str] = []
 
@@ -788,7 +800,11 @@ class TestPackageAutoDetection(unittest.TestCase):
 
             async def shell(self, cmd: str, timeout: float = 90.0) -> str:
                 ran_cmds.append(cmd)
-                return "ok installed"
+                if "journal.json" in cmd:
+                    return "OK\n"
+                if "__GEN5W_RC__=" in cmd:
+                    return "ok installed\n__GEN5W_RC__=0\n"
+                return "ok installed\n"
 
         with mock.patch.object(adb_manager, "AsyncGen5wAdbClient", FakeAdb):
             res_nem = asyncio.run(
@@ -801,23 +817,30 @@ class TestPackageAutoDetection(unittest.TestCase):
                 adb_manager.install_mod_zip_over_adb("192.168.1.44", 5555, "hmgapi-2.0.0-alpha.8-nemesis.zip", core_buf.getvalue())
             )
 
+        self.assertTrue(res_nem["ok"])
         self.assertEqual(res_nem["package_format"], "nemesis")
         self.assertEqual(res_nem["package_id"], "hmgapi.light-vibes")
         self.assertFalse(res_nem["reboot_recommended"])
-        self.assertIn("hmgapid", ran_cmds[0])
-        self.assertIn("nemesis", ran_cmds[0])
-        self.assertIn("--update", ran_cmds[0])
-        self.assertNotIn("HMGAPI_WITH_NEMESIS=1", ran_cmds[0])
+        nem_cmd = next(c for c in ran_cmds if "nemesis" in c and "HMGAPI_WITH_NEMESIS" not in c)
+        self.assertIn("hmgapid", nem_cmd)
+        self.assertIn("--update --force --accept-risk", nem_cmd)
+        self.assertIn("nemesis-d root -c", nem_cmd)
 
+        self.assertTrue(res_mod["ok"])
         self.assertEqual(res_mod["package_format"], "hmgapi")
         self.assertEqual(res_mod["package_id"], "eq-engine")
-        self.assertIn("engine install", ran_cmds[1])
+        self.assertTrue(any("journal.json" in c for c in ran_cmds))
+        self.assertTrue(any("engine install" in c for c in ran_cmds))
+        self.assertTrue(any("engine apply --gear-unknown-ok" in c for c in ran_cmds))
 
+        self.assertTrue(res_core["ok"])
         self.assertEqual(res_core["package_format"], "nemesis")
         self.assertEqual(res_core["package_id"], "hmgapi")
+        self.assertEqual(res_core["package_version"], "2.0.0-alpha.8 (3138d6b4)")
         self.assertTrue(res_core["reboot_recommended"])
-        self.assertIn("HMGAPI_WITH_NEMESIS=1", ran_cmds[2])
-        self.assertIn('"$H" sh', ran_cmds[2])
+        core_cmd = next(c for c in ran_cmds if "HMGAPI_WITH_NEMESIS=1" in c)
+        self.assertIn("HMGAPI_SOURCE=adb", core_cmd)
+        self.assertIn('"$H" sh', core_cmd)
 
 
 class TestEvAnalyticsAndDataCleanup(unittest.TestCase):
@@ -1067,6 +1090,437 @@ class TestEvAnalyticsAndDataCleanup(unittest.TestCase):
         self.assertIn("_bindChartHover", panel_js)
         self.assertIn("btn-soc-zoom", panel_js)
         self.assertIn("data-cancel-qid", panel_js)
+
+
+class TestAdbModManagerTier1And2(unittest.TestCase):
+    @staticmethod
+    def _make_zip(entries: dict[str, bytes | str]) -> bytes:
+        import zipfile
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            for name, content in entries.items():
+                zf.writestr(name, content.encode("utf-8") if isinstance(content, str) else content)
+        return buf.getvalue()
+
+    def test_shell_rc_sentinel_and_mod_app_warnings(self) -> None:
+        self.assertEqual(adb_manager.parse_shell_rc("hello\r\n__GEN5W_RC__=0\r\n"), (0, "hello"))
+        self.assertEqual(adb_manager.parse_shell_rc("refused: not in P\n__GEN5W_RC__=75\n"), (75, "refused: not in P"))
+        self.assertEqual(adb_manager.parse_shell_rc("inline__GEN5W_RC__=2"), (2, "inline"))
+        self.assertEqual(adb_manager.parse_shell_rc("truncated output"), (None, "truncated output"))
+
+        out = "apps: ok\napps: WARNING: dev.foo didn't install: INSTALL_FAILED_VERSION_DOWNGRADE\ndone\n"
+        warns = adb_manager.extract_mod_app_warnings(out)
+        self.assertEqual(len(warns), 1)
+        self.assertIn("INSTALL_FAILED_VERSION_DOWNGRADE", warns[0])
+
+    def test_version_comparison_and_prereleases(self) -> None:
+        self.assertTrue(adb_manager.version_is_newer("0.1.14", "0.1.13"))
+        self.assertFalse(adb_manager.version_is_newer("0.1.12", "0.1.14"))
+        self.assertFalse(adb_manager.version_is_newer("0.1.14", "0.1.14"))
+        self.assertTrue(adb_manager.version_is_newer("2.0.0", "2.0.0-alpha.8"))
+        self.assertTrue(adb_manager.version_is_newer("2.0.0-beta.1", "2.0.0-alpha.8 (3138d6b4)"))
+        self.assertEqual(adb_manager.compare_versions("v2.0.0-alpha.8 (abc)", "2.0.0-alpha.8"), 0)
+
+    def test_inspect_unwrap_and_reject_matrix(self) -> None:
+        inner_mod = self._make_zip(
+            {
+                "mod.json": json.dumps(
+                    {
+                        "id": "synesthesia",
+                        "name": "Synesthesia",
+                        "version": "0.9.2",
+                        "services": [
+                            {"name": "lights", "start": "boot", "restart": True},
+                            {"name": "cleanup", "start": "boot", "restart": False},
+                            {"name": "screenshot", "start": "manual", "restart": False},
+                        ],
+                    }
+                ),
+                "META-HMGAPI/manifest.json": json.dumps({"uuid": "5aa22839-7070-8177-9660-14941b7463c5"}),
+                "META-HMGAPI/signature": b"sig",
+            }
+        )
+        # Single-package HMGAPI USB wrapper preserves outer filename and only lists restart=true services
+        hmg_usb = self._make_zip({"HMGAPI/updates/synesthesia-v0.9.2.zip": inner_mod})
+        m_usb = adb_manager.inspect_mod_package("synesthesia-v0.9.2-hmgapi-usb.zip", hmg_usb)
+        self.assertTrue(m_usb["valid"])
+        self.assertEqual(m_usb["format"], "hmgapi")
+        self.assertEqual(m_usb["filename"], "synesthesia-v0.9.2-hmgapi-usb.zip")
+        self.assertEqual(m_usb["unwrapped_from"], ["hmgapi-usb"])
+        self.assertEqual(m_usb["restart_services"], ["lights"])
+        self.assertTrue(m_usb["signed"])
+        self.assertFalse(m_usb["reboot_recommended"])
+
+        # Double-wrapped NEMESIS USB -> stock NEMESIS wrapper -> unwraps straight to hmgapi
+        stock_pre = "\n".join(adb_manager._STOCK_PREINSTALL_LINES) + "\n"
+        nem_pkg = self._make_zip(
+            {
+                "NEMESIS.data": "[nemesis]\nid=hmgapi.synesthesia\npackage-version=0.9.2\n",
+                "mod/id": "synesthesia\n",
+                "mod/package.zip": inner_mod,
+                "scripts/preinstall.sh": stock_pre,
+            }
+        )
+        nem_usb = self._make_zip(
+            {
+                "NEMESIS.data": "[nemesis]\ntype=install\npath=packages/hmgapi.synesthesia.zip\n",
+                "packages/hmgapi.synesthesia.zip": nem_pkg,
+            }
+        )
+        m_dbl = adb_manager.detect_mod_package_format("syn-nemesis-usb.zip", nem_usb)
+        self.assertTrue(m_dbl["valid"])
+        self.assertEqual(m_dbl["format"], "hmgapi")
+        self.assertEqual(m_dbl["unwrapped_from"], ["nemesis-usb", "nemesis-wrapper"])
+
+        # Custom preinstall.sh (e.g. Synesthesia vault/key migration) must NOT be unwrapped past NEMESIS
+        custom_pkg = self._make_zip(
+            {
+                "NEMESIS.data": "[nemesis]\nid=hmgapi.synesthesia\npackage-version=0.9.2\n",
+                "mod/id": "synesthesia\n",
+                "mod/package.zip": inner_mod,
+                "scripts/preinstall.sh": stock_pre + "echo migrating\n",
+            }
+        )
+        m_custom = adb_manager.detect_mod_package_format("syn-custom.zip", custom_pkg)
+        self.assertTrue(m_custom["valid"])
+        self.assertEqual(m_custom["format"], "nemesis")
+        self.assertTrue(m_custom["has_custom_preinstall"])
+        self.assertEqual(m_custom["restart_services"], ["lights"])
+
+        # HMG-API core USB folder archive ALSO containing HMGAPI/updates/aa-dpi.zip must be rejected as core folder
+        core_usb = self._make_zip(
+            {
+                "HMGAPI/install/payload/VERSION": "2.0.0-alpha.8\n",
+                "HMGAPI/install/payload/install.sh": "#!/bin/sh\n",
+                "HMGAPI/updates/aa-dpi-0.3.0.zip": inner_mod,
+            }
+        )
+        m_core_usb = adb_manager.detect_mod_package_format("hmgapi-2.0.0-alpha.8-usb.zip", core_usb)
+        self.assertFalse(m_core_usb["valid"])
+        self.assertEqual(m_core_usb["format"], "hmgapi-core-folder")
+
+        # NEMESIS list, execute, and SDK zips rejected before ADB
+        nem_list = self._make_zip({"NEMESIS.data": "[nemesis]\ntype=list\n[package.0]\npath=packages/hmgapi.zip\n"})
+        self.assertEqual(adb_manager.detect_mod_package_format("store.zip", nem_list)["format"], "nemesis-list")
+        nem_exec = self._make_zip({"NEMESIS.data": "[nemesis]\ntype=execute\n"})
+        self.assertEqual(adb_manager.detect_mod_package_format("suite.zip", nem_exec)["format"], "nemesis-execute")
+        sdk_zip = self._make_zip({"bin/mkmodpkg.sh": "#!/bin/sh\n"})
+        self.assertFalse(adb_manager.detect_mod_package_format("sdk.zip", sdk_zip)["valid"])
+
+        # eq-engine/boot & hooks trigger reboot_recommended
+        eq_zip = self._make_zip(
+            {
+                "mod.json": json.dumps(
+                    {
+                        "id": "eq-engine",
+                        "version": "0.8.6",
+                        "services": [{"name": "boot", "start": "boot", "restart": True}],
+                    }
+                )
+            }
+        )
+        m_eq = adb_manager.detect_mod_package_format("eq.hmgapi.zip", eq_zip)
+        self.assertEqual(m_eq["restart_services"], [])
+        self.assertTrue(m_eq["reboot_recommended"])
+
+        hook_zip = self._make_zip({"mod.json": json.dumps({"id": "aa-dpi", "version": "0.3.0", "hooks": [{"x": 1}]})})
+        self.assertTrue(adb_manager.detect_mod_package_format("aa.hmgapi.zip", hook_zip)["reboot_recommended"])
+
+        # Annotation against installed_mods
+        ann = adb_manager.annotate_package_with_installed(
+            m_eq, {"mods": {"eq-engine": {"version": "0.8.5", "enabled": True}}}
+        )
+        self.assertEqual(ann["version_relation"], "upgrade")
+        self.assertEqual(ann["installed_version"], "0.8.5")
+
+    def test_batch_install_single_apply_failures_and_journal_block(self) -> None:
+        from unittest import mock
+
+        mod_a = self._make_zip(
+            {
+                "mod.json": json.dumps(
+                    {
+                        "id": "synesthesia",
+                        "version": "0.9.2",
+                        "services": [{"name": "lights", "start": "boot", "restart": True}],
+                    }
+                )
+            }
+        )
+        mod_b = self._make_zip(
+            {
+                "mod.json": json.dumps(
+                    {
+                        "id": "hmgapi-homeassistant",
+                        "version": "0.1.15",
+                        "services": [{"name": "daemon", "start": "boot", "restart": True}],
+                    }
+                )
+            }
+        )
+
+        # 1. Batch success: 1 shared engine apply, --force/--any-car after zip, both services restarted
+        cmds: list[str] = []
+
+        class OkAdb:
+            def __init__(self, *a, **kw): pass
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): return None
+            async def push_bytes(self, *a, **kw): return None
+            async def shell(self, cmd: str, timeout: float = 90.0) -> str:
+                cmds.append(cmd)
+                if "journal.json" in cmd:
+                    return "OK\n"
+                if "engine apply" in cmd:
+                    return "applied\napps: WARNING: dev.x didn't install: INSTALL_FAILED_VERSION_DOWNGRADE\n__GEN5W_RC__=0\n"
+                return "ok\n__GEN5W_RC__=0\n"
+
+        with mock.patch.object(adb_manager, "AsyncGen5wAdbClient", OkAdb):
+            res = asyncio.run(
+                adb_manager.install_mod_zips_batch_over_adb(
+                    "192.168.1.44", 5555, [("syn.hmgapi.zip", mod_a), ("mod-update.zip", mod_b)],
+                    force=True, any_car=True,
+                )
+            )
+        self.assertTrue(res["ok"])
+        apply_cmds = [c for c in cmds if "engine apply" in c]
+        self.assertEqual(len(apply_cmds), 1)
+        self.assertIn("--gear-unknown-ok", apply_cmds[0])
+        self.assertIn("--force", apply_cmds[0])
+        inst_cmds = [c for c in cmds if "engine install" in c]
+        self.assertEqual(len(inst_cmds), 2)
+        self.assertTrue(all("--force --any-car" in c for c in inst_cmds))
+        self.assertEqual(set(res["restarted_services"]), {"synesthesia/lights", "hmgapi-homeassistant/daemon"})
+        self.assertTrue(any("INSTALL_FAILED_VERSION_DOWNGRADE" in w for w in res["warnings"]))
+        self.assertTrue(any("META-HMGAPI signature" in w for w in res["warnings"]))
+
+        # 2. Failed apply must return ok=False (not silent false-success)
+        class FailApplyAdb(OkAdb):
+            async def shell(self, cmd: str, timeout: float = 90.0) -> str:
+                if "journal.json" in cmd:
+                    return "OK\n"
+                if "engine apply" in cmd:
+                    return "refused: not in P\n__GEN5W_RC__=75\n"
+                return "ok\n__GEN5W_RC__=0\n"
+
+        with mock.patch.object(adb_manager, "AsyncGen5wAdbClient", FailApplyAdb):
+            bad = asyncio.run(adb_manager.install_mod_zip_over_adb("192.168.1.44", 5555, "syn.hmgapi.zip", mod_a))
+        self.assertFalse(bad["ok"])
+        self.assertEqual(bad["exit_code"], 75)
+        self.assertIn("Park", bad["error"])
+
+        # 3. Missing sentinel must return ok=False
+        class NoSentinelAdb(OkAdb):
+            async def shell(self, cmd: str, timeout: float = 90.0) -> str:
+                return "OK\n" if "journal.json" in cmd else "partial output without sentinel"
+
+        with mock.patch.object(adb_manager, "AsyncGen5wAdbClient", NoSentinelAdb):
+            nosent = asyncio.run(adb_manager.install_mod_zip_over_adb("192.168.1.44", 5555, "syn.hmgapi.zip", mod_a))
+        self.assertFalse(nosent["ok"])
+        self.assertEqual(nosent["exit_code"], -1)
+
+        # 4. Pending journal.json blocks install before push
+        pushed: list[str] = []
+
+        class JournalAdb(OkAdb):
+            async def push_bytes(self, rp: str, *a, **kw):
+                pushed.append(rp)
+            async def shell(self, cmd: str, timeout: float = 90.0) -> str:
+                return "PENDING\n" if "journal.json" in cmd else "ok\n__GEN5W_RC__=0\n"
+
+        with mock.patch.object(adb_manager, "AsyncGen5wAdbClient", JournalAdb):
+            jres = asyncio.run(adb_manager.install_mod_zip_over_adb("192.168.1.44", 5555, "syn.hmgapi.zip", mod_a))
+        self.assertFalse(jres["ok"])
+        self.assertEqual(jres["stage"], "preflight")
+        self.assertEqual(pushed, [])
+
+    def test_push_and_verify_mismatch_and_reboot_and_screenshots_and_services(self) -> None:
+        from unittest import mock
+
+        client = adb_manager.AsyncGen5wAdbClient("127.0.0.1", 5555)
+        removed: list[str] = []
+
+        async def _fake_push(*a, **kw): return None
+
+        async def _bad_md5_shell(cmd: str, timeout: float = 30.0) -> str:
+            if cmd.startswith("rm -f"):
+                removed.append(cmd)
+                return ""
+            return "SIZE=4 MD5=00000000000000000000000000000000\n"
+
+        with mock.patch.object(client, "push_bytes", _fake_push), mock.patch.object(client, "shell", _bad_md5_shell):
+            with self.assertRaises(adb_manager.Gen5wAdbError):
+                asyncio.run(client.push_and_verify("/data/local/tmp/x.zip", b"abcd"))
+        self.assertTrue(removed)
+
+        # Reboot exit 75 / 76 / mid-reboot disconnect
+        for mode, expect_ok, expect_key in (("75", False, "not_in_park"), ("76", False, "gear_unknown"), ("drop", True, None)):
+            class RebAdb:
+                def __init__(self, *a, **kw): pass
+                async def __aenter__(self): return self
+                async def __aexit__(self, *a): return None
+                async def shell_checked(self, cmd: str, timeout: float = 15.0):
+                    if mode == "drop":
+                        raise ConnectionResetError("peer reset")
+                    return int(mode), "refused"
+
+            with mock.patch.object(adb_manager, "AsyncGen5wAdbClient", RebAdb):
+                rr = asyncio.run(adb_manager.reboot_headunit_over_adb("127.0.0.1", 5555))
+            self.assertEqual(rr["ok"], expect_ok)
+            if expect_key:
+                self.assertTrue(rr.get(expect_key))
+
+        # Screenshot path allowlist
+        self.assertTrue(adb_manager.is_allowed_screenshot_path("/dev/synesthesia-screenshots/shot_1.png"))
+        self.assertTrue(adb_manager.is_allowed_screenshot_path("/storage/usb0/DashcamFootage/fitcamx_1.PNG"))
+        self.assertFalse(adb_manager.is_allowed_screenshot_path("/dev/synesthesia-screenshots/../etc/passwd.png"))
+        self.assertFalse(adb_manager.is_allowed_screenshot_path("/dev/synesthesia-screenshots/.part.png"))
+        self.assertFalse(adb_manager.is_allowed_screenshot_path("/data/hmgapi/config.json"))
+        self.assertFalse(adb_manager.is_allowed_screenshot_path("/dev/synesthesia-screenshots/sub/a.png"))
+
+        # Services output parser handles UTF-8 BOM and CRLF
+        svcs = adb_manager.parse_services_output("\ufeffhmgapi-homeassistant daemon running 285 0\r\neq-engine boot running 196 1\r\n")
+        self.assertEqual(len(svcs), 2)
+        self.assertEqual(svcs[0], {"mod": "hmgapi-homeassistant", "name": "daemon", "state": "running", "pid": 285, "restarts": 0})
+        self.assertEqual(svcs[1]["restarts"], 1)
+
+        # Diagnostic log pull prefers hmgapid sh over hardcoded nemesis root -c
+        diag_cmds: list[str] = []
+
+        class DiagAdb:
+            def __init__(self, *a, **kw): pass
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): return None
+            async def shell(self, cmd: str, timeout: float = 20.0) -> str:
+                diag_cmds.append(cmd)
+                return ""
+
+        with mock.patch.object(adb_manager, "AsyncGen5wAdbClient", DiagAdb):
+            asyncio.run(adb_manager.pull_diagnostic_logs_over_adb("127.0.0.1", 5555))
+        self.assertTrue(any('"$H" sh' in c for c in diag_cmds))
+        self.assertFalse(any(c.startswith("nemesis root -c") for c in diag_cmds))
+
+    def test_github_release_prerelease_selection(self) -> None:
+        from unittest import mock
+
+        releases_payload = [
+            {"tag_name": "v0.1.15-draft", "draft": True, "prerelease": True, "assets": []},
+            {
+                "tag_name": "v0.1.13",
+                "draft": False,
+                "prerelease": True,
+                "html_url": "https://github.com/lemoyneiv/hmgapi-homeassistant/releases/tag/v0.1.13",
+                "assets": [{"name": "hmgapi-homeassistant-v0.1.13.hmgapi.zip", "browser_download_url": "https://example/0.1.13.zip"}],
+            },
+        ]
+        latest_payload = {
+            "tag_name": "v0.1.12",
+            "draft": False,
+            "prerelease": False,
+            "assets": [{"name": "hmgapi-homeassistant-v0.1.12.hmgapi.zip", "browser_download_url": "https://example/0.1.12.zip"}],
+        }
+
+        class _Resp:
+            def __init__(self, obj): self._obj = obj
+            def __enter__(self): return self
+            def __exit__(self, *a): return None
+            def read(self): return json.dumps(self._obj).encode("utf-8")
+
+        def _fake_urlopen(req, timeout=10):
+            return _Resp(latest_payload if req.full_url.endswith("/latest") else releases_payload)
+
+        with mock.patch("urllib.request.urlopen", _fake_urlopen):
+            r_pre = adb_manager.fetch_latest_github_release_sync(include_prereleases=True)
+            r_stable = adb_manager.fetch_latest_github_release_sync(include_prereleases=False)
+        self.assertEqual(r_pre["version"], "0.1.13")
+        self.assertTrue(r_pre["prerelease"])
+        self.assertEqual(r_stable["version"], "0.1.12")
+        self.assertFalse(r_stable["prerelease"])
+
+    def test_coordinator_staging_queue_and_auto_wake_and_panel_contracts(self) -> None:
+        from unittest import mock
+
+        mod_ok = self._make_zip({"mod.json": json.dumps({"id": "synesthesia", "version": "0.9.2"})})
+        mod_usb = self._make_zip({"HMGAPI/updates/synesthesia-v0.9.2.zip": mod_ok})
+        mod_fail = self._make_zip({"mod.json": json.dumps({"id": "other-mod", "version": "1.0.0"})})
+
+        async def _scenario() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                hass = _FakeHass()
+                entry = _FakeEntry(
+                    {
+                        CONF_VEHICLE_ID: "ev-stage",
+                        CONF_VEHICLE_NAME: "Ioniq 5",
+                        CONF_HA_URL: "https://ha.local",
+                        CONF_SCOPED_TOKEN: "tok",
+                    },
+                    options={"car_ip": "192.168.1.44", "auto_install_staged": True},
+                )
+                coord = coordinator.Gen5wVehicleCoordinator(hass, entry, Path(tmp), defer_io=True)
+                await coord.async_initialize()
+                # Staging dir not created until something is staged
+                self.assertFalse(coord.staging_dir.exists())
+
+                # Stage v0.9.1 then v0.9.2 (wrapped in hmgapi-usb) -> deduplicates by id
+                mod_old = self._make_zip({"mod.json": json.dumps({"id": "synesthesia", "version": "0.9.1"})})
+                await coord.async_stage_package("syn-0.9.1.hmgapi.zip", mod_old)
+                await coord.async_stage_package("syn-0.9.2-hmgapi-usb.zip", mod_usb)
+                # Drop a second zip straight into the staging directory (Neon folder workflow)
+                (coord.staging_dir / "other-1.0.0.hmgapi.zip").write_bytes(mod_fail)
+                items = await coord.async_refresh_staged_packages()
+                self.assertEqual(len(items), 2)
+                self.assertEqual({i["id"] for i in items}, {"synesthesia", "other-mod"})
+                syn_item = next(i for i in items if i["id"] == "synesthesia")
+                self.assertEqual(syn_item["version"], "0.9.2")
+
+                # Auto-wake trigger fires only when adb_active=True and not driving
+                scheduled: list = []
+                hass.async_create_task = lambda coro: (scheduled.append(coro), coro.close())
+                coord._maybe_schedule_auto_staged_install({"network": {"adb_active": False}, "vehicle": {"power_mode": "parked"}})
+                self.assertEqual(len(scheduled), 0)
+                coord._maybe_schedule_auto_staged_install({"network": {"adb_active": True}, "vehicle": {"power_mode": "driving"}})
+                self.assertEqual(len(scheduled), 0)
+                coord._maybe_schedule_auto_staged_install({"network": {"adb_active": True}, "vehicle": {"power_mode": "dark_standby"}})
+                self.assertEqual(len(scheduled), 1)
+
+                # Partial install: synesthesia (unwrapped from USB wrapper) succeeds and is removed; other-mod fails and stays
+                async def _fake_batch(host, port, payloads, **kw):
+                    results = []
+                    for fn, _raw in payloads:
+                        if "syn" in fn:
+                            results.append({"ok": True, "filename": fn, "package_id": "synesthesia", "package_version": "0.9.2"})
+                        else:
+                            results.append({"ok": False, "filename": fn, "package_id": "other-mod", "error": "wrong key"})
+                    return {"ok": False, "stage": "install", "results": results, "reboot_recommended": False, "reboot_reasons": [], "restarted_services": []}
+
+                with mock.patch.object(coordinator, "install_mod_zips_batch_over_adb", _fake_batch):
+                    inst_res = await coord.async_install_staged_packages()
+                self.assertEqual(inst_res["installed_count"], 1)
+                self.assertEqual(inst_res["failed_count"], 1)
+                remaining = await coord.async_refresh_staged_packages()
+                self.assertEqual(len(remaining), 1)
+                self.assertEqual(remaining[0]["id"], "other-mod")
+                self.assertIn("wrong key", remaining[0]["last_error"])
+
+                # Remove remaining staged package
+                self.assertTrue(await coord.async_remove_staged_package(remaining[0]["staged_id"]))
+                self.assertEqual(await coord.async_refresh_staged_packages(), [])
+
+        asyncio.run(_scenario())
+
+        panel_js = (REPO_ROOT / "custom_components" / "gen5w" / "panel" / "gen5w-panel.js").read_text(encoding="utf-8")
+        for needle in (
+            "/api/gen5w/admin/adb_upload/",
+            "new FormData()",
+            "_readJsonSafe(",
+            "_adbIpDraft",
+            "installed_mods",
+            "_isAdmin(",
+            'ev.target.value = ""',
+            "adb_screenshot",
+        ):
+            self.assertIn(needle, panel_js)
 
 
 if __name__ == "__main__":

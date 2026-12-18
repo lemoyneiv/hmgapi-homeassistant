@@ -4,15 +4,21 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+import posixpath
 from typing import TYPE_CHECKING, Any
+import urllib.parse
 
 from .adb_manager import (
     AsyncGen5wAdbClient,
+    Gen5wAdbError,
     bootstrap_vehicle_over_adb,
     download_url_bytes_sync,
     fetch_latest_github_release_sync,
+    get_live_mods_and_status_over_adb,
+    install_mod_zip_over_adb,
+    version_is_newer,
 )
-from .const import DOMAIN, PLATFORMS, VERSION
+from .const import DOMAIN, MAX_MOD_UPLOAD_BYTES, PLATFORMS, VERSION
 from .coordinator import Gen5wVehicleCoordinator
 
 if TYPE_CHECKING:
@@ -111,6 +117,13 @@ def _async_register_services_once(hass: HomeAssistant) -> None:
     if domain_data.get("services_registered"):
         return
 
+    try:
+        from homeassistant.core import SupportsResponse
+
+        opt_response: Any = SupportsResponse.OPTIONAL
+    except Exception:
+        opt_response = None
+
     async def _handle_send_command(call: ServiceCall) -> None:
         coord = _resolve_target_coordinator(hass, call)
         cmd = str(call.data["command"]).strip()
@@ -128,24 +141,139 @@ def _async_register_services_once(hass: HomeAssistant) -> None:
             },
         )
 
-    async def _handle_adb_bootstrap(call: ServiceCall) -> None:
+    async def _handle_adb_bootstrap(call: ServiceCall) -> dict[str, Any]:
         coord = _resolve_target_coordinator(hass, call)
         host = str(call.data.get("car_ip") or coord.car_ip).strip()
         if not host:
             raise RuntimeError("Car Home Wi-Fi IP is required for Wireless ADB bootstrap")
+        include_pre = bool(call.data.get("include_prereleases", coord.include_prereleases))
+        allow_downgrade = bool(call.data.get("allow_downgrade", False))
         zip_bytes = None
-        rel = await hass.async_add_executor_job(fetch_latest_github_release_sync)
-        if rel and rel.get("asset_url"):
-            zip_bytes = await hass.async_add_executor_job(download_url_bytes_sync, rel["asset_url"])
-        await bootstrap_vehicle_over_adb(
-            host,
-            coord.adb_port,
-            coord.build_car_config_payload(),
-            mod_zip_bytes=zip_bytes,
-            disable_openlink=bool(call.data.get("disable_openlink", True)),
+        rel = await hass.async_add_executor_job(
+            lambda: fetch_latest_github_release_sync(
+                include_prereleases=include_pre,
+                token=coord.github_logs_token,
+            )
         )
+        if rel and rel.get("asset_url"):
+            installed_ver = str(coord.state.get("mod_version") or "").strip()
+            target_ver = str(rel.get("version") or "").strip()
+            if installed_ver and target_ver and not allow_downgrade and not version_is_newer(target_ver, installed_ver):
+                raise RuntimeError(
+                    f"Refusing to bootstrap v{target_ver} over installed v{installed_ver} without allow_downgrade=true"
+                )
+            zip_bytes = await hass.async_add_executor_job(download_url_bytes_sync, rel["asset_url"])
+        async with coord._adb_lock:
+            res = await bootstrap_vehicle_over_adb(
+                host,
+                coord.adb_port,
+                coord.build_car_config_payload(),
+                mod_zip_bytes=zip_bytes,
+                disable_openlink=bool(call.data.get("disable_openlink", True)),
+            )
+        await coord.async_log_activity(
+            "adb",
+            "HA",
+            "bootstrap",
+            f"Wireless ADB Bootstrap ({host}:{coord.adb_port})",
+            status="ok" if res.get("ok") else "error",
+            detail=str(res.get("error") or f"{len(res.get('steps') or [])} steps")[:200],
+        )
+        if not res.get("ok"):
+            raise RuntimeError(str(res.get("error") or "Wireless ADB bootstrap failed"))
+        return res
 
-    async def _handle_adb_command(call: ServiceCall) -> None:
+    async def _handle_adb_install_zip(call: ServiceCall) -> dict[str, Any]:
+        coord = _resolve_target_coordinator(hass, call)
+        local_path = str(call.data.get("path") or "").strip()
+        url = str(call.data.get("url") or "").strip()
+        if bool(local_path) == bool(url):
+            raise RuntimeError("Provide exactly one of 'path' or 'url'")
+
+        force = bool(call.data.get("force", False))
+        any_car = bool(call.data.get("any_car", False))
+        restart_services = bool(call.data.get("restart_services", True))
+        queue_if_asleep = bool(call.data.get("queue_if_asleep", False))
+        stage_only = bool(call.data.get("stage_only", False))
+
+        if local_path:
+            def _read_local() -> tuple[str, bytes]:
+                p = Path(local_path)
+                if not p.is_file():
+                    raise RuntimeError(f"File not found: {local_path}")
+                st = p.stat()
+                if st.st_size > MAX_MOD_UPLOAD_BYTES:
+                    raise RuntimeError(f"File exceeds maximum allowed size ({MAX_MOD_UPLOAD_BYTES // (1024 * 1024)} MiB)")
+                return p.name, p.read_bytes()
+
+            default_name, raw_bytes = await hass.async_add_executor_job(_read_local)
+        else:
+            raw_bytes = await hass.async_add_executor_job(download_url_bytes_sync, url)
+            default_name = posixpath.basename(urllib.parse.urlparse(url).path) or "mod.zip"
+
+        filename = str(call.data.get("filename") or default_name).strip() or default_name
+        host = str(call.data.get("car_ip") or coord.car_ip).strip()
+
+        if stage_only or (queue_if_asleep and (not host or not coord.online)):
+            rec = await coord.async_stage_package(
+                filename,
+                raw_bytes,
+                force=force,
+                any_car=any_car,
+                restart_services=restart_services,
+                source="HA",
+            )
+            return {"ok": True, "staged": True, "package": rec}
+
+        if not host:
+            raise RuntimeError("Car Home Wi-Fi IP is required (or pass queue_if_asleep: true)")
+
+        try:
+            await coord.async_request_short_keep_awake(10)
+            async with coord._adb_lock:
+                res = await install_mod_zip_over_adb(
+                    host,
+                    coord.adb_port,
+                    filename,
+                    raw_bytes,
+                    force=force,
+                    any_car=any_car,
+                    restart_services=restart_services,
+                )
+        except Gen5wAdbError as err:
+            if queue_if_asleep:
+                rec = await coord.async_stage_package(
+                    filename,
+                    raw_bytes,
+                    force=force,
+                    any_car=any_car,
+                    restart_services=restart_services,
+                    source="HA",
+                )
+                return {"ok": True, "staged": True, "reason": str(err), "package": rec}
+            raise RuntimeError(str(err)) from err
+
+        pkg_label = " ".join(p for p in (res.get("package_id") or filename, res.get("package_version")) if p)
+        await coord.async_log_activity(
+            "adb",
+            "HA",
+            "install_zip",
+            f"{'Installed' if res.get('ok') else 'Failed installing'} {pkg_label}",
+            status="ok" if res.get("ok") else "error",
+            detail=str(res.get("error") or res.get("package_format") or "mod")[:200],
+        )
+        if res.get("ok"):
+            try:
+                live = await get_live_mods_and_status_over_adb(host, coord.adb_port)
+                if live.get("installed_mods"):
+                    await coord.async_update_installed_mods_cache(live["installed_mods"])
+            except Exception:
+                pass
+        else:
+            raise RuntimeError(str(res.get("error") or f"Install failed for {filename}"))
+        return res
+
+    async def _handle_adb_command(call: ServiceCall) -> dict[str, Any]:
         coord = _resolve_target_coordinator(hass, call)
         if not coord.dev_adb_enabled:
             raise RuntimeError("Enable Developer ADB Shell in Gen5W integration options first")
@@ -154,11 +282,18 @@ def _async_register_services_once(hass: HomeAssistant) -> None:
             raise RuntimeError("Car Home Wi-Fi IP is unknown")
         cmd = str(call.data["command"]).strip()
         async with AsyncGen5wAdbClient(host, coord.adb_port, timeout=30.0) as adb:
-            out = await adb.shell(cmd, timeout=30.0)
-        _LOGGER.info("Gen5W ADB (%s) `%s` -> %s", coord.vehicle_id, cmd, out.strip()[:400])
+            rc, out = await adb.shell_checked(cmd, timeout=30.0)
+        _LOGGER.info("Gen5W ADB (%s) `%s` (rc=%d) -> %s", coord.vehicle_id, cmd, rc, out.strip()[:400])
+        return {"ok": rc == 0, "exit_code": rc, "output": out}
 
     hass.services.async_register(DOMAIN, "send_command", _handle_send_command)
     hass.services.async_register(DOMAIN, "schedule_wake", _handle_schedule_wake)
-    hass.services.async_register(DOMAIN, "adb_bootstrap", _handle_adb_bootstrap)
-    hass.services.async_register(DOMAIN, "adb_command", _handle_adb_command)
+    if opt_response is not None:
+        hass.services.async_register(DOMAIN, "adb_bootstrap", _handle_adb_bootstrap, supports_response=opt_response)
+        hass.services.async_register(DOMAIN, "adb_install_zip", _handle_adb_install_zip, supports_response=opt_response)
+        hass.services.async_register(DOMAIN, "adb_command", _handle_adb_command, supports_response=opt_response)
+    else:
+        hass.services.async_register(DOMAIN, "adb_bootstrap", _handle_adb_bootstrap)
+        hass.services.async_register(DOMAIN, "adb_install_zip", _handle_adb_install_zip)
+        hass.services.async_register(DOMAIN, "adb_command", _handle_adb_command)
     domain_data["services_registered"] = True
