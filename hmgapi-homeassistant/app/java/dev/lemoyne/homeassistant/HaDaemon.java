@@ -49,7 +49,7 @@ import java.util.TimeZone;
 public final class HaDaemon {
 
     public static final String TAG = "HmgHa";
-    public static final String VERSION = "0.1.14";
+    public static final String VERSION = "0.1.15";
     public static final int LOOPBACK_PORT = 45821;
 
     public static final File DATA_DIR = new File("/data/hmgapi/mods-data/hmgapi-homeassistant");
@@ -105,6 +105,7 @@ public final class HaDaemon {
     private static volatile int liveDcTargetSoc = -1;
     private static volatile int livePwrSt = -1;
     private static volatile boolean liveIgnOn = false;
+    private static volatile boolean flushedForShutdown = false;
 
     // Keep-awake peer lease & service health state
     private static volatile long parkedSinceElapsedMs = 0L;
@@ -135,6 +136,27 @@ public final class HaDaemon {
         recorder = new TelemetryRecorder(TELEMETRY_DIR);
         String model = readModelPrefix();
         recorder.configure("standard", true, model, readSystemProp("ro.build.id"), VERSION, readModsSignature(), "");
+        try {
+            if (recorder.recoverInterruptedSegmentOnStartup(
+                    readFirstLine(BOOT_ID_FILE), System.currentTimeMillis(), HMG_WIFI_LOG_FILE)) {
+                Log.i(TAG, "[hmgapi-homeassistant] recovered interrupted telemetry segment into spool");
+            }
+        } catch (Throwable ignored) {}
+        Runtime.getRuntime().addShutdownHook(new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (recorder != null && recorder.hasActiveSegment()) {
+                        recorder.flushAndCloseSegment(
+                                System.currentTimeMillis(),
+                                SystemClock.elapsedRealtime(),
+                                "PROCESS_STOP",
+                                HMG_WIFI_LOG_FILE,
+                                DROPBOX_DIR);
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }, "hmgha-shutdown-flush"));
 
         startLoopbackServer();
 
@@ -250,16 +272,22 @@ public final class HaDaemon {
                 ev = sampleEvCabin(hs);
             }
         }
-        recorder.onTick(
-                readFirstLine(BOOT_ID_FILE),
-                System.currentTimeMillis(),
-                now,
-                carIgnOn,
-                st,
-                dyn,
-                ev,
-                HMG_WIFI_LOG_FILE,
-                DROPBOX_DIR);
+        long wallMs = System.currentTimeMillis();
+        String bootId = readFirstLine(BOOT_ID_FILE);
+        boolean shuttingDown = BinderClassResolver.isShuttingDownPower(pwrSt, prepOff);
+        if (!shuttingDown) {
+            flushedForShutdown = false;
+            recorder.onTick(bootId, wallMs, now, carIgnOn, st, dyn, ev, HMG_WIFI_LOG_FILE, DROPBOX_DIR);
+        } else if (!flushedForShutdown) {
+            if (recorder.hasActiveSegment()) {
+                recorder.onTick(bootId, wallMs, now, carIgnOn, st, dyn, ev, HMG_WIFI_LOG_FILE, DROPBOX_DIR);
+                if (recorder.flushAndCloseSegment(wallMs, now, "SYSTEM_OFF", HMG_WIFI_LOG_FILE, DROPBOX_DIR)) {
+                    Log.i(TAG, "[hmgapi-homeassistant] flushed telemetry segment on shutdown (pwrSt="
+                            + pwrSt + " prepOff=" + prepOff + ")");
+                }
+            }
+            flushedForShutdown = true;
+        }
     }
 
     private static void manageDarkStandbyKeepAwake(

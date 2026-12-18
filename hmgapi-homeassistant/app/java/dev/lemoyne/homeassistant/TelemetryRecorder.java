@@ -493,6 +493,16 @@ public final class TelemetryRecorder {
      * cold-boot cut or process restart and packages it into {@code spool/}.
      */
     public synchronized boolean recoverInterruptedSegmentOnStartup(String rawBootId, long nowWallMs) {
+        return recoverInterruptedSegmentOnStartup(rawBootId, nowWallMs, null);
+    }
+
+    /**
+     * Recovers any unclosed {@code telemetry-live/} directory left behind by a sudden MICOM 12V
+     * cold-boot cut or process restart and packages it into {@code spool/}, preserving the last
+     * post-RTC wall-clock timestamp so pre-RTC boots do not stamp {@code 2015-01-01} filenames.
+     */
+    public synchronized boolean recoverInterruptedSegmentOnStartup(
+            String rawBootId, long nowWallMs, File hmgWifiLogOrNull) {
         File metaFile = new File(liveDir, "live-meta.json");
         if (!metaFile.isFile()) return false;
         try {
@@ -500,42 +510,68 @@ public final class TelemetryRecorder {
             String prevBoot = meta.optString("bootTag", "");
             String curBoot = hashBootTag(rawBootId);
             String kind = meta.optString("kind", KIND_PARK);
-            String segId = meta.optString("segmentId", formatTs(nowWallMs));
             long startWall = meta.optLong("startedWallMs", nowWallMs);
             long lastWall = meta.optLong("lastWallMs", nowWallMs);
-            String ns = meta.optString("carNamespace", carNamespace);
+            long endWall;
+            if (lastWall >= MIN_VALID_RTC_WALL_MS) {
+                endWall = Math.max(lastWall, startWall);
+            } else if (startWall >= MIN_VALID_RTC_WALL_MS) {
+                endWall = startWall;
+            } else {
+                endWall = lastWall >= startWall ? lastWall : nowWallMs;
+            }
+            boolean sameEpoch = (startWall >= MIN_VALID_RTC_WALL_MS) == (endWall >= MIN_VALID_RTC_WALL_MS);
+            long durSec = (sameEpoch && endWall > startWall) ? ((endWall - startWall) / 1000L) : 0L;
+            String segId = meta.optString("segmentId", "");
+            if (segId.isEmpty()) segId = formatTs(endWall);
+            String ns = meta.optString("carNamespace", "");
+            if (ns.isEmpty()) ns = carNamespace;
             String outcome = (!prevBoot.isEmpty() && !prevBoot.equals(curBoot))
                     ? "CUT_BY_COLD_BOOT"
                     : "CUT_BY_PROC_RESTART";
+
+            byte[] evBytes = readBytesIfExists(new File(liveDir, "events.ndjson"), MAX_EVENTS_BYTES);
+            byte[] drvBytes = readBytesIfExists(new File(liveDir, "driving.ndjson"), MAX_DRIVING_BYTES);
+            byte[] lcBytes = readRollingLogcatTail(liveDir, MAX_LOGCAT_BYTES);
+            boolean hasData = (evBytes != null && evBytes.length > 0)
+                    || (drvBytes != null && drvBytes.length > 0)
+                    || (lcBytes != null && lcBytes.length > 0);
+            if (!hasData && durSec < 3L) {
+                clearLiveFiles();
+                return false;
+            }
 
             JSONObject sum = new JSONObject();
             sum.put("schema", "gen5w-telemetry-v1");
             sum.put("kind", kind);
             sum.put("segmentId", segId);
             sum.put("outcome", outcome);
+            sum.put("telemetryMode", mode);
             sum.put("bootTag", prevBoot);
+            sum.put("buildId", buildId);
+            sum.put("daemonVersion", daemonVersion);
             sum.put("startedWallMs", startWall);
-            sum.put("endedWallMs", lastWall > startWall ? lastWall : nowWallMs);
-            sum.put("durationSec", lastWall > startWall ? ((lastWall - startWall) / 1000L) : 0L);
+            sum.put("endedWallMs", endWall);
+            sum.put("durationSec", durSec);
 
             String md = "# OpenLink Telemetry Segment (" + kind + ")\n"
                     + "- Segment: `" + segId + "`\n"
                     + "- Outcome: `" + outcome + "`\n";
 
-            byte[] evBytes = readBytesIfExists(new File(liveDir, "events.ndjson"), MAX_EVENTS_BYTES);
-            byte[] drvBytes = readBytesIfExists(new File(liveDir, "driving.ndjson"), MAX_DRIVING_BYTES);
-            byte[] lcBytes = readRollingLogcatTail(liveDir, MAX_LOGCAT_BYTES);
+            String wifiSlice = (hmgWifiLogOrNull != null && hmgWifiLogOrNull.isFile())
+                    ? readTailUtf8(hmgWifiLogOrNull, 64 * 1024)
+                    : null;
 
             boolean ok = writeBundleToSpool(
                     kind,
-                    nowWallMs,
+                    endWall,
                     ns,
                     sum.toString(2),
                     md,
                     evBytes,
                     drvBytes,
                     lcBytes,
-                    null,
+                    wifiSlice,
                     null);
             clearLiveFiles();
             return ok;
@@ -843,6 +879,11 @@ public final class TelemetryRecorder {
             flushRamToLiveFiles(wallMs, false);
             lastFlushElapsedMs = elapsedMs;
         }
+    }
+
+    /** Returns true when a {@code drive} or {@code park} telemetry segment is currently open. */
+    public synchronized boolean hasActiveSegment() {
+        return !activeKind.isEmpty();
     }
 
     /** Explicitly flushes and closes the active segment (e.g. Dark Standby expiry or shutdown). */

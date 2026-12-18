@@ -218,6 +218,11 @@ public final class BinderClassResolver {
         return bcmIgn;
     }
 
+    /** Returns true when MICOM reports {@code PRE_SYSTEM_OFF (7)}, {@code OFF (255)}, or {@code isPreparingSystemOff()}. */
+    public static boolean isShuttingDownPower(int pwrSt, boolean prepOff) {
+        return prepOff || pwrSt == 7 || pwrSt == 255;
+    }
+
     /**
      * Decodes live cabin HVAC electrical power (W) from HEV {@code DATC_CLMTPWRCNSMPTN_W} (0x4f,
      * 20 W/unit, 0xFFFE/0xFFFF invalid), falling back to legacy HSCAN {@code airConEleConsum} (>0).

@@ -58,6 +58,7 @@ public final class HaUnitTest {
         testTelemetryRecorderPreservesLocalGps();
         testBinderClassResolverAndGen3Decoders();
         testKeepAwakePeerLeaseAndServiceWakeThrottle();
+        testTelemetryShutdownFlushAndColdBootRecovery();
 
         System.out.println("HaUnitTest: " + passed + " passed, " + failed + " failed");
         if (failed > 0) {
@@ -747,6 +748,145 @@ public final class HaUnitTest {
         check("mid-charge Wi-Fi outage at home never sets awayFromHome or expiredLatch",
                 !midChgOutage.awayFromHome && !midChgOutage.expiredLatch);
         checkEq("mid-charge Wi-Fi outage reason remains actively_charging", "actively_charging", midChgOutage.reason);
+    }
+
+    private static String gunzipToString(File gzFile) throws Exception {
+        byte[] gz = readAll(gzFile);
+        GZIPInputStream gis = new GZIPInputStream(new ByteArrayInputStream(gz));
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        int n;
+        while ((n = gis.read(buf)) >= 0) bos.write(buf, 0, n);
+        gis.close();
+        return new String(bos.toByteArray(), "UTF-8");
+    }
+
+    private static JSONObject extractSummaryJson(String tarStr) throws Exception {
+        int sumIdx = tarStr.indexOf("{\"schema\":\"gen5w-telemetry-v1\"") >= 0
+                ? tarStr.indexOf("{\"schema\":\"gen5w-telemetry-v1\"")
+                : tarStr.indexOf("{\n  \"schema\": \"gen5w-telemetry-v1\"");
+        check("summary.json found in archive", sumIdx >= 0);
+        int nulIdx = tarStr.indexOf('\0', sumIdx);
+        String raw = (nulIdx > sumIdx ? tarStr.substring(sumIdx, nulIdx) : tarStr.substring(sumIdx)).trim();
+        return new JSONObject(raw);
+    }
+
+    private static void testTelemetryShutdownFlushAndColdBootRecovery() throws Exception {
+        check("isShuttingDownPower(-1, false) = false", !BinderClassResolver.isShuttingDownPower(-1, false));
+        check("isShuttingDownPower(0, false) = false", !BinderClassResolver.isShuttingDownPower(0, false));
+        check("isShuttingDownPower(2, false) = false", !BinderClassResolver.isShuttingDownPower(2, false));
+        check("isShuttingDownPower(6, false) = false", !BinderClassResolver.isShuttingDownPower(6, false));
+        check("isShuttingDownPower(6, true) = true", BinderClassResolver.isShuttingDownPower(6, true));
+        check("isShuttingDownPower(7, false) = true", BinderClassResolver.isShuttingDownPower(7, false));
+        check("isShuttingDownPower(255, false) = true", BinderClassResolver.isShuttingDownPower(255, false));
+
+        File tmp = createTempDir("tel-shutdown");
+        try {
+            File wifiLog = new File(tmp, "wifi-session.log");
+            writeUtf8(wifiLog, "2026-12-18 00:31:33 PWRKEEP_STOP stop=OK(ps=7)\n");
+
+            // 1. Clean parked charge shutdown flush (SYSTEM_OFF)
+            File dir1 = new File(tmp, "r1");
+            TelemetryRecorder r1 = new TelemetryRecorder(dir1);
+            r1.configure("standard", true, "neev", "KVT49L", "0.1.15", "hmgapi-homeassistant@0.1.15", "");
+            check("no active segment initially", !r1.hasActiveSegment());
+            long t0 = 1797575629000L; // 2026-12-18T06:33:49Z
+            TelemetryRecorder.StateSample st = new TelemetryRecorder.StateSample();
+            st.pwrSt = 6;
+            st.ign = 0;
+            st.charging = true;
+            st.pluggedIn = true;
+            TelemetryRecorder.EvCabinSample ev1 = new TelemetryRecorder.EvCabinSample();
+            ev1.hvSoc = 63.5f;
+            ev1.obcAcKw = 9.5;
+            ev1.soc12v = 98;
+            r1.onTick("boot-old-1", t0, 10_000L, false, st, null, ev1, wifiLog, null);
+            check("active segment after parked charge tick", r1.hasActiveSegment());
+
+            TelemetryRecorder.EvCabinSample ev2 = new TelemetryRecorder.EvCabinSample();
+            ev2.hvSoc = 80.0f;
+            ev2.obcAcKw = 9.5;
+            ev2.soc12v = 99;
+            r1.onTick("boot-old-1", t0 + 300_000L, 310_000L, false, st, null, ev2, wifiLog, null);
+
+            st.pwrSt = 7;
+            st.charging = false;
+            r1.onTick("boot-old-1", t0 + 305_000L, 315_000L, false, st, null, null, wifiLog, null);
+            check("SYSTEM_OFF flush spools archive",
+                    r1.flushAndCloseSegment(t0 + 305_000L, 315_000L, "SYSTEM_OFF", wifiLog, null));
+            check("no active segment after flush", !r1.hasActiveSegment());
+            check("second flush is no-op",
+                    !r1.flushAndCloseSegment(t0 + 306_000L, 316_000L, "SYSTEM_OFF", wifiLog, null));
+
+            List<File> arcs1 = r1.listPendingArchives();
+            checkEq("1 SYSTEM_OFF archive spooled", Integer.valueOf(1), Integer.valueOf(arcs1.size()));
+            check("SYSTEM_OFF archive dated 2026-12-18", arcs1.get(0).getName().startsWith("2026-12-18__neev__gen5w-park-"));
+            String tar1 = gunzipToString(arcs1.get(0));
+            JSONObject sum1 = extractSummaryJson(tar1);
+            checkEq("SYSTEM_OFF outcome", "SYSTEM_OFF", sum1.optString("outcome", ""));
+            checkEq("SYSTEM_OFF evSamples=2", Integer.valueOf(2), Integer.valueOf(sum1.optInt("evSamples", -1)));
+            check("SYSTEM_OFF archive contains wifi-session.log", tar1.contains("PWRKEEP_STOP stop=OK(ps=7)"));
+            check("SYSTEM_OFF archive contains driving.ndjson", tar1.contains("driving.ndjson"));
+
+            // 2. Cold-boot recovery on pre-RTC (2015-01-01) clock preserves post-RTC endWall & wifi-session.log
+            File dir2 = new File(tmp, "r2");
+            TelemetryRecorder r2 = new TelemetryRecorder(dir2);
+            r2.configure("standard", true, "neev", "KVT49L", "0.1.15", "hmgapi-homeassistant@0.1.15", "");
+            st.pwrSt = 6;
+            st.charging = true;
+            r2.onTick("boot-cut-1", t0, 10_000L, false, st, null, ev1, wifiLog, null);
+            r2.onTick("boot-cut-1", t0 + 300_000L, 310_000L, false, st, null, ev2, wifiLog, null);
+            // Simulate sudden power cut: do NOT call flushAndCloseSegment; instantiate fresh recorder on new boot pre-RTC
+            long preRtcNow = 1420104604000L; // 2015-01-01
+            TelemetryRecorder r2New = new TelemetryRecorder(dir2);
+            r2New.configure("standard", true, "neev", "KVT49L", "0.1.15", "hmgapi-homeassistant@0.1.15", "");
+            check("cold-boot recovery returns true",
+                    r2New.recoverInterruptedSegmentOnStartup("boot-new-2", preRtcNow, wifiLog));
+            check("repeated recovery returns false",
+                    !r2New.recoverInterruptedSegmentOnStartup("boot-new-2", preRtcNow, wifiLog));
+            List<File> arcs2 = r2New.listPendingArchives();
+            checkEq("1 recovered archive spooled", Integer.valueOf(1), Integer.valueOf(arcs2.size()));
+            check("recovered archive uses post-RTC 2026-12-18 name (not 2015)",
+                    arcs2.get(0).getName().startsWith("2026-12-18__neev__gen5w-park-20261218-"));
+            String tar2 = gunzipToString(arcs2.get(0));
+            JSONObject sum2 = extractSummaryJson(tar2);
+            checkEq("recovered outcome = CUT_BY_COLD_BOOT", "CUT_BY_COLD_BOOT", sum2.optString("outcome", ""));
+            checkEq("recovered endedWallMs preserves lastWall",
+                    Long.valueOf(t0 + 300_000L), Long.valueOf(sum2.optLong("endedWallMs", -1L)));
+            checkEq("recovered durationSec = 300", Long.valueOf(300L), Long.valueOf(sum2.optLong("durationSec", -1L)));
+            checkEq("recovered daemonVersion = 0.1.15", "0.1.15", sum2.optString("daemonVersion", ""));
+            check("recovered archive contains wifi-session.log", tar2.contains("PWRKEEP_STOP stop=OK(ps=7)"));
+            check("recovered archive contains driving.ndjson", tar2.contains("driving.ndjson"));
+
+            // 3. Cross-epoch meta (pre-RTC start, post-RTC last) clamps durationSec to 0; equal post-RTC start==last preserved
+            File dir3 = new File(tmp, "r3");
+            File live3 = new File(dir3, "telemetry-live");
+            live3.mkdirs();
+            writeUtf8(new File(live3, "events.ndjson"), "{\"ev\":\"SEGMENT_START\"}\n");
+            writeUtf8(new File(live3, "live-meta.json"),
+                    "{\"kind\":\"park\",\"bootTag\":\"aaaa\",\"carNamespace\":\"neev\","
+                            + "\"startedWallMs\":" + preRtcNow + ",\"lastWallMs\":" + t0 + "}\n");
+            TelemetryRecorder r3 = new TelemetryRecorder(dir3);
+            r3.configure("standard", true, "neev", "KVT49L", "0.1.15", "", "");
+            check("cross-epoch recovery returns true", r3.recoverInterruptedSegmentOnStartup("boot-x", preRtcNow, null));
+            JSONObject sum3 = extractSummaryJson(gunzipToString(r3.listPendingArchives().get(0)));
+            checkEq("cross-epoch durationSec clamped to 0", Long.valueOf(0L), Long.valueOf(sum3.optLong("durationSec", -1L)));
+            checkEq("cross-epoch endedWallMs = t0", Long.valueOf(t0), Long.valueOf(sum3.optLong("endedWallMs", -1L)));
+
+            // 4. Empty <3s live-meta.json stub is discarded without spooling
+            File dir4 = new File(tmp, "r4");
+            File live4 = new File(dir4, "telemetry-live");
+            live4.mkdirs();
+            writeUtf8(new File(live4, "live-meta.json"),
+                    "{\"kind\":\"park\",\"bootTag\":\"aaaa\",\"carNamespace\":\"neev\","
+                            + "\"startedWallMs\":" + t0 + ",\"lastWallMs\":" + t0 + "}\n");
+            TelemetryRecorder r4 = new TelemetryRecorder(dir4);
+            r4.configure("standard", true, "neev", "KVT49L", "0.1.15", "", "");
+            check("empty <3s stub is discarded", !r4.recoverInterruptedSegmentOnStartup("boot-y", preRtcNow, null));
+            checkEq("0 archives for empty stub", Integer.valueOf(0), Integer.valueOf(r4.listPendingArchives().size()));
+        } finally {
+            deleteRec(tmp);
+        }
     }
 
     private static String readCrLf(InputStream in) throws Exception {
