@@ -504,17 +504,21 @@ class AsyncGen5wAdbClient:
 
     async def _run_stream(self, destination: bytes, timeout: float | None = None) -> bytes:
         eff_timeout = timeout or self.timeout
-        local_id, remote_id = await asyncio.wait_for(self._open_stream(destination), timeout=eff_timeout)
-        collected = bytearray()
-        while True:
-            cmd, arg0, arg1, data = await asyncio.wait_for(self._recv_packet(), timeout=eff_timeout)
-            if cmd == CMD_WRTE and arg1 == local_id:
-                collected.extend(data)
-                await self._send(CMD_OKAY, local_id, remote_id)
-            elif cmd == CMD_CLSE and (arg1 == local_id or arg1 == 0):
-                await self._send(CMD_CLSE, local_id, remote_id)
-                break
-        return bytes(collected)
+        try:
+            local_id, remote_id = await asyncio.wait_for(self._open_stream(destination), timeout=eff_timeout)
+            collected = bytearray()
+            while True:
+                cmd, arg0, arg1, data = await asyncio.wait_for(self._recv_packet(), timeout=eff_timeout)
+                if cmd == CMD_WRTE and arg1 == local_id:
+                    collected.extend(data)
+                    await self._send(CMD_OKAY, local_id, remote_id)
+                elif cmd == CMD_CLSE and (arg1 == local_id or arg1 == 0):
+                    await self._send(CMD_CLSE, local_id, remote_id)
+                    break
+            return bytes(collected)
+        except Exception:
+            await self.close()
+            raise
 
     async def _open_stream(self, destination: bytes) -> tuple[int, int]:
         local_id = self._next_local_id
@@ -2589,48 +2593,95 @@ async def pull_screenshot_over_adb(host: str, port: int, remote_path: str) -> by
     return data
 
 
+def _build_kitkat_tail_cat(path: str, max_bytes: int = 262_144) -> str:
+    """Return a KitKat-safe shell snippet that reads the tail (last max_bytes) of path.
+
+    Android 4.4.2 KitKat toolbox lacks tail/head/stat/wc/printf, so we parse file
+    size from ls -l and use dd bs=1024 skip=... when larger than max_bytes.
+    """
+    qp = shlex.quote(path)
+    limit = max(4096, int(max_bytes))
+    return (
+        f'P={qp}; [ -f "$P" ] || exit 0; '
+        'set -- $(ls -l "$P" 2>/dev/null); SZ=""; '
+        'case "$5" in *-*) case "$4" in \'\'|*[!0-9]*) ;; *) SZ=$4 ;; esac ;; '
+        '*) case "$5" in \'\'|*[!0-9]*) ;; *) SZ=$5 ;; esac ;; esac; '
+        f'if [ -n "$SZ" ] && [ "$SZ" -gt {limit} ]; then '
+        f'SKIP=$(( (SZ - {limit}) / 1024 )); '
+        f'echo "... [truncated on-device from ${{SZ}} bytes to last ~{limit} bytes] ..."; '
+        'dd if="$P" bs=1024 skip="$SKIP" 2>/dev/null; '
+        'else cat "$P" 2>/dev/null; fi'
+    )
+
+
 async def pull_diagnostic_logs_over_adb(
     host: str,
     port: int,
     *,
     max_file_bytes: int = 1_500_000,
+    on_device_tail_bytes: int = 262_144,
 ) -> dict[str, bytes]:
-    """Pull live HMG-API, mod, NEMESIS, and logcat diagnostic files sequentially over one ADB connection."""
+    """Pull live HMG-API, mod, NEMESIS, and logcat diagnostic files over Wireless ADB."""
+    tail_limit = max(4096, min(int(max_file_bytes), int(on_device_tail_bytes)))
+
+    def _root_file(path: str) -> str:
+        return _wrap_root_sh(_build_kitkat_tail_cat(path, tail_limit))
+
+    # Order tiny fast snapshots first and potentially large logs last.
     commands: list[tuple[str, str]] = [
-        ("installed.txt", _wrap_root_sh("cat /data/hmgapi/installed.txt 2>/dev/null")),
-        ("install.log", _wrap_root_sh("cat /data/hmgapi/install.log 2>/dev/null")),
-        ("hmgapi_wifi.log", _wrap_root_sh("cat /data/hmgapi/logs/hmgapi/wifi.log 2>/dev/null")),
-        ("hmgapi_vehicle.log", _wrap_root_sh("cat /data/hmgapi/logs/hmgapi/vehicle.log 2>/dev/null")),
-        ("hmgapi_log.log", _wrap_root_sh("cat /data/hmgapi/logs/hmgapi/log.log 2>/dev/null")),
-        ("eq_engine_boot.log", _wrap_root_sh("cat /data/hmgapi/logs/eq-engine/boot.log 2>/dev/null")),
-        ("comfort_welcome.log", _wrap_root_sh("cat /data/hmgapi/logs/hmgapi-comfort/welcome.log 2>/dev/null")),
-        ("services.status", _wrap_root_sh("cat /data/hmgapi/state/services.status 2>/dev/null")),
-        ("keepawake.json", _wrap_root_sh("cat /data/hmgapi/public/keepawake.json 2>/dev/null")),
-        ("openlink-keepawake.json", _wrap_root_sh("cat /data/hmgapi/public/openlink-keepawake.json 2>/dev/null")),
-        (
-            "live_events.ndjson",
-            _wrap_root_sh(f"cat /data/hmgapi/mods-data/{MOD_ID}/telemetry/telemetry-live/events.ndjson 2>/dev/null"),
-        ),
-        ("manager_update.log", _wrap_root_sh("cat /data/nemesis/logs/manager/update.log 2>/dev/null")),
-        ("manager_network.log", _wrap_root_sh("cat /data/nemesis/logs/manager/network.log 2>/dev/null")),
-        ("nemesis.log", _wrap_root_sh("cat /data/nemesis/nemesis.log 2>/dev/null")),
+        ("installed.txt", _root_file("/data/hmgapi/installed.txt")),
+        ("services.status", _root_file("/data/hmgapi/state/services.status")),
+        ("keepawake.json", _root_file("/data/hmgapi/public/keepawake.json")),
+        ("openlink-keepawake.json", _root_file("/data/hmgapi/public/openlink-keepawake.json")),
         ("nemesis_info.txt", "[ -x /system/xbin/nemesis ] && (nemesis version; nemesis pkg-list) || true"),
         ("ps.txt", "ps"),
+        ("install.log", _root_file("/data/hmgapi/install.log")),
+        ("hmgapi_wifi.log", _root_file("/data/hmgapi/logs/hmgapi/wifi.log")),
+        ("hmgapi_vehicle.log", _root_file("/data/hmgapi/logs/hmgapi/vehicle.log")),
+        ("hmgapi_log.log", _root_file("/data/hmgapi/logs/hmgapi/log.log")),
+        ("eq_engine_boot.log", _root_file("/data/hmgapi/logs/eq-engine/boot.log")),
+        ("comfort_welcome.log", _root_file("/data/hmgapi/logs/hmgapi-comfort/welcome.log")),
+        (
+            "live_events.ndjson",
+            _root_file(f"/data/hmgapi/mods-data/{MOD_ID}/telemetry/telemetry-live/events.ndjson"),
+        ),
+        ("manager_update.log", _root_file("/data/nemesis/logs/manager/update.log")),
+        ("manager_network.log", _root_file("/data/nemesis/logs/manager/network.log")),
+        ("nemesis.log", _root_file("/data/nemesis/nemesis.log")),
         ("logcat_main.txt", "/system/bin/logcat -d -v threadtime -t 3000"),
     ]
     out: dict[str, bytes] = {}
-    async with AsyncGen5wAdbClient(host, port, timeout=20.0) as adb:
+    adb: AsyncGen5wAdbClient | None = AsyncGen5wAdbClient(host, port, timeout=20.0)
+    await adb.__aenter__()
+    try:
         for name, cmd in commands:
             try:
                 text = await adb.shell(cmd, timeout=20.0)
-                if not text or not text.strip():
-                    continue
-                raw = text.encode("utf-8", errors="replace")
-                if len(raw) > max_file_bytes:
-                    raw = b"... [truncated to tail] ...\n" + raw[-max_file_bytes:]
-                out[name] = raw
             except Exception:
+                # Never reuse a socket after a mid-stream timeout or framing error.
+                try:
+                    await adb.__aexit__(None, None, None)
+                except Exception:
+                    pass
+                adb = AsyncGen5wAdbClient(host, port, timeout=20.0)
+                try:
+                    await adb.__aenter__()
+                except Exception:
+                    adb = None
+                    break
                 continue
+            if not text or not text.strip():
+                continue
+            raw = text.encode("utf-8", errors="replace")
+            if len(raw) > max_file_bytes:
+                raw = b"... [truncated to tail] ...\n" + raw[-max_file_bytes:]
+            out[name] = raw
+    finally:
+        if adb is not None:
+            try:
+                await adb.__aexit__(None, None, None)
+            except Exception:
+                pass
     return out
 
 

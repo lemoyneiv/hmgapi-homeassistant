@@ -1883,6 +1883,86 @@ class TestAdbModManagerTier1And2(unittest.TestCase):
         self.assertIn("installed.txt", logs)
         self.assertIn("install.log", logs)
 
+    def test_diagnostic_log_pull_tails_on_device_and_reconnects_after_timeout(self) -> None:
+        from unittest import mock
+
+        # 1. KitKat-safe tail helper uses dd skip instead of tail/head/stat/wc
+        snippet = adb_manager._build_kitkat_tail_cat("/data/nemesis/nemesis.log", 262_144)
+        self.assertIn("dd if=", snippet)
+        self.assertIn("bs=1024 skip=", snippet)
+        self.assertNotIn("tail ", snippet)
+
+        # 2. Mid-pull TimeoutError tears down the tainted socket and reconnects for subsequent commands
+        sessions_opened = 0
+        sessions_closed = 0
+        cmd_order: list[str] = []
+
+        class _FlakyDiagAdb:
+            def __init__(self, *a, **kw):
+                self._poisoned = False
+
+            async def __aenter__(self):
+                nonlocal sessions_opened
+                sessions_opened += 1
+                return self
+
+            async def __aexit__(self, *a):
+                nonlocal sessions_closed
+                sessions_closed += 1
+                return None
+
+            async def shell(self, cmd: str, timeout: float = 20.0) -> str:
+                if self._poisoned:
+                    raise adb_manager.Gen5wAdbError("Oversized ADB packet: 1852796205")
+                cmd_order.append(cmd)
+                if "nemesis.log" in cmd:
+                    self._poisoned = True
+                    raise asyncio.TimeoutError()
+                if "installed.txt" in cmd:
+                    return "version 2.0.0-alpha.8\n"
+                if "logcat" in cmd:
+                    return "12-17 22:40:00.000 I/Test: ok\n"
+                if cmd == "ps":
+                    return "root 1 0 /init\n"
+                return ""
+
+        with mock.patch.object(adb_manager, "AsyncGen5wAdbClient", _FlakyDiagAdb):
+            logs = asyncio.run(adb_manager.pull_diagnostic_logs_over_adb("127.0.0.1", 5555))
+
+        self.assertEqual(sessions_opened, 2)
+        self.assertEqual(sessions_closed, 2)
+        self.assertIn("installed.txt", logs)
+        self.assertIn("ps.txt", logs)
+        self.assertNotIn("nemesis.log", logs)
+        self.assertIn("logcat_main.txt", logs)
+        # Fast snapshot commands run before nemesis.log
+        ps_idx = next(i for i, c in enumerate(cmd_order) if c == "ps")
+        nem_idx = next(i for i, c in enumerate(cmd_order) if "nemesis.log" in c)
+        self.assertLess(ps_idx, nem_idx)
+
+        # 3. _run_stream closes socket on mid-stream TimeoutError
+        closed_flag = False
+        c = adb_manager.AsyncGen5wAdbClient("127.0.0.1", 5555, timeout=1.0)
+
+        async def _fake_open(dest: bytes):
+            return 1, 2
+
+        async def _fake_recv():
+            raise asyncio.TimeoutError()
+
+        async def _fake_close():
+            nonlocal closed_flag
+            closed_flag = True
+
+        with (
+            mock.patch.object(c, "_open_stream", _fake_open),
+            mock.patch.object(c, "_recv_packet", _fake_recv),
+            mock.patch.object(c, "close", _fake_close),
+        ):
+            with self.assertRaises(asyncio.TimeoutError):
+                asyncio.run(c._run_stream(b"shell:echo hi\x00", timeout=1.0))
+        self.assertTrue(closed_flag)
+
 
 if __name__ == "__main__":
     unittest.main()
