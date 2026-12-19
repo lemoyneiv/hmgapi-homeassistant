@@ -909,7 +909,16 @@ class Gen5wAdminAdbUploadView(HomeAssistantView):
             return web.json_response({"ok": False, "error": str(err)}, status=502)
         except Exception as err:
             _LOGGER.exception("Gen5W binary ADB upload/install failed")
-            return web.json_response({"ok": False, "error": str(err)}, status=500)
+            detail = str(err) or type(err).__name__
+            await coord.async_log_activity(
+                "adb",
+                "ADB",
+                "install_zip",
+                "Wireless ADB install failed",
+                status="error",
+                detail=detail[:200],
+            )
+            return web.json_response({"ok": False, "error": detail}, status=500)
 
 
 class Gen5wAdminAdbScreenshotView(HomeAssistantView):

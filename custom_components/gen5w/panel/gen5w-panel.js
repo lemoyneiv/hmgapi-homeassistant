@@ -2468,6 +2468,7 @@ class Gen5wGaragePanel extends HTMLElement {
         ${urlBarHtml}
         ${stagedHtml}
         ${rebootHtml}
+        ${outHtml}
 
         <div style="margin-top:14px;border-top:1px solid var(--divider-color,rgba(148,163,184,0.14));padding-top:12px;">
           <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
@@ -2488,8 +2489,6 @@ class Gen5wGaragePanel extends HTMLElement {
           </div>
           ${this._renderAdbTabBody(v, activeTab)}
         </div>
-
-        ${outHtml}
       </div>
     `;
   }

@@ -1981,6 +1981,31 @@ class TestAdbModManagerTier1And2(unittest.TestCase):
                 asyncio.run(c._run_stream(b"shell:echo hi\x00", timeout=1.0))
         self.assertTrue(closed_flag)
 
+    def test_wrap_root_sh_and_suite_probe_stay_under_kitkat_max_payload(self) -> None:
+        # 1. _wrap_root_sh stores inner once in __c instead of triplicating it
+        payload = "echo " + ("x" * 1500)
+        wrapped = adb_manager._wrap_root_sh(payload)
+        self.assertEqual(wrapped.count("x" * 1500), 1)
+        self.assertLess(len(wrapped.encode("utf-8")), 2200)
+
+        # 2. _probe_suite_state_on_adb shell_checked CMD_OPEN fits well under KITKAT_SAFE_MAXDATA (4096)
+        sent_dests: list[bytes] = []
+
+        class _CaptureClient(adb_manager.AsyncGen5wAdbClient):
+            async def _run_stream(self, destination: bytes, timeout: float | None = None) -> bytes:
+                sent_dests.append(destination)
+                return b"===STAMP===\n===INSTALLED===\n===FLAGS===\n===BINS===\n===MODS===\n===END===\n__GEN5W_RC__=0\n"
+
+        client = _CaptureClient("127.0.0.1", 5555)
+        asyncio.run(adb_manager._probe_suite_state_on_adb(client))
+        self.assertEqual(len(sent_dests), 1)
+        self.assertLess(len(sent_dests[0]), adb_manager.KITKAT_SAFE_MAXDATA)
+
+        # 3. _open_stream refuses commands larger than _maxdata with Gen5wAdbError
+        c = adb_manager.AsyncGen5wAdbClient("127.0.0.1", 5555)
+        with self.assertRaises(adb_manager.Gen5wAdbError):
+            asyncio.run(c._open_stream(b"shell:" + (b"a" * 5000) + b"\x00"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -179,16 +179,20 @@ def _validate_id(value: str, label: str = "identifier") -> str:
 
 
 def _wrap_root_sh(inner: str) -> str:
-    """Wrap a POSIX shell snippet to run as full root via hmgapid (preferred) or non-SUID NEMESIS copy."""
+    """Wrap a POSIX shell snippet to run as full root via hmgapid (preferred) or non-SUID NEMESIS copy.
+
+    Stores the payload once in a shell variable so long commands stay well under
+    Android 4.4.2 KitKat adbd's 4096-byte CMD_OPEN MAX_PAYLOAD limit.
+    """
     quoted = shlex.quote(inner)
     return (
-        f"{_HMGAPID_LOCATE}; "
-        f'if [ -x "$H" ]; then "$H" sh {quoted}; '
+        f"{_HMGAPID_LOCATE}; __c={quoted}; "
+        'if [ -x "$H" ]; then "$H" sh "$__c"; '
         'elif [ -x /system/xbin/nemesis ]; then '
         'cp /system/xbin/nemesis /data/local/tmp/nemesis-d 2>/dev/null && '
         'chmod 755 /data/local/tmp/nemesis-d 2>/dev/null && '
-        f'/data/local/tmp/nemesis-d root -c {quoted}; '
-        f"else {inner}; fi"
+        '/data/local/tmp/nemesis-d root -c "$__c"; '
+        'else sh -c "$__c"; fi'
     )
 
 
@@ -521,6 +525,10 @@ class AsyncGen5wAdbClient:
             raise
 
     async def _open_stream(self, destination: bytes) -> tuple[int, int]:
+        if len(destination) > self._maxdata:
+            raise Gen5wAdbError(
+                f"ADB command payload ({len(destination)} bytes) exceeds max packet size ({self._maxdata} bytes)"
+            )
         local_id = self._next_local_id
         self._next_local_id += 1
         await self._send(CMD_OPEN, local_id, 0, destination)
