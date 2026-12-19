@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 DOMAIN = "gen5w"
-VERSION = "0.1.20"
+VERSION = "0.1.21"
 GITHUB_REPO = "lemoyneiv/hmgapi-homeassistant"
 MOD_ID = "hmgapi-homeassistant"
 LEGACY_OPENLINK_MOD_ID = "hmgapi-openlink"

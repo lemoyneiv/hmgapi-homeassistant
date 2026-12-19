@@ -68,35 +68,46 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 async def _async_register_panel_once(hass: HomeAssistant) -> None:
+    import asyncio
     from homeassistant.components import panel_custom
 
     domain_data = hass.data.setdefault(DOMAIN, {})
-    if domain_data.get("panel_registered"):
-        return
+    lock = domain_data.get("panel_lock")
+    if lock is None:
+        lock = asyncio.Lock()
+        domain_data["panel_lock"] = lock
 
-    panel_dir = str(Path(__file__).parent / "panel")
-    try:
-        from homeassistant.components.http import StaticPathConfig
+    async with lock:
+        if domain_data.get("panel_registered"):
+            return
 
-        await hass.http.async_register_static_paths(
-            [StaticPathConfig("/gen5w_static", panel_dir, cache_headers=False)]
-        )
-    except Exception:
-        hass.http.register_static_path("/gen5w_static", panel_dir, cache_headers=False)
+        panel_dir = str(Path(__file__).parent / "panel")
+        try:
+            from homeassistant.components.http import StaticPathConfig
 
-    panel_file = Path(panel_dir) / "gen5w-panel.js"
-    panel_ver = f"{VERSION}-{int(panel_file.stat().st_mtime)}" if panel_file.is_file() else VERSION
+            await hass.http.async_register_static_paths(
+                [StaticPathConfig("/gen5w_static", panel_dir, cache_headers=False)]
+            )
+        except Exception:
+            hass.http.register_static_path("/gen5w_static", panel_dir, cache_headers=False)
 
-    await panel_custom.async_register_panel(
-        hass,
-        webcomponent_name="gen5w-garage-panel",
-        frontend_url_path="gen5w",
-        sidebar_title="Gen5W",
-        sidebar_icon="mdi:car-electric",
-        module_url=f"/gen5w_static/gen5w-panel.js?v={panel_ver}",
-        require_admin=False,
-    )
-    domain_data["panel_registered"] = True
+        panel_file = Path(panel_dir) / "gen5w-panel.js"
+        panel_ver = f"{VERSION}-{int(panel_file.stat().st_mtime)}" if panel_file.is_file() else VERSION
+
+        try:
+            await panel_custom.async_register_panel(
+                hass,
+                webcomponent_name="gen5w-garage-panel",
+                frontend_url_path="gen5w",
+                sidebar_title="Gen5W",
+                sidebar_icon="mdi:car-electric",
+                module_url=f"/gen5w_static/gen5w-panel.js?v={panel_ver}",
+                require_admin=False,
+            )
+        except ValueError as err:
+            if "Overwriting panel" not in str(err):
+                raise
+        domain_data["panel_registered"] = True
 
 
 def _resolve_target_coordinator(hass: HomeAssistant, call: ServiceCall) -> Gen5wVehicleCoordinator:
