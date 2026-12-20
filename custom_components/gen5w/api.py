@@ -1037,8 +1037,11 @@ class Gen5wAdminGithubUploadView(HomeAssistantView):
                 adb_status = "skipped (no Car IP configured)"
             else:
                 try:
-                    adb_logs = await pull_diagnostic_logs_over_adb(host, port)
+                    skipped_adb: list[str] = []
+                    adb_logs = await pull_diagnostic_logs_over_adb(host, port, skipped_out=skipped_adb)
                     adb_status = f"captured {len(adb_logs)} live file(s) from {host}:{port}"
+                    if skipped_adb:
+                        adb_status += f" (skipped {len(skipped_adb)}: {', '.join(skipped_adb)})"
                 except Exception as err:
                     err_msg = str(err) or type(err).__name__
                     adb_status = f"skipped (head unit asleep/unreachable over ADB: {err_msg})"

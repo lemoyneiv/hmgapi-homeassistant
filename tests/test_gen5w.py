@@ -2006,6 +2006,152 @@ class TestAdbModManagerTier1And2(unittest.TestCase):
         with self.assertRaises(adb_manager.Gen5wAdbError):
             asyncio.run(c._open_stream(b"shell:" + (b"a" * 5000) + b"\x00"))
 
+    def test_diagnostic_log_pull_gzip_bundle_and_fallback_and_wall_clock_timeout(self) -> None:
+        import gzip
+        import re
+        from unittest import mock
+
+        # 1. Single-pass chunked gzip staging command fits comfortably under KitKat 4096-byte CMD_OPEN limit
+        file_specs, cmd_specs = adb_manager._diagnostic_log_specs()
+        stage_cmd = adb_manager._wrap_root_sh(
+            adb_manager._build_kitkat_gzip_diag_cmd(
+                "/data/local/tmp/gen5w_diag_a1b2c3d4e5f6",
+                "__GEN5W_DIAG_a1b2c3d4e5f6__",
+                file_specs,
+                cmd_specs,
+            )
+        )
+        self.assertLess(len(f"shell:{stage_cmd}\x00".encode("utf-8")), adb_manager.KITKAT_SAFE_MAXDATA)
+
+        # 2. Fast path: stages chunked gzip on-device, retries a timed-out chunk via reconnect,
+        # reassembles + decompresses all files, and cleans up remote temp chunks.
+        shell_cmds: list[str] = []
+        pulled_paths: list[str] = []
+        chunk1_failures = 0
+        shared_chunks: dict[str, bytes] = {}
+        shared_prefix = ""
+
+        class _GzipFastAdb:
+            def __init__(self, *a, **kw):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return None
+
+            async def shell(self, cmd: str, timeout: float = 20.0) -> str:
+                nonlocal shared_prefix
+                shell_cmds.append(cmd)
+                m_mk = re.search(r"M=[^A-Za-z0-9_]*(__GEN5W_DIAG_[0-9a-f]+__)", cmd)
+                m_b = re.search(r"B=([^;\s]+)", cmd)
+                if m_mk and m_b:
+                    mk = m_mk.group(1)
+                    shared_prefix = m_b.group(1).strip("'\"")
+                    stream = (
+                        f"\n{mk}:installed.txt\nversion 2.0.0-alpha.8\n"
+                        f"\n{mk}:eq_engine_boot.log\nline1\nline2\n"
+                        f"\n{mk}:empty.log\n"
+                        f"\n{mk}:logcat_main.txt\n12-20 00:30:00.000 I/Test: ok\n"
+                        f"\n{mk}:__END__\n"
+                    ).encode("utf-8")
+                    gz = gzip.compress(stream)
+                    mid = len(gz) // 2
+                    shared_chunks[f"{shared_prefix}.0"] = gz[:mid]
+                    shared_chunks[f"{shared_prefix}.1"] = gz[mid:]
+                    return f"CHUNK:0:{mid}\nCHUNK:1:{len(gz) - mid}\nOK\n"
+                return ""
+
+            async def pull_bytes(
+                self, remote_path: str, timeout: float | None = None, *, idle_timeout: float | None = None
+            ) -> bytes:
+                nonlocal chunk1_failures
+                pulled_paths.append(remote_path)
+                if remote_path.endswith(".1") and chunk1_failures == 0:
+                    chunk1_failures += 1
+                    raise asyncio.TimeoutError()
+                return shared_chunks[remote_path]
+
+        skipped_fast: list[str] = []
+        with mock.patch.object(adb_manager, "AsyncGen5wAdbClient", _GzipFastAdb):
+            logs = asyncio.run(
+                adb_manager.pull_diagnostic_logs_over_adb("127.0.0.1", 5555, skipped_out=skipped_fast)
+            )
+
+        self.assertEqual(chunk1_failures, 1)
+        self.assertEqual(len(pulled_paths), 3)  # chunk 0, chunk 1 (timeout), chunk 1 (retry ok)
+        self.assertTrue(all(p.startswith("/data/local/tmp/gen5w_diag_") for p in pulled_paths))
+        self.assertEqual(logs["installed.txt"], b"version 2.0.0-alpha.8\n")
+        self.assertEqual(logs["eq_engine_boot.log"], b"line1\nline2\n")
+        self.assertEqual(logs["logcat_main.txt"], b"12-20 00:30:00.000 I/Test: ok\n")
+        self.assertNotIn("empty.log", logs)
+        self.assertEqual(skipped_fast, [])
+        self.assertTrue(any("rm -f" in c and shared_prefix in c for c in shell_cmds))
+
+        # 3. Fallback when NO_GZIP is returned populates skipped_out on timed-out files
+        class _NoGzipFallbackAdb:
+            def __init__(self, *a, **kw):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return None
+
+            async def shell(self, cmd: str, timeout: float = 20.0) -> str:
+                if "NO_GZIP" in cmd:
+                    return "NO_GZIP\n"
+                if "rm -f" in cmd:
+                    return ""
+                if "eq-engine/boot.log" in cmd:
+                    raise asyncio.TimeoutError()
+                if "installed.txt" in cmd:
+                    return "version 2.0.0-alpha.8\n"
+                return ""
+
+            async def pull_bytes(
+                self, remote_path: str, timeout: float | None = None, *, idle_timeout: float | None = None
+            ) -> bytes:
+                raise AssertionError("pull_bytes must not be called when NO_GZIP")
+
+        skipped_fb: list[str] = []
+        with mock.patch.object(adb_manager, "AsyncGen5wAdbClient", _NoGzipFallbackAdb):
+            fb_logs = asyncio.run(
+                adb_manager.pull_diagnostic_logs_over_adb("127.0.0.1", 5555, skipped_out=skipped_fb)
+            )
+        self.assertIn("installed.txt", fb_logs)
+        self.assertEqual(skipped_fb, ["eq_engine_boot.log"])
+
+        # 4. _run_stream enforces a total wall-clock deadline even when packets trickle continuously
+        c = adb_manager.AsyncGen5wAdbClient("127.0.0.1", 5555, timeout=5.0)
+        closed_wall = False
+
+        async def _fake_open2(dest: bytes):
+            return 1, 2
+
+        async def _slow_trickle():
+            await asyncio.sleep(0.08)
+            return adb_manager.CMD_WRTE, 2, 1, b"x" * 16
+
+        async def _fake_send(*a):
+            return None
+
+        async def _fake_close2():
+            nonlocal closed_wall
+            closed_wall = True
+
+        with (
+            mock.patch.object(c, "_open_stream", _fake_open2),
+            mock.patch.object(c, "_recv_packet", _slow_trickle),
+            mock.patch.object(c, "_send", _fake_send),
+            mock.patch.object(c, "close", _fake_close2),
+        ):
+            with self.assertRaises(asyncio.TimeoutError):
+                asyncio.run(c._run_stream(b"shell:cat big\x00", timeout=0.22))
+        self.assertTrue(closed_wall)
+
 
 if __name__ == "__main__":
     unittest.main()

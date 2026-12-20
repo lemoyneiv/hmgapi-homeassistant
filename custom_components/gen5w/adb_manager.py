@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import hashlib
 import io
 import json
 import posixpath
 import re
+import secrets
 import shlex
+import socket
 import struct
 import time
 import urllib.parse
@@ -328,6 +331,14 @@ class AsyncGen5wAdbClient:
             detail = str(err) or type(err).__name__
             raise Gen5wAdbError(f"Unable to connect to {self.host}:{self.port}: {detail}") from err
 
+        get_extra_info = getattr(self._writer, "get_extra_info", None)
+        sock = get_extra_info("socket") if callable(get_extra_info) else None
+        if sock is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+
         try:
             await self._send(CMD_CNXN, ADB_VERSION, KITKAT_SAFE_MAXDATA, b"host::gen5w-ha\x00")
             cmd, _arg0, maxdata, data = await asyncio.wait_for(self._recv_packet(), timeout=connect_timeout)
@@ -466,19 +477,39 @@ class AsyncGen5wAdbClient:
             await self.shell(f"rm -f {qp}", timeout=10.0)
             raise Gen5wAdbError(f"ADB transfer verification returned unreadable output: {raw[:120]}")
 
-    async def pull_bytes(self, remote_path: str) -> bytes:
+    async def pull_bytes(
+        self,
+        remote_path: str,
+        timeout: float | None = None,
+        *,
+        idle_timeout: float | None = None,
+    ) -> bytes:
         """Pull a file from the head unit via the ADB SYNC RECV subprotocol."""
-        local_id, remote_id = await self._open_stream(b"sync:\x00")
+        eff_timeout = float(timeout or self.timeout)
+        idle_cap = min(eff_timeout, float(idle_timeout) if idle_timeout is not None else 20.0)
+        deadline = time.monotonic() + eff_timeout
+
+        def _next_wait() -> float:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise asyncio.TimeoutError()
+            return min(idle_cap, rem)
+
+        local_id: int | None = None
+        remote_id: int | None = None
+        saved_timeout = self.timeout
         try:
+            self.timeout = max(saved_timeout, idle_cap)
+            local_id, remote_id = await asyncio.wait_for(self._open_stream(b"sync:\x00"), timeout=_next_wait())
             path_bytes = remote_path.encode("utf-8")
             req = struct.pack("<4sI", SYNC_RECV, len(path_bytes)) + path_bytes
-            await self._write_stream_chunk(local_id, remote_id, req)
+            await asyncio.wait_for(self._write_stream_chunk(local_id, remote_id, req), timeout=_next_wait())
 
             buf = bytearray()
             out = bytearray()
             while True:
                 while len(buf) < 8:
-                    chunk = await self._read_stream_chunk(local_id, remote_id)
+                    chunk = await asyncio.wait_for(self._read_stream_chunk(local_id, remote_id), timeout=_next_wait())
                     if chunk is None:
                         raise Gen5wAdbError(f"EOF while pulling {remote_path}")
                     buf.extend(chunk)
@@ -487,7 +518,7 @@ class AsyncGen5wAdbClient:
                 if tag == SYNC_DONE:
                     break
                 while len(buf) < 8 + length:
-                    chunk = await self._read_stream_chunk(local_id, remote_id)
+                    chunk = await asyncio.wait_for(self._read_stream_chunk(local_id, remote_id), timeout=_next_wait())
                     if chunk is None:
                         raise Gen5wAdbError(f"Truncated SYNC DATA pulling {remote_path}")
                     buf.extend(chunk)
@@ -501,18 +532,38 @@ class AsyncGen5wAdbClient:
                     raise Gen5wAdbError(f"Unexpected SYNC tag {tag!r} pulling {remote_path}")
                 out.extend(payload)
 
-            await self._write_stream_chunk(local_id, remote_id, struct.pack("<4sI", SYNC_QUIT, 0))
+            await asyncio.wait_for(
+                self._write_stream_chunk(local_id, remote_id, struct.pack("<4sI", SYNC_QUIT, 0)),
+                timeout=min(5.0, max(0.5, deadline - time.monotonic())),
+            )
             return bytes(out)
+        except Exception:
+            await self.close()
+            raise
         finally:
-            await self._send(CMD_CLSE, local_id, remote_id)
+            self.timeout = saved_timeout
+            if local_id is not None and remote_id is not None and self._writer is not None:
+                try:
+                    await self._send(CMD_CLSE, local_id, remote_id)
+                except Exception:
+                    pass
 
     async def _run_stream(self, destination: bytes, timeout: float | None = None) -> bytes:
-        eff_timeout = timeout or self.timeout
+        eff_timeout = float(timeout or self.timeout)
+        deadline = time.monotonic() + eff_timeout
+        saved_timeout = self.timeout
         try:
-            local_id, remote_id = await asyncio.wait_for(self._open_stream(destination), timeout=eff_timeout)
+            self.timeout = max(saved_timeout, eff_timeout)
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise asyncio.TimeoutError()
+            local_id, remote_id = await asyncio.wait_for(self._open_stream(destination), timeout=rem)
             collected = bytearray()
             while True:
-                cmd, arg0, arg1, data = await asyncio.wait_for(self._recv_packet(), timeout=eff_timeout)
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise asyncio.TimeoutError()
+                cmd, arg0, arg1, data = await asyncio.wait_for(self._recv_packet(), timeout=rem)
                 if cmd == CMD_WRTE and arg1 == local_id:
                     collected.extend(data)
                     await self._send(CMD_OKAY, local_id, remote_id)
@@ -523,6 +574,8 @@ class AsyncGen5wAdbClient:
         except Exception:
             await self.close()
             raise
+        finally:
+            self.timeout = saved_timeout
 
     async def _open_stream(self, destination: bytes) -> tuple[int, int]:
         if len(destination) > self._maxdata:
@@ -2622,55 +2675,259 @@ def _build_kitkat_tail_cat(path: str, max_bytes: int = 262_144) -> str:
     )
 
 
+def _diagnostic_log_specs() -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """Return (file_specs, cmd_specs) for live head-unit ADB diagnostic capture."""
+    file_specs: list[tuple[str, str]] = [
+        ("installed.txt", "/data/hmgapi/installed.txt"),
+        ("services.status", "/data/hmgapi/state/services.status"),
+        ("keepawake.json", "/data/hmgapi/public/keepawake.json"),
+        ("openlink-keepawake.json", "/data/hmgapi/public/openlink-keepawake.json"),
+        ("install.log", "/data/hmgapi/install.log"),
+        ("hmgapi_wifi.log", "/data/hmgapi/logs/hmgapi/wifi.log"),
+        ("hmgapi_vehicle.log", "/data/hmgapi/logs/hmgapi/vehicle.log"),
+        ("hmgapi_log.log", "/data/hmgapi/logs/hmgapi/log.log"),
+        ("eq_engine_boot.log", "/data/hmgapi/logs/eq-engine/boot.log"),
+        ("eq_engine_output.txt", "/data/eqengine/state/output"),
+        ("eq_engine_output.log", "/data/eqengine/state/output.log"),
+        ("eq_engine_output.prev.log", "/data/eqengine/state/output.prev.log"),
+        ("eq_engine_resampler.log", "/dev/eqengine/resampler.log"),
+        ("synesthesiad.log", "/data/hmgapi/logs/synesthesia/synesthesiad.log"),
+        ("comfort_welcome.log", "/data/hmgapi/logs/hmgapi-comfort/welcome.log"),
+        (
+            "live_events.ndjson",
+            f"/data/hmgapi/mods-data/{MOD_ID}/telemetry/telemetry-live/events.ndjson",
+        ),
+        ("manager_update.log", "/data/nemesis/logs/manager/update.log"),
+        ("manager_network.log", "/data/nemesis/logs/manager/network.log"),
+        ("nemesis.log", "/data/nemesis/nemesis.log"),
+    ]
+    cmd_specs: list[tuple[str, str]] = [
+        ("nemesis_info.txt", "[ -x /system/xbin/nemesis ] && (nemesis version; nemesis pkg-list) || true"),
+        ("ps.txt", "ps"),
+        ("logcat_main.txt", "/system/bin/logcat -d -v threadtime -t 3000"),
+    ]
+    return file_specs, cmd_specs
+
+
+def _build_kitkat_gzip_diag_cmd(
+    remote_prefix: str,
+    marker: str,
+    file_specs: list[tuple[str, str]],
+    cmd_specs: list[tuple[str, str]],
+    tail_limit: int = 262_144,
+    chunk_bytes: int = 16_384,
+) -> str:
+    """Build a compact KitKat-safe root shell script that stages all logs into chunked gzip parts.
+
+    Stays well under KitKat adbd's 4096-byte CMD_OPEN MAX_PAYLOAD limit so all ~22 logs
+    can be compressed locally on the head unit (~10-15x smaller) and split into small
+    resumable 16 KB chunks transferred via ADB SYNC RECV (surviving lossy -72 dBm Wi-Fi
+    where monolithic transfers stall and lose all progress).
+    """
+    limit = max(4096, int(tail_limit))
+    cbytes = max(4096, int(chunk_bytes))
+    qp = shlex.quote(remote_prefix)
+    qm = shlex.quote(marker)
+    lines: list[str] = [
+        'G=/system/bin/gzip; [ -x "$G" ] || { echo NO_GZIP; exit 0; };',
+        f"B={qp}; R=\"$B.gz\"; M={qm}; L={limit}; rm -f \"$R\" \"$B\".*;",
+        (
+            'sz(){ set -- $(ls -l "$1" 2>/dev/null); S=""; '
+            'case "$5" in *-*) case "$4" in \'\'|*[!0-9]*) ;; *) S=$4 ;; esac ;; '
+            '*) case "$5" in \'\'|*[!0-9]*) ;; *) S=$5 ;; esac ;; esac; echo "$S"; };'
+        ),
+        (
+            'f(){ echo ""; echo "$M:$1"; P="$2"; [ -f "$P" ] || return 0; '
+            'SZ=$(sz "$P"); '
+            'if [ -n "$SZ" ] && [ "$SZ" -gt "$L" ]; then '
+            'SKIP=$(( (SZ - L) / 1024 )); '
+            'echo "... [truncated on-device from ${SZ} bytes to last ~${L} bytes] ..."; '
+            'dd if="$P" bs=1024 skip="$SKIP" 2>/dev/null; '
+            'else cat "$P" 2>/dev/null; fi; };'
+        ),
+        "(",
+    ]
+    for name, path in file_specs:
+        lines.append(f"f {shlex.quote(name)} {shlex.quote(path)};")
+    for name, cmd in cmd_specs:
+        lines.append(f'echo ""; echo "$M:"{shlex.quote(name)}; ({cmd}) 2>/dev/null;')
+    lines.append('echo ""; echo "$M:__END__";')
+    lines.append(
+        f') | "$G" -c > "$R" || exit 1; '
+        f'i=0; while :; do C="$B.$i"; dd if="$R" of="$C" bs={cbytes} skip=$i count=1 2>/dev/null; '
+        'CS=$(sz "$C"); if [ -z "$CS" ] || [ "$CS" -eq 0 ]; then rm -f "$C"; break; fi; '
+        'chmod 644 "$C"; echo "CHUNK:$i:$CS"; i=$((i+1)); done; rm -f "$R"; echo "OK"'
+    )
+    return " ".join(lines)
+
+
+def _parse_diag_bundle_stream(
+    raw_bytes: bytes,
+    marker: str,
+    *,
+    max_file_bytes: int = 1_500_000,
+) -> dict[str, bytes]:
+    """Split a decompressed marker-delimited diagnostic stream into per-file byte payloads."""
+    out: dict[str, bytes] = {}
+    prefix = f"{marker}:".encode("ascii")
+    # Split lines while preserving exact line endings inside file bodies.
+    cur_name: str | None = None
+    chunks: list[bytes] = []
+
+    def _flush() -> None:
+        if not cur_name or cur_name == "__END__":
+            return
+        body = b"".join(chunks)
+        # Strip the single leading/trailing separator newline injected by the shell wrapper.
+        if body.endswith(b"\r\n"):
+            body = body[:-2]
+        elif body.endswith(b"\n"):
+            body = body[:-1]
+        if not body or not body.strip():
+            return
+        if len(body) > max_file_bytes:
+            body = b"... [truncated to tail] ...\n" + body[-max_file_bytes:]
+        out[cur_name] = body
+
+    for line in raw_bytes.splitlines(keepends=True):
+        stripped = line.rstrip(b"\r\n")
+        if stripped.startswith(prefix):
+            _flush()
+            cur_name = stripped[len(prefix) :].decode("utf-8", errors="replace").strip()
+            chunks = []
+        elif cur_name is not None:
+            chunks.append(line)
+    _flush()
+    return out
+
+
 async def pull_diagnostic_logs_over_adb(
     host: str,
     port: int,
     *,
     max_file_bytes: int = 1_500_000,
     on_device_tail_bytes: int = 262_144,
+    skipped_out: list[str] | None = None,
 ) -> dict[str, bytes]:
-    """Pull live HMG-API, mod, NEMESIS, and logcat diagnostic files over Wireless ADB."""
+    """Pull live HMG-API, mod, NEMESIS, and logcat diagnostic files over Wireless ADB.
+
+    Fast path: stages and gzips all files locally on the head unit via /system/bin/gzip
+    and transfers a single compressed blob over ADB SYNC RECV (~10-15x less Wi-Fi traffic
+    than 22 uncompressed 4 KB stop-and-wait shell streams). Automatically falls back to
+    per-file streaming with strict wall-clock timeouts if gzip/SYNC is unavailable.
+    """
     tail_limit = max(4096, min(int(max_file_bytes), int(on_device_tail_bytes)))
+    file_specs, cmd_specs = _diagnostic_log_specs()
 
     def _root_file(path: str) -> str:
         return _wrap_root_sh(_build_kitkat_tail_cat(path, tail_limit))
 
-    # Order tiny fast snapshots first and potentially large logs last.
+    # Order tiny fast snapshots first and potentially large logs last (for fallback path).
+    fast_names = {"installed.txt", "services.status", "keepawake.json", "openlink-keepawake.json"}
     commands: list[tuple[str, str]] = [
-        ("installed.txt", _root_file("/data/hmgapi/installed.txt")),
-        ("services.status", _root_file("/data/hmgapi/state/services.status")),
-        ("keepawake.json", _root_file("/data/hmgapi/public/keepawake.json")),
-        ("openlink-keepawake.json", _root_file("/data/hmgapi/public/openlink-keepawake.json")),
-        ("nemesis_info.txt", "[ -x /system/xbin/nemesis ] && (nemesis version; nemesis pkg-list) || true"),
-        ("ps.txt", "ps"),
-        ("install.log", _root_file("/data/hmgapi/install.log")),
-        ("hmgapi_wifi.log", _root_file("/data/hmgapi/logs/hmgapi/wifi.log")),
-        ("hmgapi_vehicle.log", _root_file("/data/hmgapi/logs/hmgapi/vehicle.log")),
-        ("hmgapi_log.log", _root_file("/data/hmgapi/logs/hmgapi/log.log")),
-        ("eq_engine_boot.log", _root_file("/data/hmgapi/logs/eq-engine/boot.log")),
-        ("eq_engine_output.txt", _root_file("/data/eqengine/state/output")),
-        ("eq_engine_output.log", _root_file("/data/eqengine/state/output.log")),
-        ("eq_engine_output.prev.log", _root_file("/data/eqengine/state/output.prev.log")),
-        ("eq_engine_resampler.log", _root_file("/dev/eqengine/resampler.log")),
-        ("synesthesiad.log", _root_file("/data/hmgapi/logs/synesthesia/synesthesiad.log")),
-        ("comfort_welcome.log", _root_file("/data/hmgapi/logs/hmgapi-comfort/welcome.log")),
-        (
-            "live_events.ndjson",
-            _root_file(f"/data/hmgapi/mods-data/{MOD_ID}/telemetry/telemetry-live/events.ndjson"),
-        ),
-        ("manager_update.log", _root_file("/data/nemesis/logs/manager/update.log")),
-        ("manager_network.log", _root_file("/data/nemesis/logs/manager/network.log")),
-        ("nemesis.log", _root_file("/data/nemesis/nemesis.log")),
-        ("logcat_main.txt", "/system/bin/logcat -d -v threadtime -t 3000"),
+        (name, _root_file(path)) for name, path in file_specs if name in fast_names
     ]
+    commands.extend(cmd for cmd in cmd_specs if cmd[0] != "logcat_main.txt")
+    commands.extend(
+        (name, _root_file(path)) for name, path in file_specs if name not in fast_names
+    )
+    commands.extend(cmd for cmd in cmd_specs if cmd[0] == "logcat_main.txt")
+
     out: dict[str, bytes] = {}
     adb: AsyncGen5wAdbClient | None = AsyncGen5wAdbClient(host, port, timeout=20.0)
     await adb.__aenter__()
     try:
+        # Fast path: single-pass on-device gzip + resumable 16 KB ADB SYNC RECV chunks.
+        if hasattr(adb, "pull_bytes"):
+            nonce = secrets.token_hex(6)
+            marker = f"__GEN5W_DIAG_{nonce}__"
+            remote_prefix = f"/data/local/tmp/gen5w_diag_{nonce}"
+            stage_cmd = _wrap_root_sh(
+                _build_kitkat_gzip_diag_cmd(remote_prefix, marker, file_specs, cmd_specs, tail_limit=tail_limit)
+            )
+            stage_attempted = False
+            try:
+                stage_attempted = True
+                stage_resp = (await adb.shell(stage_cmd, timeout=30.0)).replace("\r", "").strip()
+                resp_lines = [ln.strip() for ln in stage_resp.splitlines() if ln.strip()]
+                chunks: list[tuple[int, int]] = []
+                for ln in resp_lines:
+                    if ln.startswith("CHUNK:"):
+                        parts = ln.split(":")
+                        if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+                            chunks.append((int(parts[1]), int(parts[2])))
+                if resp_lines and resp_lines[-1] == "OK" and chunks:
+                    gz_buf = bytearray()
+                    all_ok = True
+                    for idx, expected_sz in chunks:
+                        part_path = f"{remote_prefix}.{idx}"
+                        part_data: bytes | None = None
+                        for _attempt in range(4):
+                            if adb is None:
+                                adb = AsyncGen5wAdbClient(host, port, timeout=15.0)
+                                await adb.__aenter__()
+                            try:
+                                data = await adb.pull_bytes(part_path, timeout=12.0, idle_timeout=8.0)
+                                if len(data) == expected_sz:
+                                    part_data = data
+                                    break
+                            except Exception:
+                                try:
+                                    await adb.__aexit__(None, None, None)
+                                except Exception:
+                                    pass
+                                adb = None
+                        if part_data is None:
+                            all_ok = False
+                            break
+                        gz_buf.extend(part_data)
+                    if all_ok and gz_buf:
+                        decompressed = gzip.decompress(bytes(gz_buf))
+                        parsed = _parse_diag_bundle_stream(
+                            decompressed,
+                            marker,
+                            max_file_bytes=max_file_bytes,
+                        )
+                        if parsed:
+                            return parsed
+            except Exception:
+                try:
+                    if adb is not None:
+                        await adb.__aexit__(None, None, None)
+                except Exception:
+                    pass
+                adb = None
+            finally:
+                if stage_attempted:
+                    if adb is None:
+                        try:
+                            adb = AsyncGen5wAdbClient(host, port, timeout=15.0)
+                            await adb.__aenter__()
+                        except Exception:
+                            adb = None
+                    if adb is not None:
+                        try:
+                            await adb.shell(
+                                _wrap_root_sh(f"rm -f {shlex.quote(remote_prefix)}.*"),
+                                timeout=8.0,
+                            )
+                        except Exception:
+                            pass
+            if adb is None:
+                adb = AsyncGen5wAdbClient(host, port, timeout=20.0)
+                try:
+                    await adb.__aenter__()
+                except Exception:
+                    adb = None
+                    return out
+
+        # Fallback path: per-file streaming with wall-clock timeout and socket recovery.
         for name, cmd in commands:
             try:
                 text = await adb.shell(cmd, timeout=20.0)
             except Exception:
+                if skipped_out is not None:
+                    skipped_out.append(name)
                 # Never reuse a socket after a mid-stream timeout or framing error.
                 try:
                     await adb.__aexit__(None, None, None)
