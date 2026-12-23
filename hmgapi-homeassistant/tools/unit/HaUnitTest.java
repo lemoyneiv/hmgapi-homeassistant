@@ -60,6 +60,7 @@ public final class HaUnitTest {
         testKeepAwakePeerLeaseAndServiceWakeThrottle();
         testTelemetryShutdownFlushAndColdBootRecovery();
         testBvm02HandoffReaderAndWatermarking();
+        testIg3ClimateController();
 
         System.out.println("HaUnitTest: " + passed + " passed, " + failed + " failed");
         if (failed > 0) {
@@ -1085,6 +1086,220 @@ public final class HaUnitTest {
         } finally {
             deleteRec(tmp);
         }
+    }
+
+    private static final class FakeClimateBus implements Ig3ClimateController.CarBus {
+        Boolean bodyBusSupported = Boolean.TRUE;
+        volatile boolean ig3On = false;
+        int wakeOnRelayMode = 0; // -1 = never wake (bus asleep)
+        volatile int evReady = 0;
+        volatile int gear = 0;
+        volatile int bmsFault = 0;
+        volatile float hvSoc = 72.0f;
+        volatile int blower = 0;
+        volatile int blowerOnStart = 4;
+        volatile boolean shuttingDown = false;
+        volatile boolean persistentFlag = false;
+        int wakeProbes = 0;
+        int ig3OnCalls = 0;
+        int ig3OffCalls = 0;
+        int climateStartCalls = 0;
+        int climateStopCalls = 0;
+        int climateStopEndCalls = 0;
+        int lastStartTempCode = -1;
+        boolean lastStartDefrost = false;
+        int lastRelayRequested = -1;
+        int keepAwakeMins = 0;
+        boolean dropIg3OnceDuringWatch = false;
+        boolean simulateDriverTakeoverDuringWatch = false;
+        int watchChecksSeen = 0;
+
+        @Override public Boolean isBodyBusSupported() { return bodyBusSupported; }
+        @Override public void sendBusWakeProbe() { wakeProbes++; }
+        @Override public boolean isIg3On() { return ig3On; }
+
+        @Override
+        public void setIg3(boolean on, int relayMode) {
+            if (on) {
+                ig3OnCalls++;
+                lastRelayRequested = relayMode;
+                if (wakeOnRelayMode >= 0 && relayMode == wakeOnRelayMode) {
+                    ig3On = true;
+                }
+            } else {
+                ig3OffCalls++;
+                ig3On = false;
+            }
+        }
+
+        @Override public int getEvReady() { return evReady; }
+        @Override public int getGearPosition() { return gear; }
+        @Override public int getBmsFault() { return bmsFault; }
+        @Override public float getHvSocPct() { return hvSoc; }
+
+        @Override
+        public int getBlowerLevel() {
+            watchChecksSeen++;
+            if (dropIg3OnceDuringWatch && watchChecksSeen == 2) {
+                dropIg3OnceDuringWatch = false;
+                ig3On = false;
+            }
+            if (simulateDriverTakeoverDuringWatch && watchChecksSeen >= 3) {
+                simulateDriverTakeoverDuringWatch = false;
+                evReady = 1;
+            }
+            return blower;
+        }
+
+        @Override
+        public void sendClimateStart(int tempCode, boolean defrost) {
+            climateStartCalls++;
+            lastStartTempCode = tempCode;
+            lastStartDefrost = defrost;
+            blower = blowerOnStart;
+        }
+
+        @Override
+        public void sendClimateStop() {
+            climateStopCalls++;
+            blower = 0;
+        }
+
+        @Override
+        public void sendClimateStopEnd() {
+            climateStopEndCalls++;
+        }
+
+        @Override public boolean isSystemShuttingDown() { return shuttingDown; }
+        @Override public void requestKeepAwakeMinutes(int minutes) { keepAwakeMins = Math.max(keepAwakeMins, minutes); }
+        @Override public void onClimateStateChanged(boolean running, int blowerLevel, String detail) {}
+        @Override public void setPersistentIg3Flag(boolean active) { persistentFlag = active; }
+        @Override public boolean hasPersistentIg3Flag() { return persistentFlag; }
+
+        @Override
+        public void sleepMs(long ms) {
+            try { Thread.sleep(Math.min(ms, 5L)); } catch (InterruptedException ignored) {}
+        }
+
+        @Override public long nowMs() { return System.currentTimeMillis(); }
+        @Override public void log(String msg) {}
+    }
+
+    private static void testIg3ClimateController() throws Exception {
+        // Temperature encoding parity: 17C->6, 22C->16, 27C->26, clamped outside range
+        checkEq("temp 17C -> 6", Integer.valueOf(6), Integer.valueOf(Ig3ClimateController.celsiusToTempCode(17.0)));
+        checkEq("temp 22C -> 16", Integer.valueOf(16), Integer.valueOf(Ig3ClimateController.celsiusToTempCode(22.0)));
+        checkEq("temp 27C -> 26", Integer.valueOf(26), Integer.valueOf(Ig3ClimateController.celsiusToTempCode(27.0)));
+        checkEq("temp 10C clamped -> 6", Integer.valueOf(6), Integer.valueOf(Ig3ClimateController.celsiusToTempCode(10.0)));
+        checkEq("temp NaN -> default 16", Integer.valueOf(16), Integer.valueOf(Ig3ClimateController.celsiusToTempCode(Double.NaN)));
+
+        // 1. Parked happy path: wakes IG3 on relay mode 0, live re-targets temp/defrost, then stops & tears down IG3
+        FakeClimateBus b1 = new FakeClimateBus();
+        Ig3ClimateController c1 = new Ig3ClimateController(b1, 2L, 0L, 40L, 5L, 2, 2, 2);
+        Ig3ClimateController.ActionResult r1 = c1.startClimate(22.0, false, 10);
+        check("parked start ok", r1.ok);
+        check("parked start asserts IG3", b1.ig3OnCalls >= 1 && b1.ig3On);
+        checkEq("parked start relay=0", Integer.valueOf(0), Integer.valueOf(b1.lastRelayRequested));
+        checkEq("parked start tempCode=16", Integer.valueOf(16), Integer.valueOf(b1.lastStartTempCode));
+        check("parked start extended keep-awake", b1.keepAwakeMins >= 15);
+        check("parked start set crash flag", b1.persistentFlag);
+
+        // Live re-target while running does NOT tear down IG3
+        int ig3OffBeforeUpdate = b1.ig3OffCalls;
+        Ig3ClimateController.ActionResult upd = c1.startClimate(24.5, true, 15);
+        check("live re-target ok", upd.ok);
+        checkEq("live re-target tempCode=21", Integer.valueOf(21), Integer.valueOf(b1.lastStartTempCode));
+        check("live re-target defrost=true", b1.lastStartDefrost);
+        checkEq("live re-target kept IG3 untouched", Integer.valueOf(ig3OffBeforeUpdate), Integer.valueOf(b1.ig3OffCalls));
+
+        Ig3ClimateController.ActionResult stop1 = c1.stopClimate();
+        check("stop ok", stop1.ok);
+        check("stop called sendClimateStop", b1.climateStopCalls == 1);
+        check("stop called sendClimateStopEnd", b1.climateStopEndCalls == 1);
+        check("stop released IG3", b1.ig3OffCalls == 1 && !b1.ig3On);
+        check("stop cleared crash flag", !b1.persistentFlag);
+
+        // 2. Fallback across relay modes {0, 3, 1}: mode 0 fails, mode 3 succeeds
+        FakeClimateBus b2 = new FakeClimateBus();
+        b2.wakeOnRelayMode = 3;
+        Ig3ClimateController c2 = new Ig3ClimateController(b2, 2L, 0L, 40L, 5L, 2, 2, 2);
+        Ig3ClimateController.ActionResult r2 = c2.startClimate(21.0, false, 10);
+        check("relay fallback mode 3 ok", r2.ok);
+        checkEq("relay fallback ended on mode 3", Integer.valueOf(3), Integer.valueOf(b2.lastRelayRequested));
+        c2.stopClimate();
+        check("relay fallback teardown released IG3", b2.ig3OffCalls == 1 && !b2.ig3On);
+
+        // 3. Sleeping CAN bus (all 3 relay modes fail): returns ERR, tears down IG3, never sends climate start
+        FakeClimateBus b3 = new FakeClimateBus();
+        b3.wakeOnRelayMode = -1;
+        b3.bodyBusSupported = Boolean.FALSE;
+        Ig3ClimateController c3 = new Ig3ClimateController(b3, 2L, 0L, 40L, 5L, 2, 2, 2);
+        Ig3ClimateController.ActionResult r3 = c3.startClimate(22.0, false, 10);
+        check("sleeping bus rejected", !r3.ok);
+        check("sleeping bus tried all 3 relay modes", b3.ig3OnCalls == 3);
+        checkEq("sleeping bus never sent climate start", Integer.valueOf(0), Integer.valueOf(b3.climateStartCalls));
+        check("sleeping bus cleaned up IG3 & flag", b3.ig3OffCalls == 1 && !b3.persistentFlag);
+
+        // 4. Safety preconditions: not in Park, HV SoC < 20%, BMS fault -> all blocked & IG3 released
+        FakeClimateBus bPark = new FakeClimateBus();
+        bPark.gear = 3; // Drive
+        Ig3ClimateController cPark = new Ig3ClimateController(bPark, 2L, 0L, 40L, 5L, 2, 2, 2);
+        check("not in Park blocked", !cPark.startClimate(22.0, false, 10).ok);
+        check("not in Park never sent start & released IG3", bPark.climateStartCalls == 0 && bPark.ig3OffCalls == 1 && !bPark.persistentFlag);
+
+        FakeClimateBus bSoc = new FakeClimateBus();
+        bSoc.hvSoc = 18.0f;
+        Ig3ClimateController cSoc = new Ig3ClimateController(bSoc, 2L, 0L, 40L, 5L, 2, 2, 2);
+        check("low HV SoC blocked", !cSoc.startClimate(22.0, false, 10).ok);
+        check("low HV SoC never sent start & released IG3", bSoc.climateStartCalls == 0 && bSoc.ig3OffCalls == 1);
+
+        FakeClimateBus bFlt = new FakeClimateBus();
+        bFlt.bmsFault = 1;
+        Ig3ClimateController cFlt = new Ig3ClimateController(bFlt, 2L, 0L, 40L, 5L, 2, 2, 2);
+        check("BMS fault blocked", !cFlt.startClimate(22.0, false, 10).ok);
+        check("BMS fault never sent start & released IG3", bFlt.climateStartCalls == 0 && bFlt.ig3OffCalls == 1);
+
+        // 5. Driver handoff + IG3 keepalive during active run:
+        //    First stock drops IG3 (supervisor re-asserts it), then driver turns car ON (evReady=1):
+        //    supervisor sends stopEnd ONLY, leaves blower & IG3 ON!
+        FakeClimateBus b5 = new FakeClimateBus();
+        b5.dropIg3OnceDuringWatch = true;
+        b5.simulateDriverTakeoverDuringWatch = true;
+        Ig3ClimateController c5 = new Ig3ClimateController(b5, 2L, 0L, 40L, 5L, 2, 2, 2);
+        check("handoff start ok", c5.startClimate(22.0, false, 10).ok);
+        c5.awaitSupervisorForTest(2000L);
+        check("supervisor exited after driver takeover", !c5.isSessionActive());
+        check("keepalive re-asserted IG3 after stock drop", b5.ig3OnCalls >= 2);
+        checkEq("driver handoff sent stopEnd", Integer.valueOf(1), Integer.valueOf(b5.climateStopEndCalls));
+        checkEq("driver handoff did NOT stop driver's blower", Integer.valueOf(0), Integer.valueOf(b5.climateStopCalls));
+        checkEq("driver handoff did NOT pull IG3 off", Integer.valueOf(0), Integer.valueOf(b5.ig3OffCalls));
+        check("driver handoff cleared persistent flag", !b5.persistentFlag);
+
+        // 6. Startup crash recovery: lingering flag with car OFF cleans up; with car ON skips IG3 teardown
+        FakeClimateBus bRecOff = new FakeClimateBus();
+        bRecOff.persistentFlag = true;
+        bRecOff.ig3On = true;
+        Ig3ClimateController cRecOff = new Ig3ClimateController(bRecOff, 2L, 0L, 40L, 5L, 2, 2, 2);
+        check("boot recovery ran (car OFF)", cRecOff.recoverInterruptedSessionIfNeeded());
+        check("boot recovery cleared request + IG3 + flag",
+                bRecOff.climateStopEndCalls == 1 && bRecOff.ig3OffCalls == 1 && !bRecOff.persistentFlag);
+
+        FakeClimateBus bRecOn = new FakeClimateBus();
+        bRecOn.persistentFlag = true;
+        bRecOn.evReady = 1;
+        bRecOn.ig3On = true;
+        Ig3ClimateController cRecOn = new Ig3ClimateController(bRecOn, 2L, 0L, 40L, 5L, 2, 2, 2);
+        check("boot recovery ran (car ON)", cRecOn.recoverInterruptedSessionIfNeeded());
+        check("boot recovery (car ON) left IG3 untouched", bRecOn.ig3OffCalls == 0 && !bRecOn.persistentFlag);
+
+        // 7. Car already ON fast path: sends direct HSCAN start/stop without touching IG3
+        FakeClimateBus bOn = new FakeClimateBus();
+        bOn.evReady = 1;
+        Ig3ClimateController cOn = new Ig3ClimateController(bOn, 2L, 0L, 40L, 5L, 2, 2, 2);
+        check("car ON start ok", cOn.startClimate(22.0, false, 10).ok);
+        check("car ON start untouched IG3", bOn.ig3OnCalls == 0 && bOn.climateStartCalls == 1 && !cOn.isSessionActive());
+        check("car ON stop ok", cOn.stopClimate().ok);
+        check("car ON stop untouched IG3", bOn.ig3OffCalls == 0 && bOn.climateStopCalls == 1);
     }
 
     private static void deleteRec(File f) {

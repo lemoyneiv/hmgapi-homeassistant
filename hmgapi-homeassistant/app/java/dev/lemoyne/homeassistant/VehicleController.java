@@ -265,7 +265,8 @@ public final class VehicleController {
                         .put("on", on)
                         .put("defrost", params.optBoolean("defrost", false));
                 if (params.has("temp_c")) req.put("temp_c", params.optDouble("temp_c"));
-                JSONObject r = HaDaemon.callLoopback(req, 5000);
+                if (params.has("duration_min")) req.put("duration_min", params.optInt("duration_min", 15));
+                JSONObject r = HaDaemon.callLoopback(req, 35000);
                 boolean ok = r != null && r.optBoolean("ok", false);
                 return ack(cmdId, action, ok, ok ? "OK" : "HSCAN_ERR", r != null ? r.optString("detail") : "daemon unreachable");
             }

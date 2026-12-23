@@ -33,6 +33,7 @@ for cls in \
     DarkStandbyController \
     TelemetryRecorder \
     Bvm02HandoffReader \
+    Ig3ClimateController \
     TarGzArchive; do
     has "apk contains $cls" "Ldev/lemoyne/homeassistant/$cls;" "$DEX_STRINGS"
 done

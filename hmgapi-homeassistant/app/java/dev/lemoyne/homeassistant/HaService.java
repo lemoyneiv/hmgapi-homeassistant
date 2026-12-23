@@ -354,7 +354,15 @@ public final class HaService extends Service {
             }
             publishUiSnapshot(loadConfig(), HomeWifiRoute.sample());
         } else if ("command".equals(type)) {
-            executeAndAckCommand(ws, cfg, msg);
+            final JSONObject liveCmd = msg;
+            Thread cmdThread = new Thread("HmgHaCmd") {
+                @Override
+                public void run() {
+                    executeAndAckCommand(ws, cfg, liveCmd);
+                }
+            };
+            cmdThread.setDaemon(true);
+            cmdThread.start();
         }
     }
 

@@ -20,6 +20,7 @@ javac --release 8 -Xlint:-options -d "$T" \
     "$MOD/app/java/dev/lemoyne/homeassistant/HaKeepAwakePolicy.java" \
     "$MOD/app/java/dev/lemoyne/homeassistant/HaWebSocketClient.java" \
     "$MOD/app/java/dev/lemoyne/homeassistant/Bvm02HandoffReader.java" \
+    "$MOD/app/java/dev/lemoyne/homeassistant/Ig3ClimateController.java" \
     "$HERE/HaUnitTest.java"
 
 java -cp "$T" dev.lemoyne.homeassistant.HaUnitTest

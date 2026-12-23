@@ -29,6 +29,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.TimeZone;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Privileged root daemon ({@code uid=0}) for {@code hmgapi-homeassistant}.
@@ -42,20 +43,21 @@ import java.util.TimeZone;
  *   <li>Publishes the 12V-safe Dark Standby peer keep-awake lease to {@code hmgapi.wifi}
  *       ({@code /data/hmgapi/public/openlink-keepawake.json}), delegating physical MICOM
  *       {@code requestPwrKeepStart/Stop(1)} and LCD blanking exclusively to {@code hmgapi.wifi}.</li>
- *   <li>Executes privileged Micom &amp; {@code tm_hscan_service} Binder calls (locks, HVAC, wake timer,
- *       and HSCAN Binder signature inspection).</li>
+ *   <li>Executes privileged Micom &amp; {@code tm_hscan_service} Binder calls (locks, IG3-supervised HVAC,
+ *       wake timer, and HSCAN Binder signature inspection).</li>
  * </ul>
  */
 public final class HaDaemon {
 
     public static final String TAG = "HmgHa";
-    public static final String VERSION = "0.1.19";
+    public static final String VERSION = "0.1.20";
     public static final int LOOPBACK_PORT = 45821;
 
     public static final File DATA_DIR = new File("/data/hmgapi/mods-data/hmgapi-homeassistant");
     public static final File CONFIG_VAULT_FILE = new File(DATA_DIR, "config.json");
     public static final File TELEMETRY_DIR = new File(DATA_DIR, "telemetry");
     public static final File BVM02_WATERMARK_FILE = new File(DATA_DIR, Bvm02HandoffReader.WATERMARK_FILENAME);
+    public static final File IG3_CLIMATE_FLAG_FILE = new File(DATA_DIR, "ig3_climate_active.flag");
     public static final File STATE_JSON_FILE = new File("/data/hmgapi/public/state.json");
     public static final File HMG_KEEPAWAKE_FILE = new File("/data/hmgapi/public/keepawake.json");
     public static final File PEER_KEEPAWAKE_FILE = new File("/data/hmgapi/public/openlink-keepawake.json");
@@ -64,6 +66,8 @@ public final class HaDaemon {
     public static final File DROPBOX_DIR = new File("/data/system/dropbox");
 
     private static final Object LOCK = new Object();
+    private static final AtomicInteger activeLoopbackClients = new AtomicInteger(0);
+    private static final int MAX_LOOPBACK_CLIENTS = 12;
     private static final Map<String, IBinder> cachedRawBinders = new HashMap<String, IBinder>();
     private static final Map<String, Object> cachedProxies = new HashMap<String, Object>();
     private static final Map<String, Boolean> loggedBinderFailures = new HashMap<String, Boolean>();
@@ -71,6 +75,7 @@ public final class HaDaemon {
             new BinderClassResolver.MotorPowerTracker();
 
     private static TelemetryRecorder recorder;
+    private static Ig3ClimateController climateController;
 
     // Live vehicle & GPS cache updated by Binder + HaService LocationManager
     private static volatile double latestGpsLat = Double.NaN;
@@ -141,6 +146,7 @@ public final class HaDaemon {
         setDirOwnerOnly(DATA_DIR);
 
         recorder = new TelemetryRecorder(TELEMETRY_DIR);
+        climateController = new Ig3ClimateController(createClimateCarBus());
         String model = readModelPrefix();
         recorder.configure("standard", true, model, readSystemProp("ro.build.id"), VERSION, readModsSignature(), "");
         try {
@@ -149,9 +155,29 @@ public final class HaDaemon {
                 Log.i(TAG, "[hmgapi-homeassistant] recovered interrupted telemetry segment into spool");
             }
         } catch (Throwable ignored) {}
+        if (IG3_CLIMATE_FLAG_FILE.isFile()) {
+            Thread recoveryThread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Thread.sleep(5000L);
+                        if (climateController != null) {
+                            climateController.recoverInterruptedSessionIfNeeded();
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            }, "HmgHaIg3Recover");
+            recoveryThread.setDaemon(true);
+            recoveryThread.start();
+        }
         Runtime.getRuntime().addShutdownHook(new Thread(new Runnable() {
             @Override
             public void run() {
+                try {
+                    if (climateController != null && climateController.isSessionActive()) {
+                        climateController.stopClimate();
+                    }
+                } catch (Throwable ignored) {}
                 try {
                     if (recorder != null && recorder.hasActiveSegment()) {
                         recorder.flushAndCloseSegment(
@@ -746,7 +772,23 @@ public final class HaDaemon {
                     srv = new ServerSocket(LOOPBACK_PORT, 16, InetAddress.getByName("127.0.0.1"));
                     while (true) {
                         final Socket c = srv.accept();
-                        handleClient(c);
+                        if (activeLoopbackClients.get() >= MAX_LOOPBACK_CLIENTS) {
+                            handleClient(c);
+                            continue;
+                        }
+                        activeLoopbackClients.incrementAndGet();
+                        Thread worker = new Thread(new Runnable() {
+                            @Override
+                            public void run() {
+                                try {
+                                    handleClient(c);
+                                } finally {
+                                    activeLoopbackClients.decrementAndGet();
+                                }
+                            }
+                        }, "HmgHaIpc");
+                        worker.setDaemon(true);
+                        worker.start();
                     }
                 } catch (Throwable e) {
                     Log.e(TAG, "[hmgapi-homeassistant] loopback server error: " + e.getMessage());
@@ -908,7 +950,8 @@ public final class HaDaemon {
                 boolean on = req.optBoolean("on", true);
                 double tempC = req.optDouble("temp_c", Double.NaN);
                 boolean defrost = req.optBoolean("defrost", false);
-                String res = actuateClimatePrivileged(on, tempC, defrost);
+                int durationMin = req.optInt("duration_min", Ig3ClimateController.DEFAULT_DURATION_MIN);
+                String res = actuateClimatePrivileged(on, tempC, defrost, durationMin);
                 return new JSONObject().put("ok", res.startsWith("OK")).put("detail", res).toString();
             }
             if ("actuate_wheel_heat".equals(op)) {
@@ -989,6 +1032,9 @@ public final class HaDaemon {
         if (liveRemainChgMin >= 0) o.put("remain_charge_min", liveRemainChgMin);
         if (liveDoorsLocked >= 0) o.put("doors_locked", liveDoorsLocked == 1);
         if (liveHvacOn >= 0) o.put("hvac_on", liveHvacOn > 0);
+        if (climateController != null && climateController.isSessionActive()) {
+            o.put("ig3_climate_active", true);
+        }
         if (liveWheelHeat >= 0) o.put("tmu_wheel_heat", liveWheelHeat > 0);
         if (liveCabinSetTemp >= 0) o.put("cabin_set_temp_raw", liveCabinSetTemp);
         if (liveAcTargetSoc >= 50) o.put("ac_target_soc", liveAcTargetSoc);
@@ -1016,40 +1062,247 @@ public final class HaDaemon {
         return (ok ? "OK " : "ERR ") + (lock ? "LOCK" : "UNLOCK") + " (tmu=" + tmu + ", bcm=" + bcm + ")";
     }
 
-    private static String actuateClimatePrivileged(boolean on, double tempC, boolean defrost) {
-        List<String> steps = new ArrayList<String>();
-        Object hs = getBinderProxy("tm_hscan_service");
-        if (hs != null) {
-            if (!on) {
+    private static String actuateClimatePrivileged(boolean on, double tempC, boolean defrost, int durationMin) {
+        if (climateController == null) {
+            climateController = new Ig3ClimateController(createClimateCarBus());
+        }
+        Ig3ClimateController.ActionResult r = on
+                ? climateController.startClimate(tempC, defrost, durationMin)
+                : climateController.stopClimate();
+        return (r.ok ? "OK " : "ERR ") + r.detail;
+    }
+
+    private static String resolveHkmcServiceName(String fieldName, String fallback) {
+        try {
+            Class<?> cls = BinderClassResolver.resolveFrameworkClass("com.hkmc.Service");
+            Object val = cls.getField(fieldName).get(null);
+            if (val instanceof String && !((String) val).isEmpty()) {
+                return (String) val;
+            }
+        } catch (Throwable ignored) {}
+        return fallback;
+    }
+
+    private static Ig3ClimateController.CarBus createClimateCarBus() {
+        final String hevSvcName = resolveHkmcServiceName("HEV_SERVICE", "com.hkmc.micom.hev");
+        final String bcmSvcName = resolveHkmcServiceName("BCM_SERVICE", "com.hkmc.micom.bcm");
+        return new Ig3ClimateController.CarBus() {
+            @Override
+            public Boolean isBodyBusSupported() {
                 try {
-                    // TM_HSCANServiceEV.requestImmediatelyAirCon(whereFrom=1, reqType=1[STOP], tempSet=0, isDefrostOn=false)
-                    hs.getClass().getMethod("requestImmediatelyAirCon", int.class, int.class, int.class, boolean.class)
-                            .invoke(hs, Integer.valueOf(1), Integer.valueOf(1), Integer.valueOf(0), Boolean.FALSE);
-                    steps.add("hscanImmediateStop=OK");
-                } catch (Throwable ignored) {}
+                    Object bcm = getBinderProxy(bcmSvcName);
+                    if (bcm == null) return null;
+                    Object v = bcm.getClass().getMethod("isSupportMMCAN").invoke(bcm);
+                    return (v instanceof Boolean) ? (Boolean) v : null;
+                } catch (Throwable ignored) {
+                    return null;
+                }
+            }
+
+            @Override
+            public void sendBusWakeProbe() {
+                Object bcm = getBinderProxy(bcmSvcName);
+                if (bcm == null) return;
+                Boolean mmcan = isBodyBusSupported();
+                if (!Boolean.FALSE.equals(mmcan)) {
+                    try {
+                        bcm.getClass().getMethod("requestPreCranking", boolean.class)
+                                .invoke(bcm, Boolean.TRUE);
+                    } catch (Throwable ignored) {}
+                }
                 try {
-                    hs.getClass().getMethod("requestAirConUnitControl", boolean.class).invoke(hs, Boolean.FALSE);
-                    steps.add("hscanUnit=off");
-                } catch (Throwable ignored) {}
-            } else {
-                int tempCode = !Double.isNaN(tempC) ? celsiusToHscanCode(tempC) : 16; // 0x10 = 22.0C / 72F
-                try {
-                    // TM_HSCANServiceEV.requestImmediatelyAirCon(whereFrom=1, reqType=0[START], tempSet=tempCode, isDefrostOn=defrost)
-                    hs.getClass().getMethod("requestImmediatelyAirCon", int.class, int.class, int.class, boolean.class)
-                            .invoke(hs, Integer.valueOf(1), Integer.valueOf(0), Integer.valueOf(tempCode), Boolean.valueOf(defrost));
-                    steps.add("hscanImmediateStart=OK(tempCode=" + tempCode + ",defrost=" + defrost + ")");
+                    bcm.getClass().getMethod("requestVehicleStatusReq", byte.class)
+                            .invoke(bcm, Byte.valueOf((byte) 1));
                 } catch (Throwable ignored) {}
             }
-        }
-        String tmu = invokeVoidBooleanBinder("com.hkmc.micom.tmu", "requestAirConOnOff", on);
-        steps.add("tmuAirCon=" + tmu);
-        if (!on || defrost) {
-            String htr = invokeVoidBooleanBinder("com.hkmc.micom.tmu", "requestHTROnOff", on && defrost);
-            steps.add("tmuHTR=" + htr);
-        }
-        boolean ok = "OK".equals(tmu) || steps.toString().contains("hscan");
-        liveHvacOn = on ? 1 : 0;
-        return (ok ? "OK " : "ERR ") + steps.toString();
+
+            @Override
+            public boolean isIg3On() {
+                try {
+                    Object hev = getBinderProxy(hevSvcName);
+                    if (hev == null) return false;
+                    Object v = hev.getClass().getMethod("getLastIGN3Status").invoke(hev);
+                    return (v instanceof Boolean) && ((Boolean) v).booleanValue();
+                } catch (Throwable ignored) {
+                    return false;
+                }
+            }
+
+            @Override
+            public void setIg3(boolean on, int relayMode) throws Exception {
+                Object hs = getBinderProxy("tm_hscan_service");
+                Object hev = getBinderProxy(hevSvcName);
+                if (on) {
+                    if (hs == null) throw new IllegalStateException("tm_hscan_service unavailable");
+                    if (hev == null) throw new IllegalStateException(hevSvcName + " unavailable");
+                    hs.getClass().getMethod("sendIG3RlyMode", byte.class)
+                            .invoke(hs, Byte.valueOf((byte) relayMode));
+                    hs.getClass().getMethod("requestTMUIG3DrvState", int.class)
+                            .invoke(hs, Integer.valueOf(1));
+                    hev.getClass().getMethod("reqEVIG3Change", boolean.class)
+                            .invoke(hev, Boolean.TRUE);
+                    return;
+                }
+                Exception first = null;
+                if (hev != null) {
+                    try {
+                        hev.getClass().getMethod("reqEVIG3Change", boolean.class)
+                                .invoke(hev, Boolean.FALSE);
+                    } catch (Exception e) {
+                        first = e;
+                    }
+                }
+                sleepMs(1000L);
+                if (hs != null) {
+                    try {
+                        hs.getClass().getMethod("sendIG3RlyMode", byte.class)
+                                .invoke(hs, Byte.valueOf((byte) 0));
+                    } catch (Exception e) {
+                        if (first == null) first = e;
+                    }
+                    try {
+                        hs.getClass().getMethod("requestTMUIG3DrvState", int.class)
+                                .invoke(hs, Integer.valueOf(0));
+                    } catch (Exception e) {
+                        if (first == null) first = e;
+                    }
+                }
+                if (first != null) throw first;
+            }
+
+            @Override
+            public int getEvReady() {
+                if (liveIgnOn) return 1;
+                Object hs = getBinderProxy("tm_hscan_service");
+                int rdy = hs != null ? invokeInt(hs, "getEvRdy", -1) : -1;
+                if (rdy == 0 || rdy == 1) return rdy;
+                return -1;
+            }
+
+            @Override
+            public int getGearPosition() {
+                Object hs = getBinderProxy("tm_hscan_service");
+                return hs != null ? invokeInt(hs, "getGearPosition", -1) : -1;
+            }
+
+            @Override
+            public int getBmsFault() {
+                Object hs = getBinderProxy("tm_hscan_service");
+                return hs != null ? invokeInt(hs, "getCfBmsFlt", -1) : -1;
+            }
+
+            @Override
+            public float getHvSocPct() {
+                Object hs = getBinderProxy("tm_hscan_service");
+                if (hs != null) {
+                    float pct = invokeFloat(hs, "remainBatteryPercentage", Float.NaN);
+                    if (!Float.isNaN(pct) && pct >= 0f && pct <= 100f) {
+                        return pct;
+                    }
+                }
+                return liveHvSoc;
+            }
+
+            @Override
+            public int getBlowerLevel() {
+                Object hs = getBinderProxy("tm_hscan_service");
+                return hs != null ? invokeInt(hs, "getAirConOnOffStatus", -1) : -1;
+            }
+
+            @Override
+            public void sendClimateStart(int tempCode, boolean defrost) throws Exception {
+                Object hs = getBinderProxy("tm_hscan_service");
+                if (hs == null) throw new IllegalStateException("tm_hscan_service unavailable");
+                hs.getClass().getMethod("requestImmediatelyAirCon", int.class, int.class, int.class, boolean.class)
+                        .invoke(hs, Integer.valueOf(1), Integer.valueOf(0), Integer.valueOf(tempCode), Boolean.valueOf(defrost));
+            }
+
+            @Override
+            public void sendClimateStop() throws Exception {
+                Object hs = getBinderProxy("tm_hscan_service");
+                if (hs == null) throw new IllegalStateException("tm_hscan_service unavailable");
+                hs.getClass().getMethod("requestImmediatelyAirCon", int.class, int.class, int.class, boolean.class)
+                        .invoke(hs, Integer.valueOf(1), Integer.valueOf(1), Integer.valueOf(0), Boolean.FALSE);
+            }
+
+            @Override
+            public void sendClimateStopEnd() throws Exception {
+                Object hs = getBinderProxy("tm_hscan_service");
+                if (hs == null) throw new IllegalStateException("tm_hscan_service unavailable");
+                hs.getClass().getMethod("requestImmediatelyAirCon", int.class, int.class, int.class, boolean.class)
+                        .invoke(hs, Integer.valueOf(0), Integer.valueOf(1), Integer.valueOf(0), Boolean.FALSE);
+            }
+
+            @Override
+            public boolean isSystemShuttingDown() {
+                return livePwrSt == 7 || livePwrSt == 255;
+            }
+
+            @Override
+            public void requestKeepAwakeMinutes(int minutes) {
+                int mins = Math.max(1, Math.min(60, minutes));
+                long nowEl = SystemClock.elapsedRealtime();
+                long targetUntil = nowEl + (mins * 60_000L);
+                if (targetUntil > manualStayAwakeUntilElapsedMs) {
+                    manualStayAwakeUntilElapsedMs = targetUntil;
+                    manualSleepRequested = false;
+                    if (livePwrSt != 6 && livePwrSt != 7 && livePwrSt != 255) {
+                        leaseExpiredThisPark = false;
+                    }
+                    lastLeaseWriteElapsedMs = 0L;
+                }
+            }
+
+            @Override
+            public void onClimateStateChanged(boolean running, int blowerLevel, String detail) {
+                if (running) {
+                    liveHvacOn = blowerLevel > 0 ? blowerLevel : 1;
+                } else {
+                    int b = getBlowerLevel();
+                    liveHvacOn = b >= 0 ? b : 0;
+                }
+            }
+
+            @Override
+            public void setPersistentIg3Flag(boolean active) {
+                try {
+                    if (active) {
+                        DATA_DIR.mkdirs();
+                        FileOutputStream fos = new FileOutputStream(IG3_CLIMATE_FLAG_FILE);
+                        try {
+                            fos.write((Long.toString(System.currentTimeMillis()) + "\n").getBytes("UTF-8"));
+                        } finally {
+                            fos.close();
+                        }
+                    } else if (IG3_CLIMATE_FLAG_FILE.exists()) {
+                        IG3_CLIMATE_FLAG_FILE.delete();
+                    }
+                } catch (Throwable ignored) {}
+            }
+
+            @Override
+            public boolean hasPersistentIg3Flag() {
+                return IG3_CLIMATE_FLAG_FILE.isFile();
+            }
+
+            @Override
+            public void sleepMs(long ms) {
+                if (ms <= 0L) return;
+                try {
+                    Thread.sleep(ms);
+                } catch (InterruptedException ignored) {}
+            }
+
+            @Override
+            public long nowMs() {
+                return System.currentTimeMillis();
+            }
+
+            @Override
+            public void log(String msg) {
+                Log.i(TAG, "[hmgapi-homeassistant] ig3-climate: " + msg);
+            }
+        };
     }
 
     private static String actuateWheelHeatPrivileged(boolean on) {
@@ -1058,11 +1311,6 @@ public final class HaDaemon {
         if (st == 0 || st == 1) liveWheelHeat = st;
         boolean ok = "OK".equals(tmu);
         return (ok ? "OK " : "ERR ") + "tmuHTRStr=" + tmu + "(on=" + on + ",status=" + st + ")";
-    }
-
-    private static int celsiusToHscanCode(double c) {
-        double clamped = Math.max(17.0, Math.min(27.0, c));
-        return (int) Math.round((clamped - 14.0) * 2.0);
     }
 
     private static String scheduleMicomWakePrivileged(boolean enable, int hour, int minute) {
