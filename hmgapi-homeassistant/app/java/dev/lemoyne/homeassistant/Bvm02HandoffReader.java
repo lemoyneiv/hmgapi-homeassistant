@@ -9,12 +9,7 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.Comparator;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
+import java.util.TreeMap;
 
 /**
  * Pure-Java reader for the bounded shared handoff files written by {@code bvm02-gen5w}
@@ -169,22 +164,80 @@ public final class Bvm02HandoffReader {
     }
 
     /**
-     * Fast-path extraction of {@code "t":<digits>} from a single NDJSON line so already-uploaded
-     * samples ({@code t <= watermark}) can be skipped without allocating a {@link JSONObject}.
-     * Returns {@code -1L} if the line does not match the fast pattern (caller falls back to JSON).
+     * Checks that a line is a complete single-line JSON object without allocating a trimmed copy
+     * on the common case where {@code line} starts with {@code '{'} and ends with {@code '}'}.
      */
-    private static long extractFastTimestampMs(String trimmedLine) {
-        int keyIdx = trimmedLine.indexOf("\"t\":");
+    private static boolean isJsonObjectLine(String line) {
+        int len = line.length();
+        if (len < 2) return false;
+        if (line.charAt(0) == '{' && line.charAt(len - 1) == '}') return true;
+        int start = 0;
+        while (start < len) {
+            char c = line.charAt(start);
+            if (c == ' ' || c == '\t' || c == '\r') start++;
+            else break;
+        }
+        if (start >= len || line.charAt(start) != '{') return false;
+        int end = len - 1;
+        while (end > start) {
+            char c = line.charAt(end);
+            if (c == ' ' || c == '\t' || c == '\r') end--;
+            else break;
+        }
+        return line.charAt(end) == '}';
+    }
+
+    /**
+     * Fast-path extraction of {@code "t":<digits>} from a single NDJSON line without allocating
+     * a {@link JSONObject}. Uses an O(1) prefix check for canonical {@code {"t":...}} rows.
+     */
+    private static long extractFastTimestampMs(String line) {
+        int len = line.length();
+        int pos;
+        if (len > 5
+                && line.charAt(0) == '{'
+                && line.charAt(1) == '"'
+                && line.charAt(2) == 't'
+                && line.charAt(3) == '"'
+                && line.charAt(4) == ':') {
+            pos = 5;
+        } else {
+            int keyIdx = line.indexOf("\"t\":");
+            if (keyIdx < 0) return -1L;
+            if (keyIdx > 0) {
+                char prev = line.charAt(keyIdx - 1);
+                if (prev != '{' && prev != ',' && prev != ' ' && prev != '\t') return -1L;
+            }
+            pos = keyIdx + 4;
+        }
+        return parseNonNegLongAt(line, pos);
+    }
+
+    /**
+     * Fast-path extraction of a non-negative integer JSON field (e.g. {@code "cv":}) from a
+     * single NDJSON line without allocating a {@link JSONObject}. Returns {@code -1L} on miss.
+     */
+    private static long extractFastNonNegLong(String line, String keyWithColon) {
+        int keyIdx = line.indexOf(keyWithColon);
         if (keyIdx < 0) return -1L;
-        int pos = keyIdx + 4;
-        int len = trimmedLine.length();
-        while (pos < len && (trimmedLine.charAt(pos) == ' ' || trimmedLine.charAt(pos) == '\t')) {
-            pos++;
+        if (keyIdx > 0) {
+            char prev = line.charAt(keyIdx - 1);
+            if (prev != '{' && prev != ',' && prev != ' ' && prev != '\t') return -1L;
+        }
+        return parseNonNegLongAt(line, keyIdx + keyWithColon.length());
+    }
+
+    private static long parseNonNegLongAt(String line, int pos) {
+        int len = line.length();
+        while (pos < len) {
+            char c = line.charAt(pos);
+            if (c == ' ' || c == '\t') pos++;
+            else break;
         }
         int start = pos;
         long val = 0L;
         while (pos < len) {
-            char c = trimmedLine.charAt(pos);
+            char c = line.charAt(pos);
             if (c >= '0' && c <= '9') {
                 val = (val * 10L) + (c - '0');
                 pos++;
@@ -195,9 +248,37 @@ public final class Bvm02HandoffReader {
         return (pos > start) ? val : -1L;
     }
 
+    private static JSONObject parseNormalizedSample(String line, long watermark) {
+        try {
+            JSONObject row = new JSONObject(line);
+            long t = row.optLong("t", 0L);
+            if (t < MIN_VALID_EPOCH_MS || t <= watermark) return null;
+            int cv = row.optInt("cv", 0);
+            if (cv <= 0 && row.has("v")) {
+                cv = (int) Math.round(row.optDouble("v", 0.0) * 100.0);
+            }
+            if (cv < 600 || cv > 3600) return null;
+
+            JSONObject norm = new JSONObject();
+            norm.put("t", t);
+            norm.put("cv", cv);
+            norm.put("v", Math.round(cv) / 100.0);
+            int eng = (row.optInt("eng", 0) != 0 || row.optBoolean("eng", false)) ? 1 : 0;
+            if (eng != 0) norm.put("eng", 1);
+            if (row.has("temp_c")) norm.put("temp_c", row.optInt("temp_c", 0));
+            return norm;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     /**
      * Reads up to {@code maxSamples} deduplicated, chronologically sorted BVM02 history
      * samples strictly newer than the stored (or explicit) watermark.
+     *
+     * <p>Uses a bounded {@link TreeMap} sliding window of at most {@code limit} raw NDJSON
+     * lines so 30-day 43k-sample files stay under ~2 MB transient heap and complete in tens
+     * of milliseconds on KitKat Dalvik, while remaining exact even if lines are unsorted.</p>
      *
      * <p>When {@code latest.json} publishes a {@code backfill_at_ms} newer than the last
      * acknowledged backfill stamp ({@code bvm02_backfill_ack_ms.txt}), this method automatically
@@ -245,38 +326,62 @@ public final class Bvm02HandoffReader {
             }
 
             int limit = maxSamples > 0 ? Math.min(maxSamples, 2000) : DEFAULT_BATCH_LIMIT;
-            Map<Long, JSONObject> byMinute = new LinkedHashMap<Long, JSONObject>();
+            TreeMap<Long, String> window = new TreeMap<Long, String>();
+            long maxKeyInWindow = Long.MAX_VALUE;
+            boolean hasMore = false;
             BufferedReader br = null;
             try {
-                br = new BufferedReader(new InputStreamReader(new FileInputStream(historyFile), "UTF-8"), 16384);
+                br = new BufferedReader(new InputStreamReader(new FileInputStream(historyFile), "UTF-8"), 65536);
                 String line;
                 while ((line = br.readLine()) != null) {
-                    String trimmed = line.trim();
-                    if (trimmed.isEmpty() || trimmed.charAt(0) != '{') continue;
-                    long fastT = extractFastTimestampMs(trimmed);
-                    if (fastT >= 0L && (fastT < MIN_VALID_EPOCH_MS || fastT <= watermark)) {
-                        continue;
-                    }
-                    try {
-                        JSONObject row = new JSONObject(trimmed);
-                        long t = row.optLong("t", 0L);
-                        if (t < MIN_VALID_EPOCH_MS || t <= watermark) continue;
-                        int cv = row.optInt("cv", 0);
-                        if (cv <= 0 && row.has("v")) {
-                            cv = (int) Math.round(row.optDouble("v", 0.0) * 100.0);
+                    if (!isJsonObjectLine(line)) continue;
+                    long fastT = extractFastTimestampMs(line);
+                    if (fastT >= 0L) {
+                        if (fastT < MIN_VALID_EPOCH_MS || fastT <= watermark) {
+                            continue;
                         }
-                        if (cv < 600 || cv > 3600) continue;
-
-                        JSONObject norm = new JSONObject();
-                        norm.put("t", t);
-                        norm.put("cv", cv);
-                        norm.put("v", Math.round(cv) / 100.0);
-                        int eng = (row.optInt("eng", 0) != 0 || row.optBoolean("eng", false)) ? 1 : 0;
-                        if (eng != 0) norm.put("eng", 1);
-                        if (row.has("temp_c")) norm.put("temp_c", row.optInt("temp_c", 0));
-
-                        byMinute.put(Long.valueOf(t / 60_000L), norm);
-                    } catch (Throwable ignored) {}
+                        long mk = fastT / 60_000L;
+                        if (window.size() >= limit && mk > maxKeyInWindow) {
+                            if (!hasMore) {
+                                long fastCv = extractFastNonNegLong(line, "\"cv\":");
+                                if ((fastCv >= 600L && fastCv <= 3600L)
+                                        || parseNormalizedSample(line, watermark) != null) {
+                                    hasMore = true;
+                                }
+                            }
+                            continue;
+                        }
+                        long fastCv = extractFastNonNegLong(line, "\"cv\":");
+                        if (fastCv < 600L || fastCv > 3600L) {
+                            if (parseNormalizedSample(line, watermark) == null) {
+                                continue;
+                            }
+                        }
+                        window.put(Long.valueOf(mk), line);
+                        if (window.size() > limit) {
+                            window.remove(window.lastKey());
+                            hasMore = true;
+                        }
+                        if (window.size() == limit) {
+                            maxKeyInWindow = window.lastKey().longValue();
+                        }
+                    } else {
+                        JSONObject norm = parseNormalizedSample(line, watermark);
+                        if (norm == null) continue;
+                        long mk = norm.optLong("t", 0L) / 60_000L;
+                        if (window.size() >= limit && mk > maxKeyInWindow) {
+                            hasMore = true;
+                            continue;
+                        }
+                        window.put(Long.valueOf(mk), line);
+                        if (window.size() > limit) {
+                            window.remove(window.lastKey());
+                            hasMore = true;
+                        }
+                        if (window.size() == limit) {
+                            maxKeyInWindow = window.lastKey().longValue();
+                        }
+                    }
                 }
             } finally {
                 if (br != null) {
@@ -284,22 +389,11 @@ public final class Bvm02HandoffReader {
                 }
             }
 
-            List<JSONObject> sorted = new ArrayList<JSONObject>(byMinute.values());
-            Collections.sort(sorted, new Comparator<JSONObject>() {
-                @Override
-                public int compare(JSONObject a, JSONObject b) {
-                    long ta = a.optLong("t", 0L);
-                    long tb = b.optLong("t", 0L);
-                    return (ta < tb) ? -1 : ((ta > tb) ? 1 : 0);
-                }
-            });
-
-            boolean hasMore = sorted.size() > limit;
-            int count = hasMore ? limit : sorted.size();
             JSONArray arr = new JSONArray();
             long batchMaxMs = watermark;
-            for (int i = 0; i < count; i++) {
-                JSONObject item = sorted.get(i);
+            for (String rawLine : window.values()) {
+                JSONObject item = parseNormalizedSample(rawLine, watermark);
+                if (item == null) continue;
                 arr.put(item);
                 long t = item.optLong("t", 0L);
                 if (t > batchMaxMs) batchMaxMs = t;

@@ -49,7 +49,7 @@ import java.util.TimeZone;
 public final class HaDaemon {
 
     public static final String TAG = "HmgHa";
-    public static final String VERSION = "0.1.18";
+    public static final String VERSION = "0.1.19";
     public static final int LOOPBACK_PORT = 45821;
 
     public static final File DATA_DIR = new File("/data/hmgapi/mods-data/hmgapi-homeassistant");
@@ -1221,7 +1221,7 @@ public final class HaDaemon {
             OutputStreamWriter out = new OutputStreamWriter(s.getOutputStream(), "UTF-8");
             out.write(req.toString() + "\n");
             out.flush();
-            BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream(), "UTF-8"));
+            BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream(), "UTF-8"), 32768);
             String line = in.readLine();
             return line == null ? null : new JSONObject(line);
         } catch (Throwable ignored) {

@@ -1029,6 +1029,59 @@ public final class HaUnitTest {
             JSONObject afterBf = Bvm02HandoffReader.readHistoryBatch(handoffDir, wmFile, -1L, 10);
             checkEq("after backfill ack pending=0", Long.valueOf(0L), Long.valueOf(afterBf.optLong("backfill_pending_ms", -1L)));
             checkEq("after backfill ack samples=0", Integer.valueOf(0), Integer.valueOf(afterBf.optJSONArray("samples").length()));
+
+            // 4. Large 30-day backfill stress test (43,200 sorted + 1 out-of-order oldest at EOF + malformed tail):
+            //    Verifies bounded sliding-window reader drains all 43,201 samples chronologically across 29 batches.
+            long bigBase = t0 - (30L * 86_400_000L);
+            long bigBfTs = backfillTs + 60_000L;
+            StringBuilder bigSb = new StringBuilder(43205 * 64);
+            for (int i = 0; i < 43200; i++) {
+                long ts = bigBase + ((long) i * 60_000L);
+                int cv = 1240 + (i % 200);
+                bigSb.append("{\"t\":").append(ts)
+                        .append(",\"cv\":").append(cv)
+                        .append(",\"v\":").append(cv / 100).append('.').append(cv % 100 < 10 ? "0" : "").append(cv % 100)
+                        .append("}\n");
+            }
+            // Append an even older sample out-of-order at EOF and a malformed/truncated tail line
+            long earliestOutOfOrder = bigBase - 60_000L;
+            bigSb.append("{\"t\":").append(earliestOutOfOrder).append(",\"cv\":1231,\"v\":12.31}\n");
+            bigSb.append("{\"t\":").append(bigBase + 50_000L * 60_000L).append(",\"cv\":0}\n");
+            bigSb.append("{\"t\":").append(bigBase + 50_001L * 60_000L).append(",\"cv\":1250,\"trunc");
+            writeUtf8(new File(handoffDir, "history.ndjson"), bigSb.toString());
+            writeUtf8(new File(handoffDir, "latest.json"),
+                    "{\"schema\":\"bvm02-handoff-v1\",\"mac\":\"AA:BB:CC:DD:EE:FF\",\"name\":\"BVM02-BA71\","
+                    + "\"fw_version\":1.14,\"hw_version\":2,\"centivolts\":1442,\"volts\":14.42,\"soc_pct\":100,"
+                    + "\"status\":\"CHARGING\",\"has_temp\":true,\"temp_c\":0,\"is_24v\":false,"
+                    + "\"reading_at_ms\":" + bigBfTs + ",\"synced_at_ms\":" + bigBfTs
+                    + ",\"backfill_at_ms\":" + bigBfTs + ",\"history_samples_total\":43201}\n");
+
+            long cursor = -1L;
+            int drained = 0;
+            int batchCount = 0;
+            long prevT = 0L;
+            long firstT = 0L;
+            boolean strictAsc = true;
+            while (batchCount < 40) {
+                JSONObject b = Bvm02HandoffReader.readHistoryBatch(
+                        handoffDir, wmFile, cursor, Bvm02HandoffReader.DEFAULT_BATCH_LIMIT);
+                check("big batch ok", b.optBoolean("ok", false));
+                JSONArray arr = b.optJSONArray("samples");
+                for (int i = 0; i < arr.length(); i++) {
+                    long t = arr.optJSONObject(i).optLong("t", 0L);
+                    if (firstT == 0L) firstT = t;
+                    if (t <= prevT) strictAsc = false;
+                    prevT = t;
+                }
+                drained += arr.length();
+                batchCount++;
+                cursor = b.optLong("batch_max_ms", 0L);
+                if (!b.optBoolean("has_more", false)) break;
+            }
+            checkEq("big backfill drained all 43201 samples", Integer.valueOf(43201), Integer.valueOf(drained));
+            checkEq("big backfill batch count = 29", Integer.valueOf(29), Integer.valueOf(batchCount));
+            checkEq("big backfill found out-of-order earliest sample first", Long.valueOf(earliestOutOfOrder), Long.valueOf(firstT));
+            check("big backfill strictly ascending timestamps", strictAsc);
         } finally {
             deleteRec(tmp);
         }

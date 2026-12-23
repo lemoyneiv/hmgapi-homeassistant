@@ -443,10 +443,13 @@ public final class HaService extends Service {
     private void drainBvm02HistoryOverHttp(HaWebSocketClient ws, HaConfig cfg) {
         try {
             int totalSamples = 0;
+            int batchesUploaded = 0;
             long cursorAfterMs = -1L;
             long pendingBackfillMs = 0L;
             long highestAckedMs = 0L;
             boolean drainedAll = false;
+            long drainStartMs = System.currentTimeMillis();
+            long lastKeepaliveMs = drainStartMs;
 
             for (int batch = 0; batch < 40; batch++) {
                 JSONObject req = new JSONObject()
@@ -455,8 +458,12 @@ public final class HaService extends Service {
                 if (cursorAfterMs >= 0L) {
                     req.put("after_ms", cursorAfterMs);
                 }
-                JSONObject resp = HaDaemon.callLoopback(req, 6000);
-                if (resp == null || !resp.optBoolean("ok", false)) return;
+                JSONObject resp = HaDaemon.callLoopback(req, 15000);
+                if (resp == null || !resp.optBoolean("ok", false)) {
+                    Log.w(TAG, "[hmgapi-homeassistant] BVM02 history read failed at batch " + batch
+                            + ": " + (resp == null ? "loopback_timeout_or_null" : resp.optString("err", "not_ok")));
+                    return;
+                }
                 long bfMs = resp.optLong("backfill_pending_ms", 0L);
                 if (bfMs > pendingBackfillMs) pendingBackfillMs = bfMs;
 
@@ -477,7 +484,9 @@ public final class HaService extends Service {
                     long maxMs = resp.optLong("batch_max_ms", 0L);
                     if (maxMs > highestAckedMs) highestAckedMs = maxMs;
                     totalSamples += samples.length();
-                    lastSyncWallMs = System.currentTimeMillis();
+                    batchesUploaded++;
+                    long nowMs = System.currentTimeMillis();
+                    lastSyncWallMs = nowMs;
                     boolean hasMore = resp.optBoolean("has_more", false);
 
                     if (pendingBackfillMs > 0L) {
@@ -491,8 +500,14 @@ public final class HaService extends Service {
                         drainedAll = true;
                         break;
                     }
+                    // Keep the WebSocket session alive while draining a multi-batch 30-day backfill
+                    if (nowMs - lastKeepaliveMs >= 10_000L) {
+                        try { ws.sendPing(); } catch (Throwable ignored) {}
+                        lastKeepaliveMs = nowMs;
+                    }
                 } else {
-                    Log.w(TAG, "[hmgapi-homeassistant] BVM02 history upload HTTP " + httpResp.statusCode);
+                    Log.w(TAG, "[hmgapi-homeassistant] BVM02 history upload HTTP " + httpResp.statusCode
+                            + " at batch " + batch);
                     break;
                 }
             }
@@ -507,8 +522,9 @@ public final class HaService extends Service {
                 HaDaemon.callLoopback(ackReq, 2500);
             }
             if (totalSamples > 0) {
+                long elapsedMs = System.currentTimeMillis() - drainStartMs;
                 Log.i(TAG, "[hmgapi-homeassistant] uploaded " + totalSamples
-                        + " BVM02 24/7 sample(s) to Home Assistant"
+                        + " BVM02 24/7 sample(s) in " + batchesUploaded + " batch(es) (" + elapsedMs + "ms)"
                         + (pendingBackfillMs > 0L ? (drainedAll ? " (backfill complete)" : " (backfill partial)") : ""));
             }
         } catch (Throwable t) {
