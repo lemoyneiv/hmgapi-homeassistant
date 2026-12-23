@@ -1,7 +1,7 @@
 {
   "id": "hmgapi-homeassistant",
   "name": "Home Assistant Bridge",
-  "version": "0.1.17",
+  "version": "0.1.18",
   "hmgapi": ">=1.1.0",
   "authors": ["lemoyneiv"],
   "license": "MIT",

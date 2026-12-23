@@ -443,12 +443,28 @@ public final class HaService extends Service {
     private void drainBvm02HistoryOverHttp(HaWebSocketClient ws, HaConfig cfg) {
         try {
             int totalSamples = 0;
-            for (int batch = 0; batch < 8; batch++) {
-                JSONObject resp = HaDaemon.callLoopback(
-                        new JSONObject().put("op", "read_bvm02_history").put("limit", 500), 4000);
+            long cursorAfterMs = -1L;
+            long pendingBackfillMs = 0L;
+            long highestAckedMs = 0L;
+            boolean drainedAll = false;
+
+            for (int batch = 0; batch < 40; batch++) {
+                JSONObject req = new JSONObject()
+                        .put("op", "read_bvm02_history")
+                        .put("limit", Bvm02HandoffReader.DEFAULT_BATCH_LIMIT);
+                if (cursorAfterMs >= 0L) {
+                    req.put("after_ms", cursorAfterMs);
+                }
+                JSONObject resp = HaDaemon.callLoopback(req, 6000);
                 if (resp == null || !resp.optBoolean("ok", false)) return;
+                long bfMs = resp.optLong("backfill_pending_ms", 0L);
+                if (bfMs > pendingBackfillMs) pendingBackfillMs = bfMs;
+
                 JSONArray samples = resp.optJSONArray("samples");
-                if (samples == null || samples.length() == 0) break;
+                if (samples == null || samples.length() == 0) {
+                    drainedAll = true;
+                    break;
+                }
 
                 JSONObject payload = new JSONObject();
                 payload.put("vehicle_id", cfg.vehicleId);
@@ -459,20 +475,41 @@ public final class HaService extends Service {
                 TlsHttpClient.HttpResponse httpResp = ws.uploadBvm02History(payload);
                 if (httpResp.statusCode >= 200 && httpResp.statusCode < 300) {
                     long maxMs = resp.optLong("batch_max_ms", 0L);
-                    if (maxMs > 0L) {
+                    if (maxMs > highestAckedMs) highestAckedMs = maxMs;
+                    totalSamples += samples.length();
+                    lastSyncWallMs = System.currentTimeMillis();
+                    boolean hasMore = resp.optBoolean("has_more", false);
+
+                    if (pendingBackfillMs > 0L) {
+                        // Walk forward chronologically across the entire backfilled history
+                        cursorAfterMs = maxMs;
+                    } else if (maxMs > 0L) {
                         HaDaemon.callLoopback(
                                 new JSONObject().put("op", "ack_bvm02_watermark").put("watermark_ms", maxMs), 2500);
                     }
-                    totalSamples += samples.length();
-                    lastSyncWallMs = System.currentTimeMillis();
-                    if (!resp.optBoolean("has_more", false)) break;
+                    if (!hasMore) {
+                        drainedAll = true;
+                        break;
+                    }
                 } else {
                     Log.w(TAG, "[hmgapi-homeassistant] BVM02 history upload HTTP " + httpResp.statusCode);
                     break;
                 }
             }
+
+            if (pendingBackfillMs > 0L && drainedAll) {
+                JSONObject ackReq = new JSONObject()
+                        .put("op", "ack_bvm02_watermark")
+                        .put("backfill_ack_ms", pendingBackfillMs);
+                if (highestAckedMs > 0L) {
+                    ackReq.put("watermark_ms", highestAckedMs);
+                }
+                HaDaemon.callLoopback(ackReq, 2500);
+            }
             if (totalSamples > 0) {
-                Log.i(TAG, "[hmgapi-homeassistant] uploaded " + totalSamples + " BVM02 24/7 sample(s) to Home Assistant");
+                Log.i(TAG, "[hmgapi-homeassistant] uploaded " + totalSamples
+                        + " BVM02 24/7 sample(s) to Home Assistant"
+                        + (pendingBackfillMs > 0L ? (drainedAll ? " (backfill complete)" : " (backfill partial)") : ""));
             }
         } catch (Throwable t) {
             Log.w(TAG, "[hmgapi-homeassistant] BVM02 history drain error: " + t.getMessage());

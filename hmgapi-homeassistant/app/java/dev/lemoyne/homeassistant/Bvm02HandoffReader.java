@@ -28,8 +28,9 @@ public final class Bvm02HandoffReader {
 
     public static final File DEFAULT_HANDOFF_DIR = new File("/data/data/bvm02.app/files/handoff");
     public static final String WATERMARK_FILENAME = "bvm02_uploaded_ms.txt";
+    public static final String BACKFILL_ACK_FILENAME = "bvm02_backfill_ack_ms.txt";
     public static final long MIN_VALID_EPOCH_MS = 1_577_836_800_000L; // 2020-01-01T00:00:00Z
-    public static final int DEFAULT_BATCH_LIMIT = 500;
+    public static final int DEFAULT_BATCH_LIMIT = 1500;
 
     private Bvm02HandoffReader() {}
 
@@ -103,9 +104,31 @@ public final class Bvm02HandoffReader {
     }
 
     public static long readUploadedWatermark(File watermarkFile) {
-        if (watermarkFile == null || !watermarkFile.isFile()) return 0L;
+        return readEpochFile(watermarkFile);
+    }
+
+    public static boolean saveUploadedWatermark(File watermarkFile, long watermarkMs) {
+        return saveMonotonicEpochFile(watermarkFile, watermarkMs);
+    }
+
+    public static File getBackfillAckFile(File watermarkFile) {
+        if (watermarkFile == null) return null;
+        File parent = watermarkFile.getParentFile();
+        return parent != null ? new File(parent, BACKFILL_ACK_FILENAME) : new File(BACKFILL_ACK_FILENAME);
+    }
+
+    public static long readBackfillAck(File watermarkFile) {
+        return readEpochFile(getBackfillAckFile(watermarkFile));
+    }
+
+    public static boolean saveBackfillAck(File watermarkFile, long backfillMs) {
+        return saveMonotonicEpochFile(getBackfillAckFile(watermarkFile), backfillMs);
+    }
+
+    private static long readEpochFile(File file) {
+        if (file == null || !file.isFile()) return 0L;
         try {
-            String raw = readUtf8Bounded(watermarkFile, 64).trim();
+            String raw = readUtf8Bounded(file, 64).trim();
             if (raw.isEmpty()) return 0L;
             long v = Long.parseLong(raw);
             return v >= MIN_VALID_EPOCH_MS ? v : 0L;
@@ -114,23 +137,23 @@ public final class Bvm02HandoffReader {
         }
     }
 
-    public static boolean saveUploadedWatermark(File watermarkFile, long watermarkMs) {
-        if (watermarkFile == null || watermarkMs < MIN_VALID_EPOCH_MS) return false;
-        long prev = readUploadedWatermark(watermarkFile);
-        if (watermarkMs < prev) return true;
+    private static boolean saveMonotonicEpochFile(File targetFile, long valueMs) {
+        if (targetFile == null || valueMs < MIN_VALID_EPOCH_MS) return false;
+        long prev = readEpochFile(targetFile);
+        if (valueMs < prev) return true;
         FileOutputStream fos = null;
         try {
-            File parent = watermarkFile.getParentFile();
+            File parent = targetFile.getParentFile();
             if (parent != null && !parent.exists()) parent.mkdirs();
-            File tmp = new File(watermarkFile.getAbsolutePath() + ".tmp");
+            File tmp = new File(targetFile.getAbsolutePath() + ".tmp");
             fos = new FileOutputStream(tmp);
-            fos.write((Long.toString(watermarkMs) + "\n").getBytes("UTF-8"));
+            fos.write((Long.toString(valueMs) + "\n").getBytes("UTF-8"));
             fos.flush();
             fos.close();
             fos = null;
-            if (!tmp.renameTo(watermarkFile)) {
-                if (watermarkFile.exists()) watermarkFile.delete();
-                if (!tmp.renameTo(watermarkFile)) {
+            if (!tmp.renameTo(targetFile)) {
+                if (targetFile.exists()) targetFile.delete();
+                if (!tmp.renameTo(targetFile)) {
                     tmp.delete();
                     return false;
                 }
@@ -146,8 +169,41 @@ public final class Bvm02HandoffReader {
     }
 
     /**
+     * Fast-path extraction of {@code "t":<digits>} from a single NDJSON line so already-uploaded
+     * samples ({@code t <= watermark}) can be skipped without allocating a {@link JSONObject}.
+     * Returns {@code -1L} if the line does not match the fast pattern (caller falls back to JSON).
+     */
+    private static long extractFastTimestampMs(String trimmedLine) {
+        int keyIdx = trimmedLine.indexOf("\"t\":");
+        if (keyIdx < 0) return -1L;
+        int pos = keyIdx + 4;
+        int len = trimmedLine.length();
+        while (pos < len && (trimmedLine.charAt(pos) == ' ' || trimmedLine.charAt(pos) == '\t')) {
+            pos++;
+        }
+        int start = pos;
+        long val = 0L;
+        while (pos < len) {
+            char c = trimmedLine.charAt(pos);
+            if (c >= '0' && c <= '9') {
+                val = (val * 10L) + (c - '0');
+                pos++;
+            } else {
+                break;
+            }
+        }
+        return (pos > start) ? val : -1L;
+    }
+
+    /**
      * Reads up to {@code maxSamples} deduplicated, chronologically sorted BVM02 history
      * samples strictly newer than the stored (or explicit) watermark.
+     *
+     * <p>When {@code latest.json} publishes a {@code backfill_at_ms} newer than the last
+     * acknowledged backfill stamp ({@code bvm02_backfill_ack_ms.txt}), this method automatically
+     * resets the effective starting watermark to {@code 0} (unless {@code explicitAfterMs >= 0}
+     * is supplied to advance batch-by-batch) and returns {@code backfill_pending_ms} so older
+     * backfilled flash samples are never skipped behind a prior live reading.</p>
      */
     public static JSONObject readHistoryBatch(
             File handoffDir,
@@ -157,12 +213,25 @@ public final class Bvm02HandoffReader {
         JSONObject resp = new JSONObject();
         try {
             resp.put("ok", true);
-            long watermark = explicitAfterMs >= 0L ? explicitAfterMs : readUploadedWatermark(watermarkFile);
-            resp.put("watermark_ms", watermark);
             JSONObject latest = readLatest(handoffDir);
             if (latest != null) {
                 resp.put("latest", latest);
             }
+            long latestBackfillMs = latest != null ? latest.optLong("backfill_at_ms", 0L) : 0L;
+            long ackedBackfillMs = readBackfillAck(watermarkFile);
+            boolean backfillPending = (latestBackfillMs >= MIN_VALID_EPOCH_MS && latestBackfillMs > ackedBackfillMs);
+            resp.put("backfill_pending_ms", backfillPending ? latestBackfillMs : 0L);
+
+            long watermark;
+            if (explicitAfterMs >= 0L) {
+                watermark = explicitAfterMs;
+            } else if (backfillPending) {
+                watermark = 0L;
+            } else {
+                watermark = readUploadedWatermark(watermarkFile);
+            }
+            resp.put("watermark_ms", watermark);
+
             if (handoffDir == null) {
                 resp.put("samples", new JSONArray());
                 resp.put("has_more", false);
@@ -179,11 +248,15 @@ public final class Bvm02HandoffReader {
             Map<Long, JSONObject> byMinute = new LinkedHashMap<Long, JSONObject>();
             BufferedReader br = null;
             try {
-                br = new BufferedReader(new InputStreamReader(new FileInputStream(historyFile), "UTF-8"), 8192);
+                br = new BufferedReader(new InputStreamReader(new FileInputStream(historyFile), "UTF-8"), 16384);
                 String line;
                 while ((line = br.readLine()) != null) {
                     String trimmed = line.trim();
                     if (trimmed.isEmpty() || trimmed.charAt(0) != '{') continue;
+                    long fastT = extractFastTimestampMs(trimmed);
+                    if (fastT >= 0L && (fastT < MIN_VALID_EPOCH_MS || fastT <= watermark)) {
+                        continue;
+                    }
                     try {
                         JSONObject row = new JSONObject(trimmed);
                         long t = row.optLong("t", 0L);

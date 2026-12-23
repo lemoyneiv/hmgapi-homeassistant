@@ -990,6 +990,45 @@ public final class HaUnitTest {
             checkEq("b2 count=1", Integer.valueOf(1), Integer.valueOf(s2.length()));
             checkEq("b2[0] cv=1442", Integer.valueOf(1442), Integer.valueOf(s2.optJSONObject(0).optInt("cv", -1)));
             checkEq("b2[0] eng=1", Integer.valueOf(1), Integer.valueOf(s2.optJSONObject(0).optInt("eng", 0)));
+            long highWm = b2.optLong("batch_max_ms", 0L);
+            check("save high watermark ok", Bvm02HandoffReader.saveUploadedWatermark(wmFile, highWm));
+
+            // 3. Historical backfill AFTER a high live watermark:
+            //    bvm02-gen5w backfills older flash samples and sets backfill_at_ms in latest.json.
+            long backfillTs = t0 + 500_000L;
+            writeUtf8(new File(handoffDir, "latest.json"),
+                    "{\"schema\":\"bvm02-handoff-v1\",\"mac\":\"AA:BB:CC:DD:EE:FF\",\"name\":\"BVM02-BA71\","
+                    + "\"fw_version\":1.14,\"hw_version\":2,\"centivolts\":1264,\"volts\":12.64,\"soc_pct\":97,"
+                    + "\"status\":\"HEALTHY\",\"has_temp\":true,\"temp_c\":18,\"is_24v\":false,"
+                    + "\"reading_at_ms\":" + (t0 + 240_000L) + ",\"synced_at_ms\":" + backfillTs
+                    + ",\"backfill_at_ms\":" + backfillTs + ",\"history_samples_total\":5}\n");
+            writeUtf8(new File(handoffDir, "history.ndjson"),
+                    "{\"t\":" + (t0 + 240_000L) + ",\"cv\":1442,\"v\":14.42,\"eng\":1}\n"
+                    + "{\"t\":" + (t0 + 10_000L) + ",\"cv\":1254,\"v\":12.54,\"temp_c\":17}\n"
+                    + "{\"t\":" + (t0 + 120_000L) + ",\"cv\":1260,\"v\":12.60}\n"
+                    + "{\"t\":" + (t0 - 86_400_000L) + ",\"cv\":1238,\"v\":12.38}\n"
+                    + "{\"t\":" + (t0 - 3_600_000L) + ",\"cv\":1246,\"v\":12.46}\n");
+
+            JSONObject bf1 = Bvm02HandoffReader.readHistoryBatch(handoffDir, wmFile, -1L, 2);
+            checkEq("bf1 backfill_pending_ms matches", Long.valueOf(backfillTs), Long.valueOf(bf1.optLong("backfill_pending_ms", 0L)));
+            checkEq("bf1 resets watermark to 0", Long.valueOf(0L), Long.valueOf(bf1.optLong("watermark_ms", -1L)));
+            check("bf1 has_more=true", bf1.optBoolean("has_more", false));
+            JSONArray bfs1 = bf1.optJSONArray("samples");
+            checkEq("bf1 returns 2 oldest backfilled samples", Integer.valueOf(2), Integer.valueOf(bfs1.length()));
+            checkEq("bf1[0] oldest cv=1238", Integer.valueOf(1238), Integer.valueOf(bfs1.optJSONObject(0).optInt("cv", -1)));
+            checkEq("bf1[1] second oldest cv=1246", Integer.valueOf(1246), Integer.valueOf(bfs1.optJSONObject(1).optInt("cv", -1)));
+
+            // Cursor advances chronologically to drain remaining 3 samples
+            JSONObject bf2 = Bvm02HandoffReader.readHistoryBatch(handoffDir, wmFile, bf1.optLong("batch_max_ms", 0L), 10);
+            check("bf2 has_more=false", !bf2.optBoolean("has_more", true));
+            checkEq("bf2 returns remaining 3 samples", Integer.valueOf(3), Integer.valueOf(bf2.optJSONArray("samples").length()));
+
+            // Ack backfill + watermark -> next read returns 0 samples and backfill_pending_ms=0
+            check("saveBackfillAck ok", Bvm02HandoffReader.saveBackfillAck(wmFile, backfillTs));
+            checkEq("readBackfillAck matches", Long.valueOf(backfillTs), Long.valueOf(Bvm02HandoffReader.readBackfillAck(wmFile)));
+            JSONObject afterBf = Bvm02HandoffReader.readHistoryBatch(handoffDir, wmFile, -1L, 10);
+            checkEq("after backfill ack pending=0", Long.valueOf(0L), Long.valueOf(afterBf.optLong("backfill_pending_ms", -1L)));
+            checkEq("after backfill ack samples=0", Integer.valueOf(0), Integer.valueOf(afterBf.optJSONArray("samples").length()));
         } finally {
             deleteRec(tmp);
         }

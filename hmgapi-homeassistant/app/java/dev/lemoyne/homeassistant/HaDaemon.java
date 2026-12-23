@@ -49,7 +49,7 @@ import java.util.TimeZone;
 public final class HaDaemon {
 
     public static final String TAG = "HmgHa";
-    public static final String VERSION = "0.1.17";
+    public static final String VERSION = "0.1.18";
     public static final int LOOPBACK_PORT = 45821;
 
     public static final File DATA_DIR = new File("/data/hmgapi/mods-data/hmgapi-homeassistant");
@@ -930,8 +930,19 @@ public final class HaDaemon {
             }
             if ("ack_bvm02_watermark".equals(op)) {
                 long wm = req.optLong("watermark_ms", 0L);
-                boolean ok = Bvm02HandoffReader.saveUploadedWatermark(BVM02_WATERMARK_FILE, wm);
-                return new JSONObject().put("ok", ok).put("watermark_ms", wm).toString();
+                long bfAck = req.optLong("backfill_ack_ms", 0L);
+                boolean ok = true;
+                if (wm > 0L) {
+                    ok = Bvm02HandoffReader.saveUploadedWatermark(BVM02_WATERMARK_FILE, wm) && ok;
+                }
+                if (bfAck > 0L) {
+                    ok = Bvm02HandoffReader.saveBackfillAck(BVM02_WATERMARK_FILE, bfAck) && ok;
+                }
+                return new JSONObject()
+                        .put("ok", ok)
+                        .put("watermark_ms", wm)
+                        .put("backfill_ack_ms", bfAck)
+                        .toString();
             }
             return "{\"ok\":false,\"err\":\"unknown_op\"}";
         } catch (Throwable t) {
