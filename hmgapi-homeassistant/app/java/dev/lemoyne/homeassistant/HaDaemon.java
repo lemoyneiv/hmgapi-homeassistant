@@ -49,7 +49,7 @@ import java.util.TimeZone;
 public final class HaDaemon {
 
     public static final String TAG = "HmgHa";
-    public static final String VERSION = "0.1.16";
+    public static final String VERSION = "0.1.17";
     public static final int LOOPBACK_PORT = 45821;
 
     public static final File DATA_DIR = new File("/data/hmgapi/mods-data/hmgapi-homeassistant");
@@ -127,6 +127,8 @@ public final class HaDaemon {
     private static volatile long lastLeaseWriteElapsedMs = 0L;
     private static volatile long lastTickElapsedMs = 0L;
     private static volatile long lastServiceContactElapsedMs = 0L;
+    private static volatile long lastIbsFlagsPollElapsedMs = 0L;
+    private static final long IBS_FLAGS_POLL_INTERVAL_MS = 30_000L;
     private static volatile boolean lcdBlanked = false;
     private static final Map<File, Integer> savedBacklights = new LinkedHashMap<File, Integer>();
 
@@ -493,12 +495,16 @@ public final class HaDaemon {
             hscanRemMin = invokeLong(hs, "remainChargeTime", -1L);
             int s12 = invokeInt(hs, "getBatSoc", -1);
             if (s12 > 0 && s12 <= 100) liveSoc12v = s12;
-            int b12St = invokeInt(hs, "getBATSNSRState", -1);
-            if (b12St >= 0 && b12St < 0x7F) liveB12State = b12St;
-            int b12Inv = invokeInt(hs, "getBATSNSRInvalid", -1);
-            if (b12Inv >= 0 && b12Inv < 0x7F) liveB12Invalid = b12Inv;
-            int b12Err = invokeInt(hs, "getBATSNSRError", -1);
-            if (b12Err >= 0 && b12Err < 0x7F) liveB12Error = b12Err;
+            long nowIbsEl = SystemClock.elapsedRealtime();
+            if (lastIbsFlagsPollElapsedMs == 0L || (nowIbsEl - lastIbsFlagsPollElapsedMs) >= IBS_FLAGS_POLL_INTERVAL_MS) {
+                lastIbsFlagsPollElapsedMs = nowIbsEl;
+                int b12St = invokeInt(hs, "getBATSNSRState", -1);
+                if (b12St >= 0 && b12St < 0x7F) liveB12State = b12St;
+                int b12Inv = invokeInt(hs, "getBATSNSRInvalid", -1);
+                if (b12Inv >= 0 && b12Inv < 0x7F) liveB12Invalid = b12Inv;
+                int b12Err = invokeInt(hs, "getBATSNSRError", -1);
+                if (b12Err >= 0 && b12Err < 0x7F) liveB12Error = b12Err;
+            }
             int auxSav = invokeInt(hs, "get_BAT_AuxBattOpt", -1);
             if (auxSav >= 0 && auxSav < 0x7F) liveSaver12v = auxSav;
             int hvac = invokeInt(hs, "getAirConOnOffStatus", -1);

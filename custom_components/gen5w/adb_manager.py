@@ -2693,6 +2693,8 @@ def _diagnostic_log_specs() -> tuple[list[tuple[str, str]], list[tuple[str, str]
         ("eq_engine_resampler.log", "/dev/eqengine/resampler.log"),
         ("synesthesiad.log", "/data/hmgapi/logs/synesthesia/synesthesiad.log"),
         ("comfort_welcome.log", "/data/hmgapi/logs/hmgapi-comfort/welcome.log"),
+        ("bvm02_latest.json", "/data/data/bvm02.app/files/handoff/latest.json"),
+        ("bvm02_sync.log", "/data/data/bvm02.app/files/handoff/sync.log"),
         (
             "live_events.ndjson",
             f"/data/hmgapi/mods-data/{MOD_ID}/telemetry/telemetry-live/events.ndjson",

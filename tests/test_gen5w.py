@@ -2433,6 +2433,43 @@ class TestAdbModManagerTier1And2(unittest.TestCase):
         ):
             self.assertIn(needle, card_js)
 
+    def test_version_parity_and_bvm02_diag_capture(self) -> None:
+        from custom_components.gen5w import const
+
+        manifest = json.loads(
+            (REPO_ROOT / "custom_components" / "gen5w" / "manifest.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            const.VERSION,
+            manifest["version"],
+            "const.VERSION must always match manifest.json version",
+        )
+        mod_json = json.loads(
+            (REPO_ROOT / "hmgapi-homeassistant" / "mod.json").read_text(encoding="utf-8")
+        )
+        daemon_src = (
+            REPO_ROOT / "hmgapi-homeassistant" / "app" / "java" / "dev" / "lemoyne" / "homeassistant" / "HaDaemon.java"
+        ).read_text(encoding="utf-8")
+        self.assertIn(f'VERSION = "{mod_json["version"]}"', daemon_src)
+
+        file_specs, cmd_specs = adb_manager._diagnostic_log_specs()
+        names = [n for n, _ in file_specs]
+        self.assertIn("bvm02_latest.json", names)
+        self.assertIn("bvm02_sync.log", names)
+        wrapped = adb_manager._wrap_root_sh(
+            adb_manager._build_kitkat_gzip_diag_cmd(
+                "/data/local/tmp/gen5w_diag_test",
+                "__GEN5W_DIAG__",
+                file_specs,
+                cmd_specs,
+            )
+        )
+        self.assertLess(
+            len(wrapped.encode("utf-8")),
+            adb_manager.KITKAT_SAFE_MAXDATA - 128,
+            f"Wrapped KitKat diagnostic command too large ({len(wrapped.encode('utf-8'))} bytes)",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
