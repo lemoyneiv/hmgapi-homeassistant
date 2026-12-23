@@ -442,8 +442,14 @@ def _compute_daily_evse_breakdown(
 
 def _range_to_days(range_key: str) -> int | None:
     rk = (range_key or "30d").strip().lower()
+    if rk in ("24h", "1d"):
+        return 1
+    if rk == "3d":
+        return 3
     if rk == "7d":
         return 7
+    if rk == "14d":
+        return 14
     if rk == "30d":
         return 30
     if rk == "90d":

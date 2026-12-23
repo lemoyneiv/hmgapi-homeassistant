@@ -19,6 +19,27 @@ class Gen5wAnalyticsCard extends HTMLElement {
     this._loading = false;
     this._error = "";
     this._initialized = false;
+    this._modal = {
+      open: false,
+      kind: "",
+      b12Mode: "bvm02",
+      range: "30d",
+      yMode: "auto",
+      yMin: "",
+      yMax: "",
+      zoomStart: null,
+      zoomEnd: null,
+      scatterFilter: "all",
+      showTopups: true,
+      showTemp: false,
+      loading: false,
+      error: "",
+      reqSeq: 0,
+      analyticsCache: {},
+      bvmSlice: null,
+    };
+    this._modalPoints = [];
+    this._modalMeta = null;
   }
 
   setConfig(config) {
@@ -373,9 +394,177 @@ class Gen5wAnalyticsCard extends HTMLElement {
           border: 1px solid var(--divider-color, rgba(148,163,184,0.13));
           border-radius: 14px;
           padding: 6px 6px 4px;
-          transition: border-color 0.16s ease;
+          transition: border-color 0.16s ease, box-shadow 0.16s ease;
         }
-        .chart-well:hover { border-color: color-mix(in srgb, var(--primary-color, #38bdf8) 40%, transparent); }
+        .chart-well.expandable { cursor: zoom-in; }
+        .chart-well:hover { border-color: color-mix(in srgb, var(--primary-color, #38bdf8) 46%, transparent); }
+        .expand-btn {
+          background: transparent;
+          color: var(--secondary-text-color, #94a3b8);
+          border: 1px solid var(--divider-color, rgba(148,163,184,0.22));
+          border-radius: 8px;
+          padding: 3px 8px;
+          font-size: 11px;
+          font-weight: 600;
+          cursor: pointer;
+          display: inline-flex;
+          align-items: center;
+          gap: 4px;
+          transition: color 0.14s ease, border-color 0.14s ease, background 0.14s ease;
+        }
+        .expand-btn:hover {
+          color: var(--primary-text-color, #fff);
+          border-color: var(--primary-color, #38bdf8);
+          background: color-mix(in srgb, var(--primary-color, #38bdf8) 14%, transparent);
+        }
+        .card-head-right { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+
+        /* Full-size interactive chart inspector modal */
+        dialog.chart-modal {
+          width: min(1240px, 95vw);
+          max-width: 95vw;
+          max-height: 92vh;
+          margin: auto;
+          padding: 0;
+          border: 1px solid var(--gen5w-card-border, rgba(148,163,184,0.26));
+          border-radius: 18px;
+          background: var(--card-background-color, #131924);
+          color: var(--primary-text-color, #f1f5f9);
+          box-shadow: 0 24px 70px rgba(0, 0, 0, 0.68);
+          overflow: hidden;
+          opacity: 0;
+          transform: scale(0.97) translateY(6px);
+          transition: opacity 0.18s ease, transform 0.18s ease, display 0.18s allow-discrete, overlay 0.18s allow-discrete;
+        }
+        dialog.chart-modal[open] {
+          display: flex;
+          flex-direction: column;
+          opacity: 1;
+          transform: scale(1) translateY(0);
+        }
+        @starting-style {
+          dialog.chart-modal[open] {
+            opacity: 0;
+            transform: scale(0.97) translateY(6px);
+          }
+        }
+        dialog.chart-modal::backdrop {
+          background: rgba(5, 9, 16, 0.74);
+          backdrop-filter: blur(5px);
+        }
+        .cm-head {
+          display: flex;
+          flex-wrap: wrap;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+          padding: 14px 18px;
+          border-bottom: 1px solid var(--divider-color, rgba(148,163,184,0.16));
+          background: var(--secondary-background-color, #0f1520);
+        }
+        .cm-title { font-size: 17px; font-weight: 750; letter-spacing: -0.015em; }
+        .cm-sub { font-size: 12px; color: var(--secondary-text-color, #94a3b8); margin-top: 2px; font-variant-numeric: tabular-nums; }
+        .cm-close {
+          background: transparent;
+          color: var(--secondary-text-color, #94a3b8);
+          border: 1px solid var(--divider-color, rgba(148,163,184,0.25));
+          border-radius: 10px;
+          width: 34px;
+          height: 34px;
+          font-size: 18px;
+          line-height: 1;
+          cursor: pointer;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+        }
+        .cm-close:hover { color: #fff; border-color: var(--primary-color, #38bdf8); background: rgba(56,189,248,0.14); }
+        .cm-toolbar {
+          display: flex;
+          flex-wrap: wrap;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+          padding: 10px 18px;
+          border-bottom: 1px solid var(--divider-color, rgba(148,163,184,0.12));
+          background: rgba(15, 23, 42, 0.35);
+        }
+        .cm-grp { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+        .cm-lbl { font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--secondary-text-color, #8ba0bc); margin-right: 2px; }
+        .cm-num {
+          width: 68px;
+          background: var(--secondary-background-color, #0d131d);
+          color: var(--primary-text-color, #f1f5f9);
+          border: 1px solid var(--divider-color, rgba(148,163,184,0.28));
+          border-radius: 8px;
+          padding: 4px 7px;
+          font-size: 12px;
+          font-variant-numeric: tabular-nums;
+        }
+        .cm-num:focus { outline: none; border-color: var(--primary-color, #38bdf8); }
+        .cm-body {
+          padding: 14px 18px 16px;
+          overflow-y: auto;
+          display: flex;
+          flex-direction: column;
+          gap: 12px;
+        }
+        .cm-stage {
+          position: relative;
+          background: var(--gen5w-well-bg, var(--secondary-background-color, #0d121b));
+          border: 1px solid var(--divider-color, rgba(148,163,184,0.16));
+          border-radius: 14px;
+          padding: 8px 10px 6px;
+          user-select: none;
+          touch-action: pan-y;
+        }
+        svg.cm-svg {
+          width: 100%;
+          height: clamp(290px, 50vh, 470px);
+          display: block;
+          cursor: crosshair;
+        }
+        .cm-readout {
+          display: flex;
+          flex-wrap: wrap;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+          padding: 8px 12px;
+          border-radius: 10px;
+          background: var(--secondary-background-color, #0f1520);
+          border: 1px solid var(--divider-color, rgba(148,163,184,0.14));
+          font-size: 12.5px;
+          font-variant-numeric: tabular-nums;
+          min-height: 36px;
+        }
+        .cm-readout-hint { color: var(--secondary-text-color, #8ba0bc); font-size: 11.5px; }
+        .cm-stats {
+          display: grid;
+          grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+          gap: 8px;
+        }
+        .cm-stat {
+          background: var(--secondary-background-color, #0f1520);
+          border: 1px solid var(--divider-color, rgba(148,163,184,0.13));
+          border-radius: 10px;
+          padding: 8px 11px;
+        }
+        .cm-stat-k { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--secondary-text-color, #8ba0bc); }
+        .cm-stat-v { font-size: 15px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
+        .cm-loading-overlay {
+          position: absolute;
+          top: 12px;
+          right: 14px;
+          background: rgba(15, 23, 42, 0.88);
+          border: 1px solid var(--primary-color, #38bdf8);
+          color: #7dd3fc;
+          font-size: 11px;
+          font-weight: 650;
+          padding: 3px 9px;
+          border-radius: 999px;
+          pointer-events: none;
+        }
         svg.chart {
           width: 100%;
           height: 215px;
@@ -538,7 +727,17 @@ class Gen5wAnalyticsCard extends HTMLElement {
         }
       </style>
       <div id="root" class="wrap"><div class="card">Loading EV Analytics...</div></div>
+      <dialog id="chart-modal" class="chart-modal" aria-label="Interactive Chart Inspector"></dialog>
     `;
+    const dlg = this.shadowRoot.getElementById("chart-modal");
+    if (dlg) {
+      dlg.addEventListener("click", (ev) => {
+        if (ev.target === dlg) dlg.close();
+      });
+      dlg.addEventListener("close", () => {
+        this._modal.open = false;
+      });
+    }
   }
 
   _updateView() {
@@ -683,12 +882,15 @@ class Gen5wAnalyticsCard extends HTMLElement {
         <div class="card">
           <div class="card-head">
             <div class="card-title">Efficiency Over Time (Per Stitched Trip)</div>
-            <div class="legend">
-              <span><span class="lg-dot" style="background:#38bdf8;"></span>Trip ${isImp ? "mi/kWh" : "km/kWh"}</span>
-              <span><span class="lg-dot" style="background:#fbbf24;"></span>Rolling Avg</span>
+            <div class="card-head-right">
+              <div class="legend">
+                <span><span class="lg-dot" style="background:#38bdf8;"></span>Trip ${isImp ? "mi/kWh" : "km/kWh"}</span>
+                <span><span class="lg-dot" style="background:#fbbf24;"></span>Rolling Avg</span>
+              </div>
+              <button class="expand-btn" data-expand-chart="eff_trend" title="Open large interactive chart">⤢ Expand</button>
             </div>
           </div>
-          <div class="chart-well">
+          <div class="chart-well expandable" data-expand-chart="eff_trend" title="Click to open interactive chart">
             <div class="chart-tip"></div>
             ${this._renderEfficiencyTrendSvg(d.trips || [])}
           </div>
@@ -697,13 +899,16 @@ class Gen5wAnalyticsCard extends HTMLElement {
         <div class="card">
           <div class="card-head">
             <div class="card-title">Efficiency vs. Outside Temperature</div>
-            <div class="legend">
-              <span><span class="lg-dot" style="background:#38bdf8;"></span>Highway (≥55 mph)</span>
-              <span><span class="lg-dot" style="background:#4ade80;"></span>City / Mixed</span>
-              <span><span class="lg-dot" style="background:#f59e0b;"></span>Trend</span>
+            <div class="card-head-right">
+              <div class="legend">
+                <span><span class="lg-dot" style="background:#38bdf8;"></span>Highway (≥55 mph)</span>
+                <span><span class="lg-dot" style="background:#4ade80;"></span>City / Mixed</span>
+                <span><span class="lg-dot" style="background:#f59e0b;"></span>Trend</span>
+              </div>
+              <button class="expand-btn" data-expand-chart="temp_scatter" title="Open large interactive chart">⤢ Expand</button>
             </div>
           </div>
-          <div class="chart-well">
+          <div class="chart-well expandable" data-expand-chart="temp_scatter" title="Click to open interactive chart">
             <div class="chart-tip"></div>
             ${this._renderTempScatterSvg(d.temp_scatter || [])}
           </div>
@@ -718,12 +923,15 @@ class Gen5wAnalyticsCard extends HTMLElement {
         <div class="card">
           <div class="card-head">
             <div class="card-title">HV Pack Min Temp vs. Outside Temp</div>
-            <div class="legend">
-              <span><span class="lg-dot" style="background:#38bdf8;"></span>Pack Min (${isF ? "°F" : "°C"})</span>
-              <span><span class="lg-dot" style="background:#94a3b8;"></span>Outside (${isF ? "°F" : "°C"})</span>
+            <div class="card-head-right">
+              <div class="legend">
+                <span><span class="lg-dot" style="background:#38bdf8;"></span>Pack Min (${isF ? "°F" : "°C"})</span>
+                <span><span class="lg-dot" style="background:#94a3b8;"></span>Outside (${isF ? "°F" : "°C"})</span>
+              </div>
+              <button class="expand-btn" data-expand-chart="pack_temp" title="Open large interactive chart">⤢ Expand</button>
             </div>
           </div>
-          <div class="chart-well">
+          <div class="chart-well expandable" data-expand-chart="pack_temp" title="Click to open interactive chart">
             <div class="chart-tip"></div>
             ${this._renderTempHealthSvg(d.health_series || [])}
           </div>
@@ -734,13 +942,16 @@ class Gen5wAnalyticsCard extends HTMLElement {
         <div class="card">
           <div class="card-head">
             <div class="card-title">Household EV Charging (Emporia Wall kWh)</div>
-            <div class="legend">
-              <span><span class="lg-dot" style="background:#38bdf8;"></span>Black EV</span>
-              <span><span class="lg-dot" style="background:#a855f7;"></span>White EV</span>
-              <span>Total: ${dailyTotalKwh.toFixed(1)} kWh (~$${dailyTotalCost.toFixed(2)})</span>
+            <div class="card-head-right">
+              <div class="legend">
+                <span><span class="lg-dot" style="background:#38bdf8;"></span>Black EV</span>
+                <span><span class="lg-dot" style="background:#a855f7;"></span>White EV</span>
+                <span>Total: ${dailyTotalKwh.toFixed(1)} kWh (~$${dailyTotalCost.toFixed(2)})</span>
+              </div>
+              <button class="expand-btn" data-expand-chart="daily_charging" title="Open large interactive chart">⤢ Expand</button>
             </div>
           </div>
-          <div class="chart-well">
+          <div class="chart-well expandable" data-expand-chart="daily_charging" title="Click to open interactive chart">
             <div class="chart-tip"></div>
             ${this._renderDailyChargingSvg(d.daily_charging || [])}
           </div>
@@ -778,6 +989,8 @@ class Gen5wAnalyticsCard extends HTMLElement {
       btn.onclick = () => {
         this._selectedVid = btn.dataset.vid;
         this._writeSaved("gen5w_analytics_vid", this._selectedVid);
+        this._modal.analyticsCache = {};
+        this._modal.bvmSlice = null;
         this._loadAnalytics();
       };
     });
@@ -810,6 +1023,13 @@ class Gen5wAnalyticsCard extends HTMLElement {
     }
     root.querySelectorAll("tr[data-sid]").forEach((tr) => {
       tr.onclick = () => this._openInGarage(tr.dataset.sid);
+    });
+    root.querySelectorAll("[data-expand-chart]").forEach((el) => {
+      el.onclick = (ev) => {
+        if (ev.target && ev.target.closest && ev.target.closest("[data-b12mode]")) return;
+        ev.stopPropagation();
+        this._openChartModal(el.dataset.expandChart);
+      };
     });
     root.querySelectorAll(".chart-well").forEach((well) => {
       const tip = well.querySelector(".chart-tip");
@@ -1161,16 +1381,17 @@ class Gen5wAnalyticsCard extends HTMLElement {
       return `
         <div class="card-head">
           <div class="card-title">24/7 12V Terminal Voltage (BVM02)</div>
-          <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;">
+          <div class="card-head-right">
             ${toggleHtml}
             <div class="legend">
               <span><span class="lg-dot" style="background:#38bdf8;"></span>Voltage</span>
               <span><span class="lg-dot" style="background:#fbbf24;"></span>ICCU Top-Up (≥${threshTopup})</span>
               <span><span class="lg-dot" style="background:#f87171;"></span>Low Rest (${threshLow})</span>
             </div>
+            <button class="expand-btn" data-expand-chart="battery_12v" title="Open large interactive chart">⤢ Expand</button>
           </div>
         </div>
-        <div class="chart-well">
+        <div class="chart-well expandable" data-expand-chart="battery_12v" title="Click to open interactive chart">
           <div class="chart-tip"></div>
           ${this._renderBvm02VoltageSvg(bvm)}
         </div>`;
@@ -1179,15 +1400,16 @@ class Gen5wAnalyticsCard extends HTMLElement {
     return `
       <div class="card-head">
         <div class="card-title">12V Auxiliary Min SoC Trend</div>
-        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;">
+        <div class="card-head-right">
           ${toggleHtml}
           <div class="legend">
             <span><span class="lg-dot" style="background:#f59e0b;"></span>Session Min 12V %</span>
             <span><span class="lg-dot" style="background:#f87171;"></span>75% Watch Line</span>
           </div>
+          <button class="expand-btn" data-expand-chart="battery_12v" title="Open large interactive chart">⤢ Expand</button>
         </div>
       </div>
-      <div class="chart-well">
+      <div class="chart-well expandable" data-expand-chart="battery_12v" title="Click to open interactive chart">
         <div class="chart-tip"></div>
         ${this._render12vTrendSvg(d.health_series || [])}
       </div>`;
@@ -1520,6 +1742,1423 @@ class Gen5wAnalyticsCard extends HTMLElement {
             .join("")}
         </tbody>
       </table>`;
+  }
+
+  _openChartModal(kind) {
+    if (!this._data) return;
+    const dlg = this.shadowRoot.getElementById("chart-modal");
+    if (!dlg) return;
+
+    const b12 = this._data.battery_12v || {};
+    const hasBvm = !!(b12.bvm02_available && b12.bvm02 && (b12.bvm02.voltage_series || []).length >= 2);
+    const activeB12Mode =
+      hasBvm && (this._b12ChartMode === "bvm02" || this._b12ChartMode === "auto") ? "bvm02" : "ibs";
+
+    const m = this._modal;
+    m.open = true;
+    m.kind = kind;
+    m.b12Mode = activeB12Mode;
+    m.range = this._range || "30d";
+    m.yMode = "auto";
+    m.yMin = "";
+    m.yMax = "";
+    m.zoomStart = null;
+    m.zoomEnd = null;
+    m.scatterFilter = "all";
+    m.error = "";
+    m.analyticsCache = { [this._range]: this._data };
+    m.bvmSlice = null;
+
+    this._renderModal();
+    if (!dlg.open) {
+      try {
+        dlg.showModal();
+      } catch (_) {
+        dlg.setAttribute("open", "");
+      }
+    }
+    this._loadModalData();
+  }
+
+  _closeChartModal() {
+    const dlg = this.shadowRoot.getElementById("chart-modal");
+    if (dlg && dlg.open) {
+      dlg.close();
+    }
+    this._modal.open = false;
+  }
+
+  _rangeToMs(rk) {
+    switch (String(rk || "").toLowerCase()) {
+      case "6h": return 6 * 3600_000;
+      case "24h":
+      case "1d": return 24 * 3600_000;
+      case "3d": return 3 * 86_400_000;
+      case "7d": return 7 * 86_400_000;
+      case "14d": return 14 * 86_400_000;
+      case "30d": return 30 * 86_400_000;
+      case "90d": return 90 * 86_400_000;
+      default: return null;
+    }
+  }
+
+  _getModalDataset() {
+    const m = this._modal;
+    return m.analyticsCache[m.range] || this._data;
+  }
+
+  async _loadModalData() {
+    const m = this._modal;
+    if (!m.open || !this._selectedVid) return;
+    const seq = ++m.reqSeq;
+    m.error = "";
+
+    const isBvm = m.kind === "battery_12v" && m.b12Mode === "bvm02";
+    if (isBvm) {
+      m.loading = true;
+      this._renderModal();
+      try {
+        const params = new URLSearchParams();
+        params.set("max_points", "1000");
+        if (m.zoomStart != null && m.zoomEnd != null) {
+          params.set("start_ms", String(Math.round(m.zoomStart)));
+          params.set("end_ms", String(Math.round(m.zoomEnd)));
+        } else {
+          const span = this._rangeToMs(m.range);
+          if (span != null) {
+            const refEnd =
+              (m.bvmSlice && m.bvmSlice.all_max_ms) ||
+              (this._data && this._data.battery_12v && this._data.battery_12v.bvm02 && this._data.battery_12v.bvm02.synced_at_ms) ||
+              Date.now();
+            const endMs = Math.max(Date.now(), refEnd);
+            params.set("start_ms", String(Math.round(endMs - span)));
+            params.set("end_ms", String(Math.round(endMs)));
+          }
+        }
+        const res = await this._apiFetch(
+          `/api/gen5w/admin/analytics/${encodeURIComponent(this._selectedVid)}/bvm02?${params.toString()}`
+        );
+        const json = await res.json();
+        if (seq !== m.reqSeq) return;
+        if (!res.ok || !json || !json.ok) {
+          throw new Error((json && json.error) || `HTTP ${res.status}`);
+        }
+        m.bvmSlice = json;
+      } catch (err) {
+        if (seq !== m.reqSeq) return;
+        m.error = String(err);
+      } finally {
+        if (seq === m.reqSeq) {
+          m.loading = false;
+          this._renderModal();
+        }
+      }
+      return;
+    }
+
+    // Non-BVM02 chart: use cached analytics payload for m.range or fetch it
+    if (m.analyticsCache[m.range]) {
+      m.loading = false;
+      this._renderModal();
+      return;
+    }
+    m.loading = true;
+    this._renderModal();
+    try {
+      const q = `range=${encodeURIComponent(m.range)}&include_short=${this._includeShort ? "1" : "0"}`;
+      const res = await this._apiFetch(`/api/gen5w/admin/analytics/${encodeURIComponent(this._selectedVid)}?${q}`);
+      const json = await res.json();
+      if (seq !== m.reqSeq) return;
+      if (!res.ok || !json || !json.ok) {
+        throw new Error((json && json.error) || `HTTP ${res.status}`);
+      }
+      m.analyticsCache[m.range] = json;
+    } catch (err) {
+      if (seq !== m.reqSeq) return;
+      m.error = String(err);
+    } finally {
+      if (seq === m.reqSeq) {
+        m.loading = false;
+        this._renderModal();
+      }
+    }
+  }
+
+  _fmtAxisTime(ms, spanMs) {
+    const d = new Date(ms);
+    if (spanMs <= 18 * 3600_000) {
+      return d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+    }
+    if (spanMs <= 4 * 86_400_000) {
+      return d.toLocaleString(undefined, { month: "numeric", day: "numeric", hour: "numeric" });
+    }
+    return d.toLocaleDateString(undefined, { month: "numeric", day: "numeric" });
+  }
+
+  _resolveModalYBounds(autoMin, autoMax, fixedMin, fixedMax) {
+    const m = this._modal;
+    let lo = autoMin;
+    let hi = autoMax;
+    if (m.yMode === "fixed") {
+      lo = fixedMin;
+      hi = fixedMax;
+    } else if (m.yMode === "custom") {
+      const pMin = m.yMin !== "" && !Number.isNaN(Number(m.yMin)) ? Number(m.yMin) : autoMin;
+      const pMax = m.yMax !== "" && !Number.isNaN(Number(m.yMax)) ? Number(m.yMax) : autoMax;
+      if (pMax > pMin) {
+        lo = pMin;
+        hi = pMax;
+      }
+    }
+    if (!(hi > lo)) {
+      hi = lo + 1;
+    }
+    return [lo, hi];
+  }
+
+  _zoomModalBy(factor) {
+    const meta = this._modalMeta;
+    if (!meta || !meta.draggable || !(meta.tMax > meta.tMin)) return;
+    const m = this._modal;
+    const curSpan = meta.tMax - meta.tMin;
+    const mid = (meta.tMin + meta.tMax) / 2;
+    const newSpan = Math.max(15 * 60_000, curSpan * factor);
+    const fullMin = meta.fullMin != null ? meta.fullMin : meta.tMin;
+    const fullMax = meta.fullMax != null ? meta.fullMax : meta.tMax;
+    if (factor > 1 && newSpan >= (fullMax - fullMin) * 0.98) {
+      m.zoomStart = null;
+      m.zoomEnd = null;
+    } else {
+      let s = mid - newSpan / 2;
+      let e = mid + newSpan / 2;
+      if (s < fullMin) {
+        e += fullMin - s;
+        s = fullMin;
+      }
+      if (e > fullMax) {
+        s -= e - fullMax;
+        e = fullMax;
+      }
+      m.zoomStart = Math.max(fullMin, s);
+      m.zoomEnd = Math.min(fullMax, e);
+    }
+    if (m.kind === "battery_12v" && m.b12Mode === "bvm02") {
+      this._loadModalData();
+    } else {
+      this._renderModal();
+    }
+  }
+
+  _panModal(dir) {
+    const meta = this._modalMeta;
+    if (!meta || !meta.draggable || !(meta.tMax > meta.tMin)) return;
+    const m = this._modal;
+    const span = meta.tMax - meta.tMin;
+    const shift = span * 0.5 * dir;
+    const fullMin = meta.fullMin != null ? meta.fullMin : meta.tMin;
+    const fullMax = meta.fullMax != null ? meta.fullMax : meta.tMax;
+    let s = meta.tMin + shift;
+    let e = meta.tMax + shift;
+    if (s < fullMin) {
+      s = fullMin;
+      e = Math.min(fullMax, s + span);
+    }
+    if (e > fullMax) {
+      e = fullMax;
+      s = Math.max(fullMin, e - span);
+    }
+    m.zoomStart = s;
+    m.zoomEnd = e;
+    if (m.kind === "battery_12v" && m.b12Mode === "bvm02") {
+      this._loadModalData();
+    } else {
+      this._renderModal();
+    }
+  }
+
+  _renderModal() {
+    const dlg = this.shadowRoot.getElementById("chart-modal");
+    if (!dlg) return;
+    const m = this._modal;
+    const d = this._getModalDataset();
+    if (!d) return;
+
+    const isImp = this._useImperial();
+    const isF = this._useFahrenheit();
+    const b12 = d.battery_12v || {};
+    const hasBvm = !!(b12.bvm02_available && b12.bvm02);
+    const isBvm = m.kind === "battery_12v" && m.b12Mode === "bvm02";
+
+    const titles = {
+      eff_trend: "Efficiency Over Time (Per Stitched Trip)",
+      temp_scatter: "Efficiency vs. Outside Temperature",
+      battery_12v: isBvm ? "24/7 12V Terminal Voltage (BVM02)" : "12V Auxiliary Min SoC Trend (IBS)",
+      pack_temp: "HV Pack Min Temp vs. Outside Temp",
+      daily_charging: "Household EV Charging (Emporia Wall kWh)",
+    };
+
+    const ranges = isBvm
+      ? ["6h", "24h", "3d", "7d", "14d", "30d", "90d", "all"]
+      : ["24h", "3d", "7d", "14d", "30d", "90d", "all"];
+
+    const built = this._buildModalChart(d);
+    this._modalPoints = built.points || [];
+    this._modalMeta = built.meta || null;
+
+    const isTimeZoomable = !!(this._modalMeta && this._modalMeta.draggable);
+    const isZoomed = m.zoomStart != null && m.zoomEnd != null;
+
+    const rangePills = ranges
+      .map(
+        (rk) => `
+      <button class="pill-btn ${!isZoomed && m.range === rk ? "active" : ""}" data-mrange="${rk}">
+        ${rk.toUpperCase()}
+      </button>`
+      )
+      .join("");
+
+    const b12Switch =
+      m.kind === "battery_12v" && hasBvm
+        ? `<div class="seg-track">
+             <button class="pill-btn ${m.b12Mode === "bvm02" ? "active" : ""}" data-mb12="bvm02">24/7 Voltage</button>
+             <button class="pill-btn ${m.b12Mode === "ibs" ? "active" : ""}" data-mb12="ibs">IBS SoC %</button>
+           </div>`
+        : "";
+
+    const extraControls = isBvm
+      ? `<div class="cm-grp">
+           <label class="chk"><input type="checkbox" id="cm-chk-topups" ${m.showTopups ? "checked" : ""} /> Top-ups</label>
+           <label class="chk"><input type="checkbox" id="cm-chk-temp" ${m.showTemp ? "checked" : ""} /> Sensor Temp (${isF ? "°F" : "°C"})</label>
+         </div>`
+      : m.kind === "temp_scatter"
+      ? `<div class="seg-track">
+           <button class="pill-btn ${m.scatterFilter === "all" ? "active" : ""}" data-mscat="all">All</button>
+           <button class="pill-btn ${m.scatterFilter === "highway" ? "active" : ""}" data-mscat="highway">Highway</button>
+           <button class="pill-btn ${m.scatterFilter === "city" ? "active" : ""}" data-mscat="city">City / Mixed</button>
+         </div>`
+      : "";
+
+    const zoomControls = isTimeZoomable
+      ? `<div class="cm-grp">
+           <span class="cm-lbl">Zoom</span>
+           <button class="pill-btn" id="cm-pan-l" title="Pan earlier">◀</button>
+           <button class="pill-btn" id="cm-zoom-in" title="Zoom in 2×">+</button>
+           <button class="pill-btn" id="cm-zoom-out" title="Zoom out 2×">−</button>
+           <button class="pill-btn" id="cm-pan-r" title="Pan later">▶</button>
+           ${isZoomed ? `<button class="pill-btn primary" id="cm-zoom-reset">Reset Zoom</button>` : ""}
+         </div>`
+      : "";
+
+    const yMinPlaceholder = built.yLo != null ? Number(built.yLo).toFixed(1) : "Min";
+    const yMaxPlaceholder = built.yHi != null ? Number(built.yHi).toFixed(1) : "Max";
+
+    dlg.innerHTML = `
+      <div class="cm-head">
+        <div>
+          <div class="cm-title">${this._esc(titles[m.kind] || "Chart Inspector")}</div>
+          <div class="cm-sub">${this._esc(d.vehicle_name || "")} • ${this._esc(built.subtitle || "")}</div>
+        </div>
+        <div class="cm-grp">
+          ${b12Switch}
+          ${extraControls}
+          <button class="cm-close" id="cm-close" title="Close (Esc)" aria-label="Close">✕</button>
+        </div>
+      </div>
+
+      <div class="cm-toolbar">
+        <div class="cm-grp">
+          <span class="cm-lbl">Timeframe</span>
+          <div class="seg-track">${rangePills}</div>
+        </div>
+        <div class="cm-grp">
+          <span class="cm-lbl">Y-Scale</span>
+          <div class="seg-track">
+            <button class="pill-btn ${m.yMode === "auto" ? "active" : ""}" data-ymode="auto">Auto</button>
+            <button class="pill-btn ${m.yMode === "fixed" ? "active" : ""}" data-ymode="fixed">Standard</button>
+            <button class="pill-btn ${m.yMode === "custom" ? "active" : ""}" data-ymode="custom">Custom</button>
+          </div>
+          <input class="cm-num" id="cm-ymin" type="number" step="any" placeholder="${this._esc(yMinPlaceholder)}" value="${this._esc(m.yMin)}" title="Custom Y minimum" />
+          <span class="sub">–</span>
+          <input class="cm-num" id="cm-ymax" type="number" step="any" placeholder="${this._esc(yMaxPlaceholder)}" value="${this._esc(m.yMax)}" title="Custom Y maximum" />
+        </div>
+        ${zoomControls}
+      </div>
+
+      <div class="cm-body">
+        ${m.error ? `<div class="err">${this._esc(m.error)}</div>` : ""}
+        <div class="cm-stage" id="cm-stage">
+          ${m.loading ? `<div class="cm-loading-overlay">Loading high-res data...</div>` : ""}
+          ${built.svg}
+        </div>
+        <div class="cm-readout">
+          <div id="cm-readout-text">${this._esc(built.defaultReadout || "Hover across the chart to inspect values.")}</div>
+          <div class="cm-readout-hint">
+            ${isTimeZoomable ? "Drag horizontally to zoom • Esc to close" : m.kind === "temp_scatter" ? "Click any trip dot to open in Garage • Esc to close" : "Esc to close"}
+          </div>
+        </div>
+        <div class="cm-stats">
+          ${(built.stats || [])
+            .map(
+              (st) => `
+            <div class="cm-stat">
+              <div class="cm-stat-k">${this._esc(st.k)}</div>
+              <div class="cm-stat-v ${st.cls || ""}">${this._esc(st.v)}</div>
+            </div>`
+            )
+            .join("")}
+        </div>
+      </div>
+    `;
+
+    this._bindModalEvents(dlg);
+  }
+
+  _bindModalEvents(dlg) {
+    const m = this._modal;
+    const closeBtn = dlg.querySelector("#cm-close");
+    if (closeBtn) closeBtn.onclick = () => this._closeChartModal();
+
+    dlg.querySelectorAll("[data-mrange]").forEach((btn) => {
+      btn.onclick = () => {
+        m.range = btn.dataset.mrange;
+        m.zoomStart = null;
+        m.zoomEnd = null;
+        this._loadModalData();
+      };
+    });
+
+    dlg.querySelectorAll("[data-mb12]").forEach((btn) => {
+      btn.onclick = () => {
+        m.b12Mode = btn.dataset.mb12;
+        m.yMode = "auto";
+        m.yMin = "";
+        m.yMax = "";
+        m.zoomStart = null;
+        m.zoomEnd = null;
+        if (m.b12Mode === "ibs" && m.range === "6h") m.range = "7d";
+        this._loadModalData();
+      };
+    });
+
+    dlg.querySelectorAll("[data-mscat]").forEach((btn) => {
+      btn.onclick = () => {
+        m.scatterFilter = btn.dataset.mscat;
+        this._renderModal();
+      };
+    });
+
+    dlg.querySelectorAll("[data-ymode]").forEach((btn) => {
+      btn.onclick = () => {
+        m.yMode = btn.dataset.ymode;
+        if (m.yMode !== "custom") {
+          m.yMin = "";
+          m.yMax = "";
+        }
+        this._renderModal();
+      };
+    });
+
+    const yMinEl = dlg.querySelector("#cm-ymin");
+    const yMaxEl = dlg.querySelector("#cm-ymax");
+    const applyCustomY = () => {
+      m.yMin = yMinEl ? yMinEl.value.trim() : "";
+      m.yMax = yMaxEl ? yMaxEl.value.trim() : "";
+      m.yMode = m.yMin !== "" || m.yMax !== "" ? "custom" : "auto";
+      this._renderModal();
+    };
+    if (yMinEl) yMinEl.onchange = applyCustomY;
+    if (yMaxEl) yMaxEl.onchange = applyCustomY;
+
+    const chkTopups = dlg.querySelector("#cm-chk-topups");
+    if (chkTopups) {
+      chkTopups.onchange = (e) => {
+        m.showTopups = !!e.target.checked;
+        this._renderModal();
+      };
+    }
+    const chkTemp = dlg.querySelector("#cm-chk-temp");
+    if (chkTemp) {
+      chkTemp.onchange = (e) => {
+        m.showTemp = !!e.target.checked;
+        this._renderModal();
+      };
+    }
+
+    const zIn = dlg.querySelector("#cm-zoom-in");
+    if (zIn) zIn.onclick = () => this._zoomModalBy(0.5);
+    const zOut = dlg.querySelector("#cm-zoom-out");
+    if (zOut) zOut.onclick = () => this._zoomModalBy(2.0);
+    const panL = dlg.querySelector("#cm-pan-l");
+    if (panL) panL.onclick = () => this._panModal(-1);
+    const panR = dlg.querySelector("#cm-pan-r");
+    if (panR) panR.onclick = () => this._panModal(1);
+    const zReset = dlg.querySelector("#cm-zoom-reset");
+    if (zReset) {
+      zReset.onclick = () => {
+        m.zoomStart = null;
+        m.zoomEnd = null;
+        if (m.kind === "battery_12v" && m.b12Mode === "bvm02") {
+          this._loadModalData();
+        } else {
+          this._renderModal();
+        }
+      };
+    }
+
+    // Crosshair tracking + horizontal drag-to-zoom on modal SVG
+    const svg = dlg.querySelector("svg.cm-svg");
+    const readout = dlg.querySelector("#cm-readout-text");
+    const meta = this._modalMeta;
+    const pts = this._modalPoints || [];
+    if (!svg || !meta) return;
+
+    const xhairV = svg.querySelector("#cm-xhair-v");
+    const xhairDot = svg.querySelector("#cm-xhair-dot");
+    const dragRect = svg.querySelector("#cm-drag-rect");
+
+    const toSvgXY = (ev) => {
+      const ctm = typeof svg.getScreenCTM === "function" ? svg.getScreenCTM() : null;
+      if (ctm && typeof svg.createSVGPoint === "function") {
+        const pt = svg.createSVGPoint();
+        pt.x = ev.clientX;
+        pt.y = ev.clientY;
+        const mapped = pt.matrixTransform(ctm.inverse());
+        return { x: mapped.x, y: mapped.y };
+      }
+      const rect = svg.getBoundingClientRect();
+      if (!rect.width || !rect.height) return { x: 0, y: 0 };
+      const scale = Math.min(rect.width / 960, rect.height / 440);
+      const offX = (rect.width - 960 * scale) / 2;
+      const offY = (rect.height - 440 * scale) / 2;
+      return {
+        x: (ev.clientX - rect.left - offX) / scale,
+        y: (ev.clientY - rect.top - offY) / scale,
+      };
+    };
+
+    let dragging = false;
+    let dragStartX = 0;
+    let dragMoved = false;
+    let hoveredPt = null;
+
+    const clampPlotX = (x) => Math.max(meta.padL, Math.min(meta.padL + meta.w, x));
+
+    svg.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== 0 || !meta.draggable) return;
+      const p = toSvgXY(ev);
+      if (p.x < meta.padL || p.x > meta.padL + meta.w || p.y < meta.padT || p.y > meta.padT + meta.h) return;
+      dragging = true;
+      dragMoved = false;
+      dragStartX = clampPlotX(p.x);
+      if (svg.setPointerCapture) {
+        try { svg.setPointerCapture(ev.pointerId); } catch (_) {}
+      }
+      if (dragRect) {
+        dragRect.setAttribute("x", dragStartX.toFixed(1));
+        dragRect.setAttribute("width", "0");
+        dragRect.style.display = "block";
+      }
+    });
+
+    svg.addEventListener("pointermove", (ev) => {
+      const p = toSvgXY(ev);
+      if (dragging && dragRect) {
+        const curX = clampPlotX(p.x);
+        const rx = Math.min(dragStartX, curX);
+        const rw = Math.abs(curX - dragStartX);
+        if (rw >= 6) dragMoved = true;
+        dragRect.setAttribute("x", rx.toFixed(1));
+        dragRect.setAttribute("width", rw.toFixed(1));
+        if (readout && meta.tMax > meta.tMin) {
+          const tA = meta.tMin + ((rx - meta.padL) / meta.w) * (meta.tMax - meta.tMin);
+          const tB = meta.tMin + ((rx + rw - meta.padL) / meta.w) * (meta.tMax - meta.tMin);
+          readout.textContent = `Zoom window: ${this._fmtDateTime(tA)} → ${this._fmtDateTime(tB)}`;
+        }
+        return;
+      }
+
+      if (!pts.length) return;
+      if (p.x < meta.padL - 8 || p.x > meta.padL + meta.w + 8 || p.y < meta.padT - 8 || p.y > meta.padT + meta.h + 8) {
+        if (xhairV) xhairV.style.display = "none";
+        if (xhairDot) xhairDot.style.display = "none";
+        hoveredPt = null;
+        return;
+      }
+
+      // Find nearest point (2D distance for scatter, X-distance for time series / bars)
+      let best = null;
+      let bestDist = Infinity;
+      const is2d = !!meta.is2d;
+      for (let i = 0; i < pts.length; i++) {
+        const pt = pts[i];
+        const dx = pt.x - p.x;
+        const dy = is2d ? pt.y - p.y : 0;
+        const d2 = dx * dx + dy * dy;
+        if (d2 < bestDist) {
+          bestDist = d2;
+          best = pt;
+        }
+      }
+      if (best && (!is2d || Math.sqrt(bestDist) < 42)) {
+        hoveredPt = best;
+        if (xhairV) {
+          xhairV.setAttribute("x1", best.x.toFixed(1));
+          xhairV.setAttribute("x2", best.x.toFixed(1));
+          xhairV.style.display = "block";
+        }
+        if (xhairDot) {
+          xhairDot.setAttribute("cx", best.x.toFixed(1));
+          xhairDot.setAttribute("cy", best.y.toFixed(1));
+          if (best.color) xhairDot.setAttribute("stroke", best.color);
+          xhairDot.style.display = "block";
+        }
+        if (readout) {
+          readout.textContent = best.tip;
+        }
+      }
+    });
+
+    svg.addEventListener("pointerup", (ev) => {
+      if (dragging) {
+        dragging = false;
+        if (dragRect) dragRect.style.display = "none";
+        const curX = clampPlotX(toSvgXY(ev).x);
+        const rx = Math.min(dragStartX, curX);
+        const rw = Math.abs(curX - dragStartX);
+        if (rw >= 14 && meta.tMax > meta.tMin) {
+          const tA = meta.tMin + ((rx - meta.padL) / meta.w) * (meta.tMax - meta.tMin);
+          const tB = meta.tMin + ((rx + rw - meta.padL) / meta.w) * (meta.tMax - meta.tMin);
+          if (tB - tA >= 10 * 60_000) {
+            m.zoomStart = tA;
+            m.zoomEnd = tB;
+            if (m.kind === "battery_12v" && m.b12Mode === "bvm02") {
+              this._loadModalData();
+            } else {
+              this._renderModal();
+            }
+            return;
+          }
+        }
+      }
+      if (!dragMoved && hoveredPt && hoveredPt.sid) {
+        this._closeChartModal();
+        this._openInGarage(hoveredPt.sid);
+      }
+    });
+
+    svg.addEventListener("pointerleave", () => {
+      if (!dragging) {
+        if (xhairV) xhairV.style.display = "none";
+        if (xhairDot) xhairDot.style.display = "none";
+      }
+    });
+  }
+
+  _buildModalChart(d) {
+    const m = this._modal;
+    if (m.kind === "battery_12v") {
+      return m.b12Mode === "bvm02" ? this._buildModalBvm02(d) : this._buildModal12vIbs(d);
+    }
+    if (m.kind === "pack_temp") return this._buildModalPackTemp(d);
+    if (m.kind === "eff_trend") return this._buildModalEffTrend(d);
+    if (m.kind === "temp_scatter") return this._buildModalTempScatter(d);
+    if (m.kind === "daily_charging") return this._buildModalDailyCharging(d);
+    return { svg: "", points: [], meta: null, stats: [], subtitle: "" };
+  }
+
+  _buildModalBvm02(d) {
+    const m = this._modal;
+    const sl = m.bvmSlice;
+    const fallbackBvm = (d.battery_12v && d.battery_12v.bvm02) || {};
+    const is24v = sl ? !!sl.is_24v : !!fallbackBvm.is_24v;
+    const scale = is24v ? 2.0 : 1.0;
+    const pts = (sl && sl.voltage_series) || fallbackBvm.voltage_series || [];
+    const topups = (sl && sl.topup_events) || fallbackBvm.topup_events || [];
+
+    const padL = 62, padR = m.showTemp ? 54 : 24, padT = 22, padB = 40;
+    const w = 960 - padL - padR;
+    const h = 440 - padT - padB;
+
+    if (pts.length < 2) {
+      return {
+        svg: `<svg class="cm-svg" viewBox="0 0 960 440"><text x="480" y="220" fill="#64748b" font-size="16" text-anchor="middle">${m.loading ? "Loading BVM02 voltage history..." : "No BVM02 samples in this window"}</text></svg>`,
+        points: [],
+        meta: { padL, padR, padT, padB, w, h, tMin: 0, tMax: 0, draggable: false },
+        stats: [],
+        subtitle: "No samples in selected window",
+      };
+    }
+
+    const vals = pts.map((p) => Number(p.v));
+    const tMin = Number(pts[0].t);
+    const tMax = Math.max(tMin + 60_000, Number(pts[pts.length - 1].t));
+    const spanMs = tMax - tMin;
+
+    const autoMin = Math.floor((Math.min(...vals) - 0.15 * scale) * 10) / 10;
+    const autoMax = Math.ceil((Math.max(...vals) + 0.15 * scale) * 10) / 10;
+    const [yLo, yHi] = this._resolveModalYBounds(autoMin, autoMax, 11.2 * scale, 15.0 * scale);
+
+    const xFor = (t) => padL + ((Number(t) - tMin) / spanMs) * w;
+    const yFor = (v) => padT + h - ((Math.max(yLo, Math.min(yHi, Number(v))) - yLo) / (yHi - yLo)) * h;
+
+    // 6 clean Y gridlines
+    const yTicks = [];
+    for (let i = 0; i <= 5; i++) {
+      const tv = yLo + ((yHi - yLo) * i) / 5;
+      const y = yFor(tv);
+      yTicks.push(
+        `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${padL + w}" y2="${y.toFixed(1)}" stroke="rgba(148,163,184,0.13)" />` +
+          `<text x="${padL - 8}" y="${(y + 4).toFixed(1)}" fill="#94a3b8" font-size="11.5" text-anchor="end">${tv.toFixed(2)}V</text>`
+      );
+    }
+
+    // 6 X time gridlines
+    const xTicks = [];
+    for (let i = 0; i <= 5; i++) {
+      const tt = tMin + (spanMs * i) / 5;
+      const x = xFor(tt);
+      xTicks.push(
+        `<line x1="${x.toFixed(1)}" y1="${padT}" x2="${x.toFixed(1)}" y2="${padT + h}" stroke="rgba(148,163,184,0.08)" />` +
+          `<text x="${x.toFixed(1)}" y="${padT + h + 22}" fill="#94a3b8" font-size="11" text-anchor="${i === 0 ? "start" : i === 5 ? "end" : "middle"}">${this._esc(this._fmtAxisTime(tt, spanMs))}</text>`
+      );
+    }
+
+    // Reference lines (only if within visible Y scale)
+    const refLines = [];
+    const addRef = (v, col, lbl) => {
+      if (v >= yLo && v <= yHi) {
+        const y = yFor(v).toFixed(1);
+        refLines.push(
+          `<line x1="${padL}" y1="${y}" x2="${padL + w}" y2="${y}" stroke="${col}" stroke-width="1.2" stroke-dasharray="6 4" opacity="0.85" />` +
+            `<text x="${padL + w - 4}" y="${Number(y) - 5}" fill="${col}" font-size="10.5" font-weight="600" text-anchor="end">${lbl}</text>`
+        );
+      }
+    };
+    addRef(13.8 * scale, "#fbbf24", `ICCU Top-Up ${(13.8 * scale).toFixed(1)}V`);
+    addRef(12.6 * scale, "#4ade80", `Full Rest ${(12.6 * scale).toFixed(1)}V`);
+    addRef(12.1 * scale, "#f87171", `Low Rest ${(12.1 * scale).toFixed(1)}V`);
+
+    const poly = pts.map((p) => `${xFor(p.t).toFixed(1)},${yFor(p.v).toFixed(1)}`).join(" ");
+    const area = `${xFor(pts[0].t).toFixed(1)},${(padT + h).toFixed(1)} ${poly} ${xFor(pts[pts.length - 1].t).toFixed(1)},${(padT + h).toFixed(1)}`;
+
+    // Optional secondary temperature overlay
+    let tempOverlay = "";
+    if (m.showTemp) {
+      const tPts = pts.filter((p) => p.temp_c != null);
+      if (tPts.length >= 2) {
+        const tVals = tPts.map((p) => this._tempVal(p.temp_c));
+        const tLo = Math.min(...tVals) - 4;
+        const tHi = Math.max(tLo + 10, Math.max(...tVals) + 4);
+        const yT = (tv) => padT + h - ((tv - tLo) / (tHi - tLo)) * h;
+        const tPoly = tPts.map((p) => `${xFor(p.t).toFixed(1)},${yT(this._tempVal(p.temp_c)).toFixed(1)}`).join(" ");
+        const tUnit = this._useFahrenheit() ? "°F" : "°C";
+        tempOverlay =
+          `<polyline fill="none" stroke="#c084fc" stroke-width="1.5" stroke-dasharray="4 3" opacity="0.8" points="${tPoly}" />` +
+          `<text x="${padL + w + 8}" y="${padT + 10}" fill="#c084fc" font-size="11">${tHi.toFixed(0)}${tUnit}</text>` +
+          `<text x="${padL + w + 8}" y="${padT + h}" fill="#c084fc" font-size="11">${tLo.toFixed(0)}${tUnit}</text>`;
+      }
+    }
+
+    const topupDots = m.showTopups
+      ? topups
+          .filter((ev) => ev.start_ms >= tMin && ev.start_ms <= tMax)
+          .map((ev) => {
+            const cx = xFor(ev.start_ms);
+            const cy = yFor(ev.peak_v);
+            return `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="4.8" fill="#fbbf24" stroke="#070b12" stroke-width="1.3"></circle>`;
+          })
+          .join("")
+      : "";
+
+    const modalPts = pts.map((p) => {
+      const mode = p.topup ? "Parked Top-Up" : p.parked ? "Parked" : "Driving / Charging";
+      const tStr = p.temp_c != null ? ` • Sensor ${this._fmtTemp(p.temp_c, 0)}` : "";
+      return {
+        x: xFor(p.t),
+        y: yFor(p.v),
+        t: p.t,
+        color: p.topup ? "#fbbf24" : "#38bdf8",
+        tip: `${this._fmtDateTime(p.t)} • ${Number(p.v).toFixed(2)} V (${mode})${tStr}`,
+      };
+    });
+
+    const statsObj = (sl && sl.stats) || {};
+    const minV = statsObj.min_v != null ? statsObj.min_v : Math.min(...vals);
+    const maxV = statsObj.max_v != null ? statsObj.max_v : Math.max(...vals);
+    const medV =
+      statsObj.median_v != null
+        ? statsObj.median_v
+        : [...vals].sort((a, b) => a - b)[Math.floor(vals.length / 2)];
+    const restMed = statsObj.resting_median_v;
+    const tuCount = statsObj.topup_count != null ? statsObj.topup_count : topups.length;
+    const rawCount = sl ? sl.window_samples : pts.length;
+
+    const svg = `
+      <svg class="cm-svg" viewBox="0 0 960 440">
+        <defs>
+          <linearGradient id="cm-bvm-grad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.26" />
+            <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.01" />
+          </linearGradient>
+        </defs>
+        ${yTicks.join("")}
+        ${xTicks.join("")}
+        ${refLines.join("")}
+        <polygon fill="url(#cm-bvm-grad)" points="${area}" />
+        <polyline fill="none" stroke="#38bdf8" stroke-width="2" stroke-linejoin="round" points="${poly}" />
+        ${tempOverlay}
+        ${topupDots}
+        <rect id="cm-drag-rect" x="0" y="${padT}" width="0" height="${h}" fill="rgba(56,189,248,0.18)" stroke="#38bdf8" stroke-width="1.2" style="display:none;pointer-events:none;" />
+        <line id="cm-xhair-v" x1="0" y1="${padT}" x2="0" y2="${padT + h}" stroke="rgba(248,250,252,0.45)" stroke-width="1" stroke-dasharray="3 3" style="display:none;pointer-events:none;" />
+        <circle id="cm-xhair-dot" cx="0" cy="0" r="5.5" fill="#0b1220" stroke="#38bdf8" stroke-width="2.4" style="display:none;pointer-events:none;" />
+      </svg>`;
+
+    return {
+      svg,
+      yLo,
+      yHi,
+      points: modalPts,
+      meta: {
+        padL,
+        padR,
+        padT,
+        padB,
+        w,
+        h,
+        tMin,
+        tMax,
+        fullMin: (sl && sl.all_min_ms) || tMin,
+        fullMax: (sl && sl.all_max_ms) || tMax,
+        draggable: true,
+      },
+      subtitle: `${this._fmtDateTime(tMin)} → ${this._fmtDateTime(tMax)} (${rawCount.toLocaleString()} raw samples, ${pts.length} plotted)`,
+      defaultReadout: `Window span: ${(spanMs / 3600_000).toFixed(spanMs < 48 * 3600_000 ? 1 : 0)}h • Hover for exact reading or drag horizontally to zoom into 1-min resolution.`,
+      stats: [
+        { k: "Window Min", v: `${Number(minV).toFixed(2)} V`, cls: minV < 12.1 * scale ? "danger" : "" },
+        { k: "Window Median", v: `${Number(medV).toFixed(2)} V` },
+        { k: "Window Max", v: `${Number(maxV).toFixed(2)} V` },
+        { k: "Parked Rest Median", v: restMed != null ? `${Number(restMed).toFixed(2)} V` : "—" },
+        { k: "Parked Top-Ups", v: `${tuCount}`, cls: tuCount >= 6 ? "warn" : "" },
+      ],
+    };
+  }
+
+  _buildModal12vIbs(d) {
+    const m = this._modal;
+    const allPts = (d.health_series || []).filter((p) => p.min_12v_soc != null);
+    const padL = 58, padR = 24, padT = 22, padB = 40;
+    const w = 960 - padL - padR;
+    const h = 440 - padT - padB;
+
+    if (allPts.length < 2) {
+      return {
+        svg: `<svg class="cm-svg" viewBox="0 0 960 440"><text x="480" y="220" fill="#64748b" font-size="16" text-anchor="middle">Need at least 2 sessions in this timeframe</text></svg>`,
+        points: [],
+        meta: { padL, padR, padT, padB, w, h, tMin: 0, tMax: 0, draggable: false },
+        stats: [],
+        subtitle: "Insufficient IBS sessions",
+      };
+    }
+
+    const fullMin = Number(allPts[0].t);
+    const fullMax = Math.max(fullMin + 60_000, Number(allPts[allPts.length - 1].t));
+    const pts =
+      m.zoomStart != null && m.zoomEnd != null
+        ? allPts.filter((p) => p.t >= m.zoomStart && p.t <= m.zoomEnd)
+        : allPts;
+    const activePts = pts.length >= 2 ? pts : allPts;
+
+    const vals = activePts.map((p) => Number(p.min_12v_soc));
+    const tMin = m.zoomStart != null ? m.zoomStart : Number(activePts[0].t);
+    const tMax = Math.max(tMin + 60_000, m.zoomEnd != null ? m.zoomEnd : Number(activePts[activePts.length - 1].t));
+    const spanMs = tMax - tMin;
+
+    const autoMin = Math.max(0, Math.min(72, Math.floor((Math.min(...vals) - 4) / 5) * 5));
+    const autoMax = 100;
+    const [yLo, yHi] = this._resolveModalYBounds(autoMin, autoMax, 50, 100);
+
+    const xFor = (t) => padL + ((Number(t) - tMin) / spanMs) * w;
+    const yFor = (v) => padT + h - ((Math.max(yLo, Math.min(yHi, Number(v))) - yLo) / (yHi - yLo)) * h;
+
+    const yTicks = [];
+    for (let i = 0; i <= 5; i++) {
+      const tv = yLo + ((yHi - yLo) * i) / 5;
+      const y = yFor(tv);
+      yTicks.push(
+        `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${padL + w}" y2="${y.toFixed(1)}" stroke="rgba(148,163,184,0.13)" />` +
+          `<text x="${padL - 8}" y="${(y + 4).toFixed(1)}" fill="#94a3b8" font-size="11.5" text-anchor="end">${tv.toFixed(0)}%</text>`
+      );
+    }
+    const xTicks = [];
+    for (let i = 0; i <= 5; i++) {
+      const tt = tMin + (spanMs * i) / 5;
+      const x = xFor(tt);
+      xTicks.push(
+        `<line x1="${x.toFixed(1)}" y1="${padT}" x2="${x.toFixed(1)}" y2="${padT + h}" stroke="rgba(148,163,184,0.08)" />` +
+          `<text x="${x.toFixed(1)}" y="${padT + h + 22}" fill="#94a3b8" font-size="11" text-anchor="${i === 0 ? "start" : i === 5 ? "end" : "middle"}">${this._esc(this._fmtAxisTime(tt, spanMs))}</text>`
+      );
+    }
+
+    const watchLine =
+      75 >= yLo && 75 <= yHi
+        ? `<line x1="${padL}" y1="${yFor(75).toFixed(1)}" x2="${padL + w}" y2="${yFor(75).toFixed(1)}" stroke="#f87171" stroke-width="1.4" stroke-dasharray="6 4" />` +
+          `<text x="${padL + w - 4}" y="${(yFor(75) - 5).toFixed(1)}" fill="#f87171" font-size="10.5" font-weight="600" text-anchor="end">75% Watch Line</text>`
+        : "";
+
+    const poly = activePts.map((p) => `${xFor(p.t).toFixed(1)},${yFor(p.min_12v_soc).toFixed(1)}`).join(" ");
+    const area = `${xFor(activePts[0].t).toFixed(1)},${(padT + h).toFixed(1)} ${poly} ${xFor(activePts[activePts.length - 1].t).toFixed(1)},${(padT + h).toFixed(1)}`;
+    const dots = activePts
+      .map((p) => {
+        const v = Number(p.min_12v_soc);
+        const col = v < 75 ? "#f87171" : v < 82 ? "#fbbf24" : "#4ade80";
+        return `<circle cx="${xFor(p.t).toFixed(1)}" cy="${yFor(v).toFixed(1)}" r="4.5" fill="${col}" stroke="#070b12" stroke-width="1.2"></circle>`;
+      })
+      .join("");
+
+    const modalPts = activePts.map((p) => {
+      const v = Number(p.min_12v_soc);
+      return {
+        x: xFor(p.t),
+        y: yFor(v),
+        t: p.t,
+        color: v < 75 ? "#f87171" : v < 82 ? "#fbbf24" : "#4ade80",
+        tip: `${this._fmtDateTime(p.t)} (${p.kind}) • Session Min 12V: ${v}%`,
+      };
+    });
+
+    const minV = Math.min(...vals);
+    const maxV = Math.max(...vals);
+    const avgV = vals.reduce((a, b) => a + b, 0) / vals.length;
+
+    return {
+      svg: `
+        <svg class="cm-svg" viewBox="0 0 960 440">
+          <defs>
+            <linearGradient id="cm-v12-grad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.24" />
+              <stop offset="100%" stop-color="#f59e0b" stop-opacity="0.01" />
+            </linearGradient>
+          </defs>
+          ${yTicks.join("")}
+          ${xTicks.join("")}
+          ${watchLine}
+          <polygon fill="url(#cm-v12-grad)" points="${area}" />
+          <polyline fill="none" stroke="#f59e0b" stroke-width="2.3" stroke-linejoin="round" points="${poly}" />
+          ${dots}
+          <rect id="cm-drag-rect" x="0" y="${padT}" width="0" height="${h}" fill="rgba(56,189,248,0.18)" stroke="#38bdf8" stroke-width="1.2" style="display:none;pointer-events:none;" />
+          <line id="cm-xhair-v" x1="0" y1="${padT}" x2="0" y2="${padT + h}" stroke="rgba(248,250,252,0.45)" stroke-width="1" stroke-dasharray="3 3" style="display:none;pointer-events:none;" />
+          <circle id="cm-xhair-dot" cx="0" cy="0" r="6" fill="#0b1220" stroke="#fbbf24" stroke-width="2.4" style="display:none;pointer-events:none;" />
+        </svg>`,
+      yLo,
+      yHi,
+      points: modalPts,
+      meta: { padL, padR, padT, padB, w, h, tMin, tMax, fullMin, fullMax, draggable: true },
+      subtitle: `${activePts.length} sessions • ${this._fmtDateTime(tMin)} → ${this._fmtDateTime(tMax)}`,
+      stats: [
+        { k: "Sessions", v: String(activePts.length) },
+        { k: "Period Low", v: `${minV}%`, cls: minV < 75 ? "danger" : minV < 82 ? "warn" : "good" },
+        { k: "Average", v: `${avgV.toFixed(1)}%` },
+        { k: "Period High", v: `${maxV}%` },
+      ],
+    };
+  }
+
+  _buildModalPackTemp(d) {
+    const m = this._modal;
+    const isF = this._useFahrenheit();
+    const tUnit = isF ? "°F" : "°C";
+    const allPts = (d.health_series || []).filter((p) => p.pack_temp_min_c != null || p.outside_temp_c != null);
+    const padL = 62, padR = 24, padT = 22, padB = 40;
+    const w = 960 - padL - padR;
+    const h = 440 - padT - padB;
+
+    if (allPts.length < 2) {
+      return {
+        svg: `<svg class="cm-svg" viewBox="0 0 960 440"><text x="480" y="220" fill="#64748b" font-size="16" text-anchor="middle">Need at least 2 sessions for thermal trend</text></svg>`,
+        points: [],
+        meta: { padL, padR, padT, padB, w, h, tMin: 0, tMax: 0, draggable: false },
+        stats: [],
+        subtitle: "Insufficient thermal data",
+      };
+    }
+
+    const fullMin = Number(allPts[0].t);
+    const fullMax = Math.max(fullMin + 60_000, Number(allPts[allPts.length - 1].t));
+    const filtered =
+      m.zoomStart != null && m.zoomEnd != null
+        ? allPts.filter((p) => p.t >= m.zoomStart && p.t <= m.zoomEnd)
+        : allPts;
+    const pts = filtered.length >= 2 ? filtered : allPts;
+
+    const tMin = m.zoomStart != null ? m.zoomStart : Number(pts[0].t);
+    const tMax = Math.max(tMin + 60_000, m.zoomEnd != null ? m.zoomEnd : Number(pts[pts.length - 1].t));
+    const spanMs = tMax - tMin;
+
+    const allVals = [];
+    const pkVals = [];
+    const outVals = [];
+    pts.forEach((p) => {
+      if (p.pack_temp_min_c != null) {
+        const v = this._tempVal(p.pack_temp_min_c);
+        allVals.push(v);
+        pkVals.push(v);
+      }
+      if (p.outside_temp_c != null) {
+        const v = this._tempVal(p.outside_temp_c);
+        allVals.push(v);
+        outVals.push(v);
+      }
+    });
+
+    const freezeVal = isF ? 32 : 0;
+    const autoMin = Math.floor(Math.min(freezeVal - 4, ...allVals) - 3);
+    const autoMax = Math.ceil(Math.max(freezeVal + 8, ...allVals) + 3);
+    const [yLo, yHi] = this._resolveModalYBounds(autoMin, autoMax, isF ? -10 : -25, isF ? 100 : 40);
+
+    const xFor = (t) => padL + ((Number(t) - tMin) / spanMs) * w;
+    const yFor = (v) => padT + h - ((Math.max(yLo, Math.min(yHi, v)) - yLo) / (yHi - yLo)) * h;
+
+    const yTicks = [];
+    for (let i = 0; i <= 5; i++) {
+      const tv = yLo + ((yHi - yLo) * i) / 5;
+      const y = yFor(tv);
+      yTicks.push(
+        `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${padL + w}" y2="${y.toFixed(1)}" stroke="rgba(148,163,184,0.13)" />` +
+          `<text x="${padL - 8}" y="${(y + 4).toFixed(1)}" fill="#94a3b8" font-size="11.5" text-anchor="end">${tv.toFixed(0)}${tUnit}</text>`
+      );
+    }
+    const xTicks = [];
+    for (let i = 0; i <= 5; i++) {
+      const tt = tMin + (spanMs * i) / 5;
+      const x = xFor(tt);
+      xTicks.push(
+        `<line x1="${x.toFixed(1)}" y1="${padT}" x2="${x.toFixed(1)}" y2="${padT + h}" stroke="rgba(148,163,184,0.08)" />` +
+          `<text x="${x.toFixed(1)}" y="${padT + h + 22}" fill="#94a3b8" font-size="11" text-anchor="${i === 0 ? "start" : i === 5 ? "end" : "middle"}">${this._esc(this._fmtAxisTime(tt, spanMs))}</text>`
+      );
+    }
+
+    const freezeLine =
+      freezeVal >= yLo && freezeVal <= yHi
+        ? `<line x1="${padL}" y1="${yFor(freezeVal).toFixed(1)}" x2="${padL + w}" y2="${yFor(freezeVal).toFixed(1)}" stroke="rgba(226,232,240,0.45)" stroke-dasharray="5 4" />` +
+          `<text x="${padL + w - 4}" y="${(yFor(freezeVal) - 5).toFixed(1)}" fill="#cbd5e1" font-size="10.5" text-anchor="end">Freezing (${freezeVal}${tUnit})</text>`
+        : "";
+
+    const pkPts = pts.filter((p) => p.pack_temp_min_c != null);
+    const outPts = pts.filter((p) => p.outside_temp_c != null);
+    const pkPoly = pkPts.map((p) => `${xFor(p.t).toFixed(1)},${yFor(this._tempVal(p.pack_temp_min_c)).toFixed(1)}`).join(" ");
+    const outPoly = outPts.map((p) => `${xFor(p.t).toFixed(1)},${yFor(this._tempVal(p.outside_temp_c)).toFixed(1)}`).join(" ");
+    const pkArea =
+      pkPts.length >= 2
+        ? `${xFor(pkPts[0].t).toFixed(1)},${(padT + h).toFixed(1)} ${pkPoly} ${xFor(pkPts[pkPts.length - 1].t).toFixed(1)},${(padT + h).toFixed(1)}`
+        : "";
+    const pkDots = pkPts
+      .map((p) => `<circle cx="${xFor(p.t).toFixed(1)}" cy="${yFor(this._tempVal(p.pack_temp_min_c)).toFixed(1)}" r="4" fill="#38bdf8" stroke="#070b12" stroke-width="1.1"></circle>`)
+      .join("");
+
+    const modalPts = pts.map((p) => {
+      const mainY = p.pack_temp_min_c != null ? yFor(this._tempVal(p.pack_temp_min_c)) : yFor(this._tempVal(p.outside_temp_c));
+      const pkStr = p.pack_temp_min_c != null ? `Pack Min ${this._fmtTemp(p.pack_temp_min_c, 1)}` : "";
+      const outStr = p.outside_temp_c != null ? `Outside ${this._fmtTemp(p.outside_temp_c, 0)}` : "";
+      const deltaStr =
+        p.pack_temp_min_c != null && p.outside_temp_c != null
+          ? ` (Δ ${(this._tempVal(p.pack_temp_min_c) - this._tempVal(p.outside_temp_c)).toFixed(1)}${tUnit})`
+          : "";
+      return {
+        x: xFor(p.t),
+        y: mainY,
+        t: p.t,
+        color: "#38bdf8",
+        tip: `${this._fmtDateTime(p.t)} • ${[pkStr, outStr].filter(Boolean).join(" • ")}${deltaStr}`,
+      };
+    });
+
+    return {
+      svg: `
+        <svg class="cm-svg" viewBox="0 0 960 440">
+          <defs>
+            <linearGradient id="cm-pack-grad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.24" />
+              <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.01" />
+            </linearGradient>
+          </defs>
+          ${yTicks.join("")}
+          ${xTicks.join("")}
+          ${freezeLine}
+          ${pkArea ? `<polygon fill="url(#cm-pack-grad)" points="${pkArea}" />` : ""}
+          ${outPoly ? `<polyline fill="none" stroke="#94a3b8" stroke-width="1.8" stroke-dasharray="5 4" points="${outPoly}" />` : ""}
+          ${pkPoly ? `<polyline fill="none" stroke="#38bdf8" stroke-width="2.4" stroke-linejoin="round" points="${pkPoly}" />` : ""}
+          ${pkDots}
+          <rect id="cm-drag-rect" x="0" y="${padT}" width="0" height="${h}" fill="rgba(56,189,248,0.18)" stroke="#38bdf8" stroke-width="1.2" style="display:none;pointer-events:none;" />
+          <line id="cm-xhair-v" x1="0" y1="${padT}" x2="0" y2="${padT + h}" stroke="rgba(248,250,252,0.45)" stroke-width="1" stroke-dasharray="3 3" style="display:none;pointer-events:none;" />
+          <circle id="cm-xhair-dot" cx="0" cy="0" r="6" fill="#0b1220" stroke="#38bdf8" stroke-width="2.4" style="display:none;pointer-events:none;" />
+        </svg>`,
+      yLo,
+      yHi,
+      points: modalPts,
+      meta: { padL, padR, padT, padB, w, h, tMin, tMax, fullMin, fullMax, draggable: true },
+      subtitle: `${pts.length} sessions • ${this._fmtDateTime(tMin)} → ${this._fmtDateTime(tMax)}`,
+      stats: [
+        { k: "Pack Min Low", v: pkVals.length ? `${Math.min(...pkVals).toFixed(1)}${tUnit}` : "—" },
+        { k: "Pack Min High", v: pkVals.length ? `${Math.max(...pkVals).toFixed(1)}${tUnit}` : "—" },
+        { k: "Outside Low", v: outVals.length ? `${Math.min(...outVals).toFixed(0)}${tUnit}` : "—" },
+        { k: "Outside High", v: outVals.length ? `${Math.max(...outVals).toFixed(0)}${tUnit}` : "—" },
+      ],
+    };
+  }
+
+  _buildModalEffTrend(d) {
+    const m = this._modal;
+    const isImp = this._useImperial();
+    const scale = isImp ? 1.0 : 1.0 / 0.621371192;
+    const unit = isImp ? "mi/kWh" : "km/kWh";
+    const allPts = [...(d.trips || [])].reverse().filter((t) => t.mi_per_kwh != null);
+    const padL = 62, padR = 24, padT = 22, padB = 40;
+    const w = 960 - padL - padR;
+    const h = 440 - padT - padB;
+
+    if (!allPts.length) {
+      return {
+        svg: `<svg class="cm-svg" viewBox="0 0 960 440"><text x="480" y="220" fill="#64748b" font-size="16" text-anchor="middle">No efficiency trips in this timeframe</text></svg>`,
+        points: [],
+        meta: { padL, padR, padT, padB, w, h, tMin: 0, tMax: 0, draggable: false },
+        stats: [],
+        subtitle: "No trips in timeframe",
+      };
+    }
+
+    const fullMin = Number(allPts[0].started_ms);
+    const fullMax = Math.max(fullMin + 3600_000, Number(allPts[allPts.length - 1].started_ms));
+    const filtered =
+      m.zoomStart != null && m.zoomEnd != null
+        ? allPts.filter((p) => p.started_ms >= m.zoomStart && p.started_ms <= m.zoomEnd)
+        : allPts;
+    const pts = filtered.length >= 1 ? filtered : allPts;
+
+    const vals = pts.map((p) => Number(p.mi_per_kwh) * scale);
+    const autoMin = 0;
+    const autoMax = Math.ceil(Math.max(4.0 * scale, ...vals) * 1.12 * 10) / 10;
+    const [yLo, yHi] = this._resolveModalYBounds(autoMin, autoMax, 0, 5.0 * scale);
+
+    const tMin = m.zoomStart != null ? m.zoomStart : Number(pts[0].started_ms);
+    const tMax = Math.max(tMin + 3600_000, m.zoomEnd != null ? m.zoomEnd : Number(pts[pts.length - 1].started_ms));
+    const spanMs = tMax - tMin;
+
+    const step = w / Math.max(1, pts.length);
+    const barW = Math.max(5, Math.min(34, step * 0.66));
+    const xIdx = (i) => padL + i * step + step / 2;
+    const yFor = (v) => padT + h - ((Math.max(yLo, Math.min(yHi, v)) - yLo) / (yHi - yLo)) * h;
+
+    const yTicks = [];
+    for (let i = 0; i <= 5; i++) {
+      const tv = yLo + ((yHi - yLo) * i) / 5;
+      const y = yFor(tv);
+      yTicks.push(
+        `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${padL + w}" y2="${y.toFixed(1)}" stroke="rgba(148,163,184,0.13)" />` +
+          `<text x="${padL - 8}" y="${(y + 4).toFixed(1)}" fill="#94a3b8" font-size="11.5" text-anchor="end">${tv.toFixed(1)}</text>`
+      );
+    }
+
+    const bars = pts
+      .map((p, i) => {
+        const v = vals[i];
+        const cx = xIdx(i);
+        const x = cx - barW / 2;
+        const y = yFor(v);
+        const bh = Math.max(2, padT + h - y);
+        const showLbl = pts.length <= 12 || i === 0 || i === pts.length - 1 || i % Math.ceil(pts.length / 7) === 0;
+        const lbl = new Date(p.started_ms).toLocaleDateString(undefined, { month: "numeric", day: "numeric" });
+        return (
+          `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="4" fill="url(#cm-eff-grad)" fill-opacity="0.9"></rect>` +
+          (showLbl ? `<text x="${cx.toFixed(1)}" y="${padT + h + 22}" fill="#94a3b8" font-size="11" text-anchor="middle">${lbl}</text>` : "")
+        );
+      })
+      .join("");
+
+    const avgPoly = vals
+      .map((_, i) => {
+        const sl = vals.slice(Math.max(0, i - 3), i + 1);
+        const avg = sl.reduce((a, b) => a + b, 0) / sl.length;
+        return `${xIdx(i).toFixed(1)},${yFor(avg).toFixed(1)}`;
+      })
+      .join(" ");
+
+    const modalPts = pts.map((p, i) => ({
+      x: xIdx(i),
+      y: yFor(vals[i]),
+      t: p.started_ms,
+      sid: p.primary_session_id,
+      color: "#38bdf8",
+      tip: `${this._fmtDateTime(p.started_ms)} • ${vals[i].toFixed(2)} ${unit} • ${this._fmtDist(p.distance_km, 1)} • Out ${this._fmtTemp(p.avg_outside_temp_c, 0)} (click to open in Garage)`,
+    }));
+
+    const totDist = pts.reduce((a, p) => a + (Number(p.distance_mi) || 0), 0);
+    const totKwh = pts.reduce((a, p) => a + (Number(p.energy_used_kwh) || 0), 0);
+    const wAvg = totKwh > 0.05 ? (totDist / totKwh) * scale : null;
+
+    return {
+      svg: `
+        <svg class="cm-svg" viewBox="0 0 960 440">
+          <defs>
+            <linearGradient id="cm-eff-grad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.95" />
+              <stop offset="100%" stop-color="#0284c7" stop-opacity="0.34" />
+            </linearGradient>
+          </defs>
+          ${yTicks.join("")}
+          ${bars}
+          ${pts.length >= 2 ? `<polyline fill="none" stroke="#fbbf24" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" points="${avgPoly}" />` : ""}
+          <rect id="cm-drag-rect" x="0" y="${padT}" width="0" height="${h}" fill="rgba(56,189,248,0.18)" stroke="#38bdf8" stroke-width="1.2" style="display:none;pointer-events:none;" />
+          <line id="cm-xhair-v" x1="0" y1="${padT}" x2="0" y2="${padT + h}" stroke="rgba(248,250,252,0.45)" stroke-width="1" stroke-dasharray="3 3" style="display:none;pointer-events:none;" />
+          <circle id="cm-xhair-dot" cx="0" cy="0" r="6" fill="#0b1220" stroke="#38bdf8" stroke-width="2.4" style="display:none;pointer-events:none;" />
+        </svg>`,
+      yLo,
+      yHi,
+      points: modalPts,
+      meta: { padL, padR, padT, padB, w, h, tMin, tMax, fullMin, fullMax, draggable: true },
+      subtitle: `${pts.length} stitched trips • ${this._fmtDateTime(tMin)} → ${this._fmtDateTime(tMax)}`,
+      defaultReadout: "Hover any bar to inspect trip • Click a bar to open in Garage Panel • Drag to zoom timeframe.",
+      stats: [
+        { k: "Trips Shown", v: String(pts.length) },
+        { k: "Weighted Avg", v: wAvg != null ? `${wAvg.toFixed(2)} ${unit}` : "—", cls: "good" },
+        { k: "Best Trip", v: `${Math.max(...vals).toFixed(2)} ${unit}` },
+        { k: "Lowest Trip", v: `${Math.min(...vals).toFixed(2)} ${unit}` },
+      ],
+    };
+  }
+
+  _buildModalTempScatter(d) {
+    const m = this._modal;
+    const isImp = this._useImperial();
+    const isF = this._useFahrenheit();
+    const eScale = isImp ? 1.0 : 1.0 / 0.621371192;
+    const eUnit = isImp ? "mi/kWh" : "km/kWh";
+    const tUnit = isF ? "°F" : "°C";
+    const rawPts = d.temp_scatter || [];
+    const pts = m.scatterFilter === "all" ? rawPts : rawPts.filter((p) => p.speed_class === m.scatterFilter);
+
+    const padL = 62, padR = 24, padT = 22, padB = 42;
+    const w = 960 - padL - padR;
+    const h = 440 - padT - padB;
+
+    if (!pts.length) {
+      return {
+        svg: `<svg class="cm-svg" viewBox="0 0 960 440"><text x="480" y="220" fill="#64748b" font-size="16" text-anchor="middle">No matching trips with outside temperature</text></svg>`,
+        points: [],
+        meta: { padL, padR, padT, padB, w, h, draggable: false, is2d: true },
+        stats: [],
+        subtitle: "No matching trips",
+      };
+    }
+
+    const xs = pts.map((p) => this._tempVal(p.temp_c));
+    const ys = pts.map((p) => Number(p.mi_per_kwh) * eScale);
+    let minX = Math.min(...xs) - 5;
+    let maxX = Math.max(...xs) + 5;
+    if (maxX - minX < 15) {
+      minX -= 8;
+      maxX += 8;
+    }
+    const autoMin = Math.max(0, Math.floor((Math.min(...ys) - 0.3) * 10) / 10);
+    const autoMax = Math.ceil(Math.max(autoMin + 1.2, Math.max(...ys) + 0.3) * 10) / 10;
+    const [yLo, yHi] = this._resolveModalYBounds(autoMin, autoMax, 0, 5.0 * eScale);
+
+    const xFor = (v) => padL + ((v - minX) / (maxX - minX)) * w;
+    const yFor = (v) => padT + h - ((Math.max(yLo, Math.min(yHi, v)) - yLo) / (yHi - yLo)) * h;
+
+    const yTicks = [];
+    for (let i = 0; i <= 5; i++) {
+      const tv = yLo + ((yHi - yLo) * i) / 5;
+      const y = yFor(tv);
+      yTicks.push(
+        `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${padL + w}" y2="${y.toFixed(1)}" stroke="rgba(148,163,184,0.13)" />` +
+          `<text x="${padL - 8}" y="${(y + 4).toFixed(1)}" fill="#94a3b8" font-size="11.5" text-anchor="end">${tv.toFixed(1)}</text>`
+      );
+    }
+    const xTicks = [];
+    for (let i = 0; i <= 5; i++) {
+      const tv = minX + ((maxX - minX) * i) / 5;
+      const x = xFor(tv);
+      xTicks.push(
+        `<line x1="${x.toFixed(1)}" y1="${padT}" x2="${x.toFixed(1)}" y2="${padT + h}" stroke="rgba(148,163,184,0.08)" />` +
+          `<text x="${x.toFixed(1)}" y="${padT + h + 24}" fill="#94a3b8" font-size="11.5" text-anchor="middle">${tv.toFixed(0)}${tUnit}</text>`
+      );
+    }
+
+    let trendLine = "";
+    let slopePer10 = null;
+    if (pts.length >= 3) {
+      const mx = xs.reduce((a, b) => a + b, 0) / xs.length;
+      const my = ys.reduce((a, b) => a + b, 0) / ys.length;
+      let num = 0, den = 0;
+      for (let i = 0; i < xs.length; i++) {
+        num += (xs[i] - mx) * (ys[i] - my);
+        den += (xs[i] - mx) * (xs[i] - mx);
+      }
+      if (den > 1.0) {
+        const slope = num / den;
+        slopePer10 = slope * 10;
+        const intercept = my - slope * mx;
+        const x1 = minX + 1, x2 = maxX - 1;
+        const y1 = Math.max(yLo, Math.min(yHi, slope * x1 + intercept));
+        const y2 = Math.max(yLo, Math.min(yHi, slope * x2 + intercept));
+        trendLine = `<line x1="${xFor(x1).toFixed(1)}" y1="${yFor(y1).toFixed(1)}" x2="${xFor(x2).toFixed(1)}" y2="${yFor(y2).toFixed(1)}" stroke="#f59e0b" stroke-width="2.2" stroke-dasharray="6 4" />`;
+      }
+    }
+
+    const dots = pts
+      .map((p, i) => {
+        const cx = xFor(xs[i]);
+        const cy = yFor(ys[i]);
+        const r = Math.max(5.5, Math.min(11, 4.2 + Math.sqrt(Number(p.distance_mi) || 1) * 1.05));
+        const col = p.speed_class === "highway" ? "#38bdf8" : "#4ade80";
+        return `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${r.toFixed(1)}" fill="${col}" fill-opacity="0.86" stroke="#070b12" stroke-width="1.4"></circle>`;
+      })
+      .join("");
+
+    const modalPts = pts.map((p, i) => ({
+      x: xFor(xs[i]),
+      y: yFor(ys[i]),
+      sid: p.id,
+      color: p.speed_class === "highway" ? "#38bdf8" : "#4ade80",
+      tip: `${this._fmtDateTime(p.t)} • ${xs[i].toFixed(0)}${tUnit} • ${ys[i].toFixed(2)} ${eUnit} • ${Number(p.distance_mi).toFixed(1)} mi (${p.speed_class}, max ${p.max_speed_mph} mph) — click to open`,
+    }));
+
+    const avgY = ys.reduce((a, b) => a + b, 0) / ys.length;
+    return {
+      svg: `
+        <svg class="cm-svg" viewBox="0 0 960 440">
+          ${yTicks.join("")}
+          ${xTicks.join("")}
+          ${trendLine}
+          ${dots}
+          <line id="cm-xhair-v" x1="0" y1="${padT}" x2="0" y2="${padT + h}" stroke="rgba(248,250,252,0.35)" stroke-width="1" stroke-dasharray="3 3" style="display:none;pointer-events:none;" />
+          <circle id="cm-xhair-dot" cx="0" cy="0" r="8" fill="none" stroke="#f8fafc" stroke-width="2.4" style="display:none;pointer-events:none;" />
+        </svg>`,
+      yLo,
+      yHi,
+      points: modalPts,
+      meta: { padL, padR, padT, padB, w, h, draggable: false, is2d: true },
+      subtitle: `${pts.length} trips • Temperature span ${Math.min(...xs).toFixed(0)}${tUnit} to ${Math.max(...xs).toFixed(0)}${tUnit}`,
+      stats: [
+        { k: "Trips Plotted", v: String(pts.length) },
+        { k: "Mean Efficiency", v: `${avgY.toFixed(2)} ${eUnit}`, cls: "good" },
+        { k: "Temp Sensitivity", v: slopePer10 != null ? `${slopePer10 >= 0 ? "+" : ""}${slopePer10.toFixed(2)} ${eUnit} / 10${tUnit}` : "—" },
+        { k: "Temp Range", v: `${Math.min(...xs).toFixed(0)}–${Math.max(...xs).toFixed(0)}${tUnit}` },
+      ],
+    };
+  }
+
+  _buildModalDailyCharging(d) {
+    const m = this._modal;
+    const allDays = d.daily_charging || [];
+    const padL = 62, padR = 24, padT = 22, padB = 40;
+    const w = 960 - padL - padR;
+    const h = 440 - padT - padB;
+
+    if (!allDays.length) {
+      return {
+        svg: `<svg class="cm-svg" viewBox="0 0 960 440"><text x="480" y="220" fill="#64748b" font-size="16" text-anchor="middle">No Emporia charging history in this timeframe</text></svg>`,
+        points: [],
+        meta: { padL, padR, padT, padB, w, h, draggable: false },
+        stats: [],
+        subtitle: "No charging history",
+      };
+    }
+
+    const withTs = allDays.map((day) => ({ ...day, t: new Date(`${day.date}T12:00:00`).getTime() }));
+    const fullMin = withTs[0].t;
+    const fullMax = Math.max(fullMin + 86_400_000, withTs[withTs.length - 1].t);
+    const filtered =
+      m.zoomStart != null && m.zoomEnd != null
+        ? withTs.filter((day) => day.t >= m.zoomStart && day.t <= m.zoomEnd)
+        : withTs;
+    const days = filtered.length >= 1 ? filtered : withTs;
+
+    const autoMax = Math.ceil(Math.max(10, ...days.map((day) => Number(day.total_kwh) || 0)) * 1.15);
+    const [yLo, yHi] = this._resolveModalYBounds(0, autoMax, 0, Math.max(60, autoMax));
+
+    const step = w / days.length;
+    const barW = Math.max(8, Math.min(44, step * 0.68));
+    const yFor = (v) => padT + h - ((Math.max(yLo, Math.min(yHi, v)) - yLo) / (yHi - yLo)) * h;
+
+    const yTicks = [];
+    for (let i = 0; i <= 5; i++) {
+      const tv = yLo + ((yHi - yLo) * i) / 5;
+      const y = yFor(tv);
+      yTicks.push(
+        `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${padL + w}" y2="${y.toFixed(1)}" stroke="rgba(148,163,184,0.13)" />` +
+          `<text x="${padL - 8}" y="${(y + 4).toFixed(1)}" fill="#94a3b8" font-size="11.5" text-anchor="end">${tv.toFixed(0)} kWh</text>`
+      );
+    }
+
+    const bars = days
+      .map((day, i) => {
+        const p = Number(day.primary_kwh) || 0;
+        const s = Number(day.secondary_kwh) || 0;
+        const cx = padL + i * step + step / 2;
+        const x = cx - barW / 2;
+        const yP = yFor(p);
+        const hP = Math.max(0, padT + h - yP);
+        const yS = yFor(p + s);
+        const hS = Math.max(0, yP - yS);
+        const showLbl = days.length <= 16 || i === 0 || i === days.length - 1 || i % Math.ceil(days.length / 10) === 0;
+        return (
+          (hP > 0 ? `<rect x="${x.toFixed(1)}" y="${yP.toFixed(1)}" width="${barW.toFixed(1)}" height="${hP.toFixed(1)}" rx="3" fill="url(#cm-chg-b)"></rect>` : "") +
+          (hS > 0 ? `<rect x="${x.toFixed(1)}" y="${yS.toFixed(1)}" width="${barW.toFixed(1)}" height="${hS.toFixed(1)}" rx="3" fill="url(#cm-chg-w)"></rect>` : "") +
+          (showLbl ? `<text x="${cx.toFixed(1)}" y="${padT + h + 22}" fill="#94a3b8" font-size="11" text-anchor="middle">${day.label}</text>` : "")
+        );
+      })
+      .join("");
+
+    const modalPts = days.map((day, i) => {
+      const p = Number(day.primary_kwh) || 0;
+      const s = Number(day.secondary_kwh) || 0;
+      return {
+        x: padL + i * step + step / 2,
+        y: yFor(p + s),
+        t: day.t,
+        color: "#38bdf8",
+        tip: `${day.date} • Total ${(p + s).toFixed(1)} kWh (Black ${p.toFixed(1)} • White ${s.toFixed(1)}) • Est. $${Number(day.est_cost_usd || 0).toFixed(2)} (@ ${day.avg_rate_cents}¢/kWh)`,
+      };
+    });
+
+    const sumBlack = days.reduce((a, day) => a + (Number(day.primary_kwh) || 0), 0);
+    const sumWhite = days.reduce((a, day) => a + (Number(day.secondary_kwh) || 0), 0);
+    const sumCost = days.reduce((a, day) => a + (Number(day.est_cost_usd) || 0), 0);
+    const tMin = m.zoomStart != null ? m.zoomStart : days[0].t;
+    const tMax = Math.max(tMin + 86_400_000, m.zoomEnd != null ? m.zoomEnd : days[days.length - 1].t);
+
+    return {
+      svg: `
+        <svg class="cm-svg" viewBox="0 0 960 440">
+          <defs>
+            <linearGradient id="cm-chg-b" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.95" />
+              <stop offset="100%" stop-color="#0284c7" stop-opacity="0.45" />
+            </linearGradient>
+            <linearGradient id="cm-chg-w" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#c084fc" stop-opacity="0.95" />
+              <stop offset="100%" stop-color="#7e22ce" stop-opacity="0.5" />
+            </linearGradient>
+          </defs>
+          ${yTicks.join("")}
+          ${bars}
+          <rect id="cm-drag-rect" x="0" y="${padT}" width="0" height="${h}" fill="rgba(56,189,248,0.18)" stroke="#38bdf8" stroke-width="1.2" style="display:none;pointer-events:none;" />
+          <line id="cm-xhair-v" x1="0" y1="${padT}" x2="0" y2="${padT + h}" stroke="rgba(248,250,252,0.45)" stroke-width="1" stroke-dasharray="3 3" style="display:none;pointer-events:none;" />
+          <circle id="cm-xhair-dot" cx="0" cy="0" r="6" fill="#0b1220" stroke="#38bdf8" stroke-width="2.4" style="display:none;pointer-events:none;" />
+        </svg>`,
+      yLo,
+      yHi,
+      points: modalPts,
+      meta: { padL, padR, padT, padB, w, h, tMin, tMax, fullMin, fullMax, draggable: true },
+      subtitle: `${days.length} days (${days[0].date} → ${days[days.length - 1].date})`,
+      stats: [
+        { k: "Total Wall kWh", v: `${(sumBlack + sumWhite).toFixed(1)} kWh` },
+        { k: "Black EV", v: `${sumBlack.toFixed(1)} kWh` },
+        { k: "White EV", v: `${sumWhite.toFixed(1)} kWh` },
+        { k: "Est. Cost", v: `$${sumCost.toFixed(2)}`, cls: "good" },
+      ],
+    };
   }
 
   _esc(s) {

@@ -745,6 +745,116 @@ def _finalize_topup_pulse(samples: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def slice_bvm02_window(
+    records: list[dict[str, Any]],
+    bvm02_samples: list[dict[str, Any]],
+    bvm02_meta: dict[str, Any] | None = None,
+    live_state: dict[str, Any] | None = None,
+    *,
+    start_ms: int | None = None,
+    end_ms: int | None = None,
+    max_points: int = 900,
+) -> dict[str, Any]:
+    """Return a high-resolution, min/max-preserving BVM02 voltage slice for interactive chart zoom."""
+    meta = bvm02_meta if isinstance(bvm02_meta, dict) else {}
+    veh = (live_state or {}).get("vehicle") if isinstance(live_state, dict) else {}
+    if not isinstance(veh, dict):
+        veh = {}
+    is_24v = bool(meta.get("is_24v") or veh.get("bvm02_is_24v"))
+    scale = 2.0 if is_24v else 1.0
+    max_pts = max(100, min(2000, int(max_points or 900)))
+
+    drive_wins, all_active_wins = _build_active_windows(records)
+
+    all_ts_min: int | None = None
+    all_ts_max: int | None = None
+    total_valid = 0
+    windowed: list[dict[str, Any]] = []
+
+    for raw in bvm02_samples or []:
+        if not isinstance(raw, dict):
+            continue
+        t_ms = _opt_int(raw.get("t")) or 0
+        if t_ms < MIN_VALID_EPOCH_MS:
+            continue
+        v = _opt_float(raw.get("v"))
+        if v is None:
+            cv = _opt_int(raw.get("cv"))
+            if cv is not None and cv > 0:
+                v = round(cv / 100.0, 2)
+        if v is None or v < (6.0 * scale) or v > (18.0 * scale):
+            continue
+        total_valid += 1
+        if all_ts_min is None or t_ms < all_ts_min:
+            all_ts_min = t_ms
+        if all_ts_max is None or t_ms > all_ts_max:
+            all_ts_max = t_ms
+        if start_ms is not None and t_ms < start_ms:
+            continue
+        if end_ms is not None and t_ms > end_ms:
+            continue
+        temp_c = _opt_int(raw.get("temp_c"))
+        in_drive = _in_any_window(t_ms, drive_wins)
+        in_active = in_drive or _in_any_window(t_ms, all_active_wins)
+        parked = not in_active
+        topup = parked and v >= (BVM02_TOPUP_VOLTS * scale)
+        windowed.append(
+            {
+                "t": t_ms,
+                "v": round(v, 2),
+                "temp_c": temp_c,
+                "in_drive": in_drive,
+                "parked": parked,
+                "topup": topup,
+            }
+        )
+
+    windowed.sort(key=lambda x: x["t"])
+
+    topup_events: list[dict[str, Any]] = []
+    cur_pulse: list[dict[str, Any]] = []
+    for s in windowed:
+        if s["topup"]:
+            if cur_pulse and (s["t"] - cur_pulse[-1]["t"]) <= BVM02_PULSE_GAP_MS:
+                cur_pulse.append(s)
+            else:
+                if cur_pulse:
+                    topup_events.append(_finalize_topup_pulse(cur_pulse))
+                cur_pulse = [s]
+        else:
+            if cur_pulse and (s["t"] - cur_pulse[-1]["t"]) > BVM02_PULSE_GAP_MS:
+                topup_events.append(_finalize_topup_pulse(cur_pulse))
+                cur_pulse = []
+    if cur_pulse:
+        topup_events.append(_finalize_topup_pulse(cur_pulse))
+
+    vals = [s["v"] for s in windowed]
+    parked_rest = [s["v"] for s in windowed if s["parked"] and s["v"] < (BVM02_REST_MAX_VOLTS * scale)]
+    stats = {
+        "min_v": round(min(vals), 2) if vals else None,
+        "max_v": round(max(vals), 2) if vals else None,
+        "median_v": round(statistics.median(vals), 2) if vals else None,
+        "resting_median_v": round(statistics.median(parked_rest), 2) if parked_rest else None,
+        "topup_count": len(topup_events),
+    }
+
+    series = _downsample_minmax_voltage(windowed, max_points=max_pts)
+    return {
+        "ok": True,
+        "is_24v": is_24v,
+        "total_samples": total_valid,
+        "window_samples": len(windowed),
+        "returned_points": len(series),
+        "all_min_ms": all_ts_min,
+        "all_max_ms": all_ts_max,
+        "start_ms": windowed[0]["t"] if windowed else start_ms,
+        "end_ms": windowed[-1]["t"] if windowed else end_ms,
+        "stats": stats,
+        "topup_events": topup_events[-200:],
+        "voltage_series": series,
+    }
+
+
 def _sustained_resting_min_v(resting_pts: list[tuple[int, float]]) -> float | None:
     """Return the lowest sustained cold-soak resting OCV (15-min rolling median).
 

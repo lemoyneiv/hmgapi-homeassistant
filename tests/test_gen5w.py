@@ -2630,6 +2630,42 @@ class TestAdbModManagerTier1And2(unittest.TestCase):
                 )
             )
 
+    def test_interactive_modal_bvm02_slice_and_ranges(self) -> None:
+        self.assertEqual(analytics._range_to_days("24h"), 1)
+        self.assertEqual(analytics._range_to_days("1d"), 1)
+        self.assertEqual(analytics._range_to_days("3d"), 3)
+        self.assertEqual(analytics._range_to_days("14d"), 14)
+
+        base_ms = 1_797_900_000_000
+        # 6 hours of 1-min samples with one 10-min parked ICCU top-up at hour 3
+        samples = []
+        for m in range(360):
+            v = 14.35 if 180 <= m < 190 else (12.58 if m % 15 else 12.42)
+            samples.append({"t": base_ms + m * 60_000, "v": v, "temp_c": 2})
+
+        sl_full = battery_12v.slice_bvm02_window([], samples, {"volts": 12.58}, max_points=1000)
+        self.assertTrue(sl_full["ok"])
+        self.assertEqual(sl_full["total_samples"], 360)
+        self.assertEqual(sl_full["window_samples"], 360)
+        self.assertEqual(sl_full["returned_points"], 360)
+        self.assertEqual(sl_full["stats"]["topup_count"], 1)
+        self.assertEqual(sl_full["stats"]["max_v"], 14.35)
+        self.assertEqual(sl_full["stats"]["min_v"], 12.42)
+
+        # Zoom into 1-hour slice excluding the top-up
+        sl_zoom = battery_12v.slice_bvm02_window(
+            [], samples, {"volts": 12.58}, start_ms=base_ms, end_ms=base_ms + 60 * 60_000, max_points=500
+        )
+        self.assertEqual(sl_zoom["window_samples"], 61)
+        self.assertEqual(sl_zoom["stats"]["topup_count"], 0)
+        self.assertEqual(sl_zoom["all_min_ms"], base_ms)
+
+        # Verify modal hooks exist in frontend card
+        js = (REPO_ROOT / "custom_components" / "gen5w" / "panel" / "gen5w-analytics-card.js").read_text(encoding="utf-8")
+        self.assertIn("id=\"chart-modal\"", js)
+        self.assertIn("/bvm02?", js)
+        self.assertIn("data-expand-chart=\"battery_12v\"", js)
+
 
 if __name__ == "__main__":
     unittest.main()

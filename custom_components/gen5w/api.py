@@ -39,6 +39,7 @@ from .adb_manager import (
     version_is_newer,
 )
 from .analytics import async_build_analytics_payload
+from .battery_12v import slice_bvm02_window
 from .const import DOMAIN, MAX_MOD_UPLOAD_BYTES, MOD_ID
 from .coordinator import Gen5wVehicleCoordinator
 from .github_upload import (
@@ -1012,6 +1013,50 @@ class Gen5wAdminAnalyticsView(HomeAssistantView):
         return web.json_response(payload)
 
 
+class Gen5wAdminBvm02SeriesView(HomeAssistantView):
+    """HA-authenticated endpoint returning a high-resolution windowed BVM02 voltage slice for interactive zoom."""
+
+    url = "/api/gen5w/admin/analytics/{vehicle_id}/bvm02"
+    name = "api:gen5w:admin_analytics_bvm02"
+    requires_auth = True
+
+    async def get(self, request: web.Request, vehicle_id: str) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        coord = _get_coordinator_by_vid(hass, vehicle_id)
+        if coord is None:
+            return web.json_response({"ok": False, "error": "unknown_vehicle"}, status=404)
+
+        def _parse_int_q(name: str) -> int | None:
+            raw = request.query.get(name)
+            if raw in (None, ""):
+                return None
+            try:
+                return int(float(raw))
+            except (TypeError, ValueError):
+                return None
+
+        start_ms = _parse_int_q("start_ms")
+        end_ms = _parse_int_q("end_ms")
+        max_points = _parse_int_q("max_points") or 900
+
+        def _slice_sync() -> dict[str, Any]:
+            records = coord.store.list_sessions(limit=500)
+            samples = coord.store.get_bvm02_samples() if hasattr(coord.store, "get_bvm02_samples") else []
+            meta = coord.store.get_bvm02_meta() if hasattr(coord.store, "get_bvm02_meta") else {}
+            return slice_bvm02_window(
+                records,
+                samples,
+                meta,
+                coord.state,
+                start_ms=start_ms,
+                end_ms=end_ms,
+                max_points=max_points,
+            )
+
+        payload = await hass.async_add_executor_job(_slice_sync)
+        return web.json_response(payload)
+
+
 class Gen5wAdminGithubUploadView(HomeAssistantView):
     """HA-authenticated endpoint packaging telemetry & optional ADB logs and uploading to GitHub."""
 
@@ -1150,6 +1195,7 @@ def async_register_http_views(hass: HomeAssistant) -> None:
         Gen5wAdminAdbUploadView(),
         Gen5wAdminAdbScreenshotView(),
         Gen5wAdminAnalyticsView(),
+        Gen5wAdminBvm02SeriesView(),
         Gen5wAdminGithubUploadView(),
     ):
         hass.http.register_view(view)
