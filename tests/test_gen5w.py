@@ -2667,6 +2667,41 @@ class TestAdbModManagerTier1And2(unittest.TestCase):
         self.assertIn("data-expand-chart=\"battery_12v\"", js)
         self.assertIn("id=\"cm-chk-default\"", js)
 
+        # Verify ±5-min active padding & >=6m / >=3-sample minimum pulse filter drop brief post-drive blips
+        drv_s = base_ms + 60 * 60_000
+        drv_e = drv_s + 20 * 60_000
+        drv_rec = {
+            "id": "drv-pad",
+            "kind": "drive",
+            "started_ms": drv_s,
+            "ended_ms": drv_e,
+            "duration_sec": 1200,
+            "min_12v_soc": 92,
+            "b12": {"b12_v": 1, "soc_12v_start": 92, "soc_12v_end": 94, "samples_1m": [[drv_s, 92], [drv_e, 94]]},
+        }
+        blip_samples = []
+        for m in range(0, 360):
+            ts = base_ms + m * 60_000
+            v = 12.64
+            if drv_s <= ts <= drv_e + 3 * 60_000:
+                v = 14.30  # drive + 3-min post-drive RTC skew spillover (must be ignored by ±5m pad)
+            elif base_ms + 150 * 60_000 <= ts <= base_ms + 151 * 60_000:
+                v = 14.20  # isolated 2-sample (3m) parked blip (must be ignored by min-duration filter)
+            elif base_ms + 240 * 60_000 <= ts < base_ms + 260 * 60_000:
+                v = 14.65  # genuine 20-min parked ICCU top-up (must count as 1)
+            blip_samples.append({"t": ts, "v": v})
+        res_pad = battery_12v.analyze_12v_health(
+            [drv_rec],
+            {"vehicle": {"soc_12v": 94, "bvm02_voltage_v": 12.64}},
+            bvm02_samples=blip_samples,
+            now_ts=(base_ms + 360 * 60_000) / 1000.0,
+            range_days=7,
+        )
+        self.assertEqual(res_pad["bvm02"]["topups_7d"], 1)
+        self.assertEqual(res_pad["verdict"], "Normal")
+        sl_pad = battery_12v.slice_bvm02_window([drv_rec], blip_samples, max_points=1000)
+        self.assertEqual(sl_pad["stats"]["topup_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

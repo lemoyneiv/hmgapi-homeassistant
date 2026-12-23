@@ -27,7 +27,10 @@ COLLAPSE_DROP_PTS = 50.0
 # BVM02 12V terminal voltage thresholds (scaled 2x automatically if is_24v=True)
 BVM02_TOPUP_VOLTS = 13.80
 BVM02_REST_MAX_VOLTS = 13.20
+BVM02_ACTIVE_PAD_MS = 5 * 60_000
 BVM02_PULSE_GAP_MS = 6 * 60_000
+BVM02_TOPUP_MIN_DURATION_MIN = 6
+BVM02_TOPUP_MIN_SAMPLES = 3
 BVM02_REST_COOLDOWN_MS = 60 * 60_000
 BVM02_REST_TROUGH_WINDOW_MS = 15 * 60_000
 BVM02_REST_TROUGH_MIN_SPAN_MS = 8 * 60_000
@@ -365,10 +368,10 @@ def _build_ibs_drives_and_parks(
 
 
 def _build_active_windows(records: list[dict[str, Any]]) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
-    """Return (drive_windows, all_drive_or_charge_windows) in epoch ms with 2-min padding."""
+    """Return (drive_windows, all_drive_or_charge_windows) in epoch ms with ±5-min padding."""
     drive_wins: list[tuple[int, int]] = []
     all_wins: list[tuple[int, int]] = []
-    pad_ms = 120_000
+    pad_ms = BVM02_ACTIVE_PAD_MS
     for rec in records:
         kind = rec.get("kind")
         if kind not in ("drive", "charge"):
@@ -544,23 +547,8 @@ def _analyze_bvm02_layer(
     cutoff_7d = ref_ms - 7 * 86_400_000
     cutoff_30d = ref_ms - 30 * 86_400_000
 
-    # 1. Detect parked ICCU / Aux Battery Saver+ top-up pulses
-    topup_events: list[dict[str, Any]] = []
-    cur_pulse: list[dict[str, Any]] = []
-    for s in norm:
-        if s["topup"]:
-            if cur_pulse and (s["t"] - cur_pulse[-1]["t"]) <= BVM02_PULSE_GAP_MS:
-                cur_pulse.append(s)
-            else:
-                if cur_pulse:
-                    topup_events.append(_finalize_topup_pulse(cur_pulse))
-                cur_pulse = [s]
-        else:
-            if cur_pulse and (s["t"] - cur_pulse[-1]["t"]) > BVM02_PULSE_GAP_MS:
-                topup_events.append(_finalize_topup_pulse(cur_pulse))
-                cur_pulse = []
-    if cur_pulse:
-        topup_events.append(_finalize_topup_pulse(cur_pulse))
+    # 1. Detect sustained parked ICCU / Aux Battery Saver+ top-up pulses (>= 6 min, >= 3 samples)
+    topup_events = _extract_topup_events(norm)
 
     topups_24h = sum(1 for e in topup_events if e["start_ms"] >= cutoff_24h)
     topups_7d = sum(1 for e in topup_events if e["start_ms"] >= cutoff_7d)
@@ -745,6 +733,36 @@ def _finalize_topup_pulse(samples: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _extract_topup_events(samples: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Group parked >=13.8V samples into sustained ICCU top-up pulses and clear sub-threshold blips."""
+    topup_events: list[dict[str, Any]] = []
+    cur_pulse: list[dict[str, Any]] = []
+
+    def _flush(pulse: list[dict[str, Any]]) -> None:
+        if not pulse:
+            return
+        ev = _finalize_topup_pulse(pulse)
+        if ev["samples"] >= BVM02_TOPUP_MIN_SAMPLES and ev["duration_min"] >= BVM02_TOPUP_MIN_DURATION_MIN:
+            topup_events.append(ev)
+        else:
+            for item in pulse:
+                item["topup"] = False
+
+    for s in samples:
+        if s["topup"]:
+            if cur_pulse and (s["t"] - cur_pulse[-1]["t"]) <= BVM02_PULSE_GAP_MS:
+                cur_pulse.append(s)
+            else:
+                _flush(cur_pulse)
+                cur_pulse = [s]
+        else:
+            if cur_pulse and (s["t"] - cur_pulse[-1]["t"]) > BVM02_PULSE_GAP_MS:
+                _flush(cur_pulse)
+                cur_pulse = []
+    _flush(cur_pulse)
+    return topup_events
+
+
 def slice_bvm02_window(
     records: list[dict[str, Any]],
     bvm02_samples: list[dict[str, Any]],
@@ -811,22 +829,7 @@ def slice_bvm02_window(
 
     windowed.sort(key=lambda x: x["t"])
 
-    topup_events: list[dict[str, Any]] = []
-    cur_pulse: list[dict[str, Any]] = []
-    for s in windowed:
-        if s["topup"]:
-            if cur_pulse and (s["t"] - cur_pulse[-1]["t"]) <= BVM02_PULSE_GAP_MS:
-                cur_pulse.append(s)
-            else:
-                if cur_pulse:
-                    topup_events.append(_finalize_topup_pulse(cur_pulse))
-                cur_pulse = [s]
-        else:
-            if cur_pulse and (s["t"] - cur_pulse[-1]["t"]) > BVM02_PULSE_GAP_MS:
-                topup_events.append(_finalize_topup_pulse(cur_pulse))
-                cur_pulse = []
-    if cur_pulse:
-        topup_events.append(_finalize_topup_pulse(cur_pulse))
+    topup_events = _extract_topup_events(windowed)
 
     vals = [s["v"] for s in windowed]
     parked_rest = [s["v"] for s in windowed if s["parked"] and s["v"] < (BVM02_REST_MAX_VOLTS * scale)]
