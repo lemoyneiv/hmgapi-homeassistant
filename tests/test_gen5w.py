@@ -2469,6 +2469,166 @@ class TestAdbModManagerTier1And2(unittest.TestCase):
             adb_manager.KITKAT_SAFE_MAXDATA - 128,
             f"Wrapped KitKat diagnostic command too large ({len(wrapped.encode('utf-8'))} bytes)",
         )
+        init_src = (REPO_ROOT / "custom_components" / "gen5w" / "__init__.py").read_text(encoding="utf-8")
+        self.assertIn("add_extra_js_url", init_src)
+        self.assertIn("gen5w-analytics-card.js?v=", init_src)
+        self.assertIn("shift_bvm02_history", init_src)
+
+    def test_bvm02_egmp_thresholds_sustained_trough_and_utc_realignment(self) -> None:
+        # 1. Sustained 15-min cold-soak resting trough ignores brief 1-3 min wake dips (12.04V)
+        #    while E-GMP 13.05V smart-float driving stays Normal (12.58V -> Watch, 12.30V -> Check).
+        base_ms = 1_797_800_000_000
+        base_ms -= base_ms % 3_600_000  # align to exact UTC hour boundary
+        drive_s = base_ms + 3 * 3_600_000
+        drive_e = drive_s + 30 * 60_000
+
+        samples = []
+        # 3h resting @ 12.63V with a 3-min door/wake dip to 12.04V at min 60..62
+        for m in range(0, 180):
+            v = 12.04 if 60 <= m <= 62 else 12.63
+            samples.append({"t": base_ms + m * 60_000, "v": v})
+        # 30-min E-GMP drive floating at 13.05V (normal smart-float when 12V is full)
+        for m in range(0, 30):
+            samples.append({"t": drive_s + m * 60_000, "v": 13.05, "eng": 1})
+        # 3h post-drive cold soak @ 12.62V
+        for m in range(0, 180):
+            samples.append({"t": drive_e + m * 60_000, "v": 12.62})
+
+        drive_rec = {
+            "id": "drv-egmp",
+            "kind": "drive",
+            "started_ms": drive_s,
+            "ended_ms": drive_e,
+            "duration_sec": 1800,
+            "min_12v_soc": 94,
+            "b12": {
+                "b12_v": 1,
+                "soc_12v_start": 94,
+                "soc_12v_end": 95,
+                "samples_1m": [[drive_s, 94], [drive_e, 95]],
+            },
+        }
+        now_ms = drive_e + 180 * 60_000
+        res_ok = battery_12v.analyze_12v_health(
+            [drive_rec],
+            {"vehicle": {"soc_12v": 95, "bvm02_voltage_v": 12.62}},
+            bvm02_samples=samples,
+            now_ts=now_ms / 1000.0,
+            range_days=7,
+        )
+        self.assertEqual(res_ok["verdict"], "Normal")
+        self.assertEqual(res_ok["bvm02"]["resting_ocv_min_7d_v"], 12.62)
+        self.assertEqual(res_ok["bvm02"]["drive_charge_v_median"], 13.05)
+
+        # Low E-GMP drive voltage: 12.58V -> Watch, 12.30V -> Check battery
+        watch_samples = [
+            ({**s, "v": 12.58} if drive_s <= s["t"] < drive_e else s) for s in samples
+        ]
+        res_watch = battery_12v.analyze_12v_health(
+            [drive_rec],
+            {"vehicle": {"soc_12v": 95, "bvm02_voltage_v": 12.62}},
+            bvm02_samples=watch_samples,
+            now_ts=now_ms / 1000.0,
+            range_days=7,
+        )
+        self.assertEqual(res_watch["verdict"], "Watch")
+
+        check_samples = [
+            ({**s, "v": 12.30} if drive_s <= s["t"] < drive_e else s) for s in samples
+        ]
+        res_check = battery_12v.analyze_12v_health(
+            [drive_rec],
+            {"vehicle": {"soc_12v": 95, "bvm02_voltage_v": 12.62}},
+            bvm02_samples=check_samples,
+            now_ts=now_ms / 1000.0,
+            range_days=7,
+        )
+        self.assertEqual(res_check["verdict"], "Check battery")
+
+        # 2. Automatic one-time pre-UTC CST(-6h) -> UTC clock-jump realignment:
+        #    Simulate 24 dense pre-gap hours shifted -6h behind HA's UTC drive/charge windows,
+        #    a 6h gap containing 2 isolated true-UTC live samples, and 1 dense post-gap UTC hour.
+        with tempfile.TemporaryDirectory() as tmp:
+            entry = _FakeEntry(
+                {
+                    CONF_VEHICLE_ID: "ioniq5-realign",
+                    CONF_VEHICLE_NAME: "Ioniq 5",
+                    CONF_HA_URL: "http://ha.local:8123",
+                    CONF_SCOPED_TOKEN: "tok-realign",
+                }
+            )
+            coord = coordinator.Gen5wVehicleCoordinator(None, entry, Path(tmp), defer_io=False)
+            shift_ms = 6 * 3_600_000
+            start_utc = base_ms
+            # 4 real UTC drive/charge sessions inside [start_utc + 8h .. start_utc + 26h]
+            active_starts = [start_utc + h * 3_600_000 for h in (8, 13, 18, 25)]
+            for idx, as_ms in enumerate(active_starts):
+                ae_ms = as_ms + 30 * 60_000
+                coord.store._index.append(
+                    {
+                        "id": f"sess-{idx}",
+                        "kind": "drive" if idx % 2 == 0 else "charge",
+                        "started_ms": as_ms,
+                        "ended_ms": ae_ms,
+                        "duration_sec": 1800,
+                        "min_12v_soc": 92,
+                        "b12": {
+                            "b12_v": 1,
+                            "soc_12v_start": 92,
+                            "soc_12v_end": 95,
+                            "samples_1m": [[as_ms, 92], [ae_ms, 95]],
+                        },
+                    }
+                )
+            coord.store._save_index()
+
+            # Build 24h of pre-UTC flash samples stamped 6h early: [start_utc .. start_utc + 24h)
+            # (which represent real UTC [start_utc + 6h .. start_utc + 30h))
+            shifted_bvm = []
+            for m in range(0, 24 * 60):
+                real_t = start_utc + shift_ms + m * 60_000
+                recorded_t = real_t - shift_ms  # stamped in CST (-6h)
+                in_real_act = any(as_ms <= real_t < as_ms + 30 * 60_000 for as_ms in active_starts)
+                shifted_bvm.append({"t": recorded_t, "v": 14.50 if in_real_act else 12.63})
+            # 2 isolated true-UTC live samples inside the 6h gap (at start_utc + 28h24m & 28h55m)
+            live_gap_1 = start_utc + 28 * 3_600_000 + 24 * 60_000
+            live_gap_2 = start_utc + 28 * 3_600_000 + 55 * 60_000
+            shifted_bvm.append({"t": live_gap_1, "v": 12.64})
+            shifted_bvm.append({"t": live_gap_2, "v": 12.64})
+            # 1 dense true-UTC post-gap hour starting at start_utc + 30h (6h after last pre-gap hour 23Z)
+            post_gap_start = start_utc + 30 * 3_600_000
+            for m in range(0, 59):
+                shifted_bvm.append({"t": post_gap_start + m * 60_000, "v": 12.64})
+
+            coord.store.ingest_bvm02_history(shifted_bvm, meta={"volts": 12.64, "mac": "AA:BB:CC:DD:EE:FF"})
+
+            # Before realignment: the 4 drives/charges show up as fake parked top-ups -> Watch/Check
+            pre_summary = coord.battery_12v_summary(now_ts=(post_gap_start + 60 * 60_000) / 1000.0)
+            self.assertEqual(pre_summary["bvm02"]["topups_7d"], 4)
+            self.assertNotEqual(pre_summary["verdict"], "Normal")
+
+            # Run auto-realignment with CST (-6.0h)
+            realigned = asyncio.run(coord.async_auto_realign_bvm02_if_needed(local_utc_offset_hours=-6.0))
+            self.assertIsNotNone(realigned)
+            self.assertEqual(realigned["shift_hours"], 6)
+            self.assertEqual(realigned["shifted"], 24 * 60)
+            self.assertEqual(realigned["hits_before"], 0)
+            self.assertEqual(realigned["hits_after"], 120)
+
+            # After realignment: drives/charges align 1:1 with HA windows -> 0 fake top-ups, 14.50V drive, Normal
+            post_summary = coord.battery_12v_summary(now_ts=(post_gap_start + 60 * 60_000) / 1000.0)
+            self.assertEqual(post_summary["bvm02"]["drive_charge_v_median"], 14.50)
+            self.assertEqual(post_summary["bvm02"]["topups_7d"], 0)
+            self.assertEqual(post_summary["verdict"], "Normal")
+
+            # Strictly idempotent: second run returns None and does not re-shift
+            self.assertIsNone(asyncio.run(coord.async_auto_realign_bvm02_if_needed(local_utc_offset_hours=-6.0)))
+            # Even if flag were stripped, already-UTC data never false-triggers clock shift detection
+            self.assertIsNone(
+                battery_12v.detect_bvm02_clock_shift(
+                    coord.store.list_sessions(limit=500), coord.store.get_bvm02_samples(), -6.0
+                )
+            )
 
 
 if __name__ == "__main__":

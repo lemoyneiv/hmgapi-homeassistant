@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 import hmac
 import json
 import logging
@@ -10,6 +11,7 @@ from pathlib import Path
 import time
 import uuid
 from typing import Any, Callable
+from zoneinfo import ZoneInfo
 
 from .const import (
     COMMAND_QUEUE_TTL_SEC,
@@ -53,7 +55,7 @@ from .adb_manager import (
     install_mod_zips_batch_over_adb,
 )
 from .analytics import compute_rollup_metrics
-from .battery_12v import analyze_12v_health
+from .battery_12v import analyze_12v_health, detect_bvm02_clock_shift
 from .statistics import async_backfill_trip_statistics
 from .store import Gen5wTelemetryStore
 
@@ -192,6 +194,7 @@ class Gen5wVehicleCoordinator:
             await self.hass.async_add_executor_job(self._load_from_disk_sync)
         else:
             self._load_from_disk_sync()
+        await self.async_auto_realign_bvm02_if_needed()
 
     @property
     def ha_url(self) -> str:
@@ -870,8 +873,151 @@ class Gen5wVehicleCoordinator:
                 detail=f"{ingested['total']} total stored",
                 notify=False,
             )
+            await self.async_auto_realign_bvm02_if_needed()
         self.notify_listeners()
         return {"added": int(ingested.get("added") or 0), "total": int(ingested.get("total") or 0)}
+
+    def _resolve_local_utc_offset_hours(self, ref_ms: int | None = None) -> float:
+        """Resolve Home Assistant's configured local UTC offset in hours (e.g. -6.0 for CST)."""
+        tz_name = ""
+        if self.hass is not None and getattr(self.hass, "config", None) is not None:
+            tz_name = str(getattr(self.hass.config, "time_zone", "") or "").strip()
+        ref_dt: datetime
+        if ref_ms is not None and ref_ms > 0:
+            ref_dt = datetime.fromtimestamp(ref_ms / 1000.0, tz=timezone.utc)
+        else:
+            ref_dt = datetime.now(timezone.utc)
+        if tz_name:
+            try:
+                off = ref_dt.astimezone(ZoneInfo(tz_name)).utcoffset()
+                if off is not None:
+                    return off.total_seconds() / 3600.0
+            except Exception:
+                pass
+        try:
+            off = ref_dt.astimezone().utcoffset()
+            if off is not None:
+                return off.total_seconds() / 3600.0
+        except Exception:
+            pass
+        return 0.0
+
+    async def async_auto_realign_bvm02_if_needed(
+        self,
+        *,
+        local_utc_offset_hours: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Detect and auto-realign a one-time local-time -> UTC RTC jump in stored BVM02 history."""
+        meta = self.store.get_bvm02_meta()
+        if meta.get("utc_gap_realigned"):
+            return None
+        samples = self.store.get_bvm02_samples()
+        if len(samples) < 500:
+            return None
+
+        ref_ms = int(samples[-1].get("t") or 0)
+        offset_h = (
+            float(local_utc_offset_hours)
+            if local_utc_offset_hours is not None
+            else self._resolve_local_utc_offset_hours(ref_ms)
+        )
+        veh = self.state.get("vehicle") if isinstance(self.state, dict) else {}
+        is_24v = bool(meta.get("is_24v") or (isinstance(veh, dict) and veh.get("bvm02_is_24v")))
+
+        def _detect_and_shift() -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+            match = detect_bvm02_clock_shift(
+                self.store.list_sessions(limit=500),
+                samples,
+                offset_h,
+                is_24v=is_24v,
+            )
+            if match is None:
+                return None, None
+            shifted = self.store.shift_bvm02_history(
+                match["cutoff_ms"],
+                int(match["shift_hours"]) * 3_600_000,
+                reason="auto_utc_gap",
+                mark_utc_realigned=True,
+                hits_before=match["hits_before"],
+                hits_after=match["hits_after"],
+            )
+            return match, shifted
+
+        if self.hass is not None:
+            match, shifted = await self.hass.async_add_executor_job(_detect_and_shift)
+        else:
+            match, shifted = _detect_and_shift()
+
+        if match is None or not shifted or shifted.get("shifted", 0) <= 0:
+            return None
+
+        stat_samples = shifted.get("stat_samples") or []
+        if stat_samples and self.hass is not None:
+            await async_backfill_trip_statistics(
+                self.hass, self.vehicle_id, self.vehicle_name, stat_samples
+            )
+        self.invalidate_battery_12v_cache()
+        shift_h = int(match["shift_hours"])
+        sign = "+" if shift_h >= 0 else ""
+        _LOGGER.info(
+            "Gen5W (%s): auto-realigned %d pre-UTC BVM02 samples by %s%dh (active-window hits %d -> %d)",
+            self.vehicle_id,
+            shifted["shifted"],
+            sign,
+            shift_h,
+            match["hits_before"],
+            match["hits_after"],
+        )
+        await self.async_log_activity(
+            "car",
+            "HA",
+            "bvm02_clock_realigned",
+            f"Realigned {shifted['shifted']} pre-UTC BVM02 sample(s) by {sign}{shift_h}h",
+            status="ok",
+            detail=f"Active-window matches {match['hits_before']}→{match['hits_after']} ({shifted['total']} stored)",
+            notify=False,
+        )
+        self.notify_listeners()
+        return {
+            "shifted": int(shifted["shifted"]),
+            "total": int(shifted["total"]),
+            "shift_hours": shift_h,
+            "cutoff_ms": int(match["cutoff_ms"]),
+            "hits_before": int(match["hits_before"]),
+            "hits_after": int(match["hits_after"]),
+        }
+
+    async def async_shift_bvm02_history(self, before_ms: int, offset_hours: float) -> dict[str, Any]:
+        """Manually shift stored BVM02 samples older than before_ms by offset_hours."""
+        offset_ms = int(round(float(offset_hours) * 3_600_000.0))
+        if offset_ms == 0:
+            raise ValueError("offset_hours must be non-zero")
+        if self.hass is not None:
+            res = await self.hass.async_add_executor_job(
+                lambda: self.store.shift_bvm02_history(before_ms, offset_ms, reason="manual")
+            )
+        else:
+            res = self.store.shift_bvm02_history(before_ms, offset_ms, reason="manual")
+
+        stat_samples = res.get("stat_samples") or []
+        if stat_samples and self.hass is not None:
+            await async_backfill_trip_statistics(
+                self.hass, self.vehicle_id, self.vehicle_name, stat_samples
+            )
+        self.invalidate_battery_12v_cache()
+        if res.get("shifted", 0) > 0:
+            sign = "+" if offset_hours >= 0 else ""
+            await self.async_log_activity(
+                "car",
+                "HA",
+                "bvm02_clock_realigned",
+                f"Shifted {res['shifted']} BVM02 sample(s) by {sign}{offset_hours:g}h",
+                status="ok",
+                detail=f"{res['total']} total stored",
+                notify=False,
+            )
+            self.notify_listeners()
+        return {"ok": True, "shifted": int(res.get("shifted") or 0), "total": int(res.get("total") or 0)}
 
     async def async_request_short_keep_awake(self, minutes: int = 10) -> None:
         """Best-effort live keep-awake bump before large ADB installs so the car stays awake mid-transfer."""

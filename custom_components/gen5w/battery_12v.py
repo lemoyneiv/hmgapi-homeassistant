@@ -29,11 +29,18 @@ BVM02_TOPUP_VOLTS = 13.80
 BVM02_REST_MAX_VOLTS = 13.20
 BVM02_PULSE_GAP_MS = 6 * 60_000
 BVM02_REST_COOLDOWN_MS = 60 * 60_000
+BVM02_REST_TROUGH_WINDOW_MS = 15 * 60_000
+BVM02_REST_TROUGH_MIN_SPAN_MS = 8 * 60_000
+BVM02_REST_TROUGH_MIN_SAMPLES = 5
 BVM02_REST_WATCH_V = 12.10
 BVM02_REST_CHECK_V = 11.80
 BVM02_REST_MED_WATCH_V = 12.20
 BVM02_REST_MED_CHECK_V = 11.95
-BVM02_DRIVE_LOW_V = 13.30
+# E-GMP ICCU LDC intentionally floats at ~12.8-13.2V once the 12V battery nears full SoC
+# during a drive; genuine LDC charging faults pull driving median below 12.65V / 12.45V.
+BVM02_DRIVE_WATCH_LOW_V = 12.65
+BVM02_DRIVE_CHECK_LOW_V = 12.45
+BVM02_DRIVE_LOW_V = BVM02_DRIVE_CHECK_LOW_V
 BVM02_DRIVE_HIGH_V = 15.30
 BVM02_TOPUP_WATCH_PER_DAY = 2.0
 BVM02_TOPUP_CHECK_PER_DAY = 4.0
@@ -584,13 +591,14 @@ def _analyze_bvm02_layer(
             continue
         resting_all.append(s)
 
-    resting_7d = [s["v"] for s in resting_all if s["t"] >= cutoff_7d]
+    resting_7d_pts = [(s["t"], s["v"]) for s in resting_all if s["t"] >= cutoff_7d]
+    resting_7d = [v for _, v in resting_7d_pts]
     base_end_ms = (norm[0]["t"] + BASELINE_DAYS * 86_400_000) if norm else ref_ms
     resting_base = [s["v"] for s in resting_all if s["t"] < base_end_ms] or [s["v"] for s in resting_all]
 
     resting_ocv_latest_v = resting_all[-1]["v"] if resting_all else None
     resting_ocv_7d_v = round(statistics.median(resting_7d), 2) if resting_7d else None
-    resting_ocv_min_7d_v = round(min(resting_7d), 2) if resting_7d else None
+    resting_ocv_min_7d_v = _sustained_resting_min_v(resting_7d_pts)
     resting_ocv_baseline_v = round(statistics.median(resting_base), 2) if len(resting_base) >= 3 else None
 
     ocv_for_soc = resting_ocv_7d_v if resting_ocv_7d_v is not None else resting_ocv_latest_v
@@ -650,9 +658,19 @@ def _analyze_bvm02_layer(
             )
         )
 
-    if drive_v_med is not None and drive_v_med < (BVM02_DRIVE_LOW_V * scale):
+    if drive_v_med is not None and drive_v_med < (BVM02_DRIVE_CHECK_LOW_V * scale):
         findings.append(
-            (2, f"low ICCU charging voltage while driving (median {drive_v_med:.2f}V < {BVM02_DRIVE_LOW_V * scale:.1f}V)")
+            (
+                2,
+                f"low ICCU charging voltage while driving (median {drive_v_med:.2f}V < {BVM02_DRIVE_CHECK_LOW_V * scale:.2f}V)",
+            )
+        )
+    elif drive_v_med is not None and drive_v_med < (BVM02_DRIVE_WATCH_LOW_V * scale):
+        findings.append(
+            (
+                1,
+                f"low ICCU float voltage while driving (median {drive_v_med:.2f}V < {BVM02_DRIVE_WATCH_LOW_V * scale:.2f}V)",
+            )
         )
     if drive_v_max is not None and drive_v_max > (BVM02_DRIVE_HIGH_V * scale):
         findings.append(
@@ -725,6 +743,120 @@ def _finalize_topup_pulse(samples: list[dict[str, Any]]) -> dict[str, Any]:
         "peak_v": peak_v,
         "samples": len(samples),
     }
+
+
+def _sustained_resting_min_v(resting_pts: list[tuple[int, float]]) -> float | None:
+    """Return the lowest sustained cold-soak resting OCV (15-min rolling median).
+
+    Ignores brief 1-5 min transient load dips (door/hatch open, Bluelink wake,
+    Dark Standby Wi-Fi check-in) while accurately capturing genuine overnight
+    cold-soak voltage troughs. Falls back to raw minimum on sparse history.
+    """
+    if not resting_pts:
+        return None
+    best_sustained: float | None = None
+    lo = 0
+    for hi, (t_hi, _) in enumerate(resting_pts):
+        while lo < hi and (t_hi - resting_pts[lo][0]) > BVM02_REST_TROUGH_WINDOW_MS:
+            lo += 1
+        count = hi - lo + 1
+        if (
+            count >= BVM02_REST_TROUGH_MIN_SAMPLES
+            and (t_hi - resting_pts[lo][0]) >= BVM02_REST_TROUGH_MIN_SPAN_MS
+        ):
+            med = statistics.median(v for _, v in resting_pts[lo : hi + 1])
+            if best_sustained is None or med < best_sustained:
+                best_sustained = med
+    if best_sustained is not None:
+        return round(best_sustained, 2)
+    return round(min(v for _, v in resting_pts), 2)
+
+
+def detect_bvm02_clock_shift(
+    records: list[dict[str, Any]],
+    bvm02_samples: list[dict[str, Any]],
+    local_utc_offset_hours: float,
+    *,
+    is_24v: bool = False,
+) -> dict[str, Any] | None:
+    """Detect a one-time local-time -> UTC RTC jump in BVM02 flash history.
+
+    When a BVM02 previously ran on local time (e.g. CST = UTC-6) and was later
+    synced to UTC, flash history shows a clean ~|offset|-hour empty gap between
+    dense pre-jump flash hours and dense post-jump UTC hours, and shifting pre-gap
+    high-voltage samples (>= 13.8V) by -local_utc_offset_hours dramatically snaps
+    them into HA's recorded UTC drive and HV-charging windows.
+    """
+    delta_h = int(round(-float(local_utc_offset_hours)))
+    if delta_h < 2 or delta_h > 11 or not bvm02_samples or len(bvm02_samples) < 500:
+        return None
+
+    _, all_active_wins = _build_active_windows(records)
+    if len(all_active_wins) < 3:
+        return None
+
+    scale = 2.0 if is_24v else 1.0
+    hour_counts: dict[int, int] = {}
+    valid_rows: list[tuple[int, float]] = []
+    for raw in bvm02_samples:
+        if not isinstance(raw, dict):
+            continue
+        t_ms = _opt_int(raw.get("t")) or 0
+        if t_ms < MIN_VALID_EPOCH_MS:
+            continue
+        v = _opt_float(raw.get("v"))
+        if v is None:
+            cv = _opt_int(raw.get("cv"))
+            if cv is not None and cv > 0:
+                v = cv / 100.0
+        if v is None or v < (6.0 * scale) or v > (18.0 * scale):
+            continue
+        valid_rows.append((t_ms, v))
+        h = t_ms // 3_600_000
+        hour_counts[h] = hour_counts.get(h, 0) + 1
+
+    dense_hours = sorted(h for h, cnt in hour_counts.items() if cnt >= 15)
+    if len(dense_hours) < 10:
+        return None
+
+    shift_ms = delta_h * 3_600_000
+    min_win_s = all_active_wins[0][0] - shift_ms
+    max_win_e = all_active_wins[-1][1] + shift_ms
+    high_v_thresh = BVM02_TOPUP_VOLTS * scale
+
+    for idx in range(len(dense_hours) - 1, 0, -1):
+        h_next = dense_hours[idx]
+        h_prev = dense_hours[idx - 1]
+        gap_h = h_next - h_prev
+        if gap_h < delta_h or gap_h > (delta_h + 2):
+            continue
+        cutoff_ms = (h_prev + 1) * 3_600_000
+        pre_count = 0
+        high_v_ts: list[int] = []
+        for t_ms, v in valid_rows:
+            if t_ms < cutoff_ms:
+                pre_count += 1
+                if v >= high_v_thresh and min_win_s <= t_ms <= max_win_e:
+                    high_v_ts.append(t_ms)
+        if pre_count < 500 or len(high_v_ts) < 20:
+            continue
+
+        hits_zero = sum(1 for t_ms in high_v_ts if _in_any_window(t_ms, all_active_wins))
+        hits_shifted = sum(1 for t_ms in high_v_ts if _in_any_window(t_ms + shift_ms, all_active_wins))
+        hits_opposite = sum(1 for t_ms in high_v_ts if _in_any_window(t_ms - shift_ms, all_active_wins))
+        if (
+            hits_shifted >= 20
+            and hits_shifted >= max(20, hits_zero * 2)
+            and hits_shifted > hits_opposite * 1.5
+        ):
+            return {
+                "cutoff_ms": cutoff_ms,
+                "shift_hours": delta_h,
+                "pre_count": pre_count,
+                "hits_before": hits_zero,
+                "hits_after": hits_shifted,
+            }
+    return None
 
 
 def analyze_12v_health(

@@ -404,6 +404,88 @@ class Gen5wTelemetryStore:
     def get_bvm02_meta(self) -> dict[str, Any]:
         return dict(self._bvm02_meta)
 
+    def shift_bvm02_history(
+        self,
+        before_ms: int,
+        offset_ms: int,
+        *,
+        reason: str = "manual",
+        mark_utc_realigned: bool = False,
+        hits_before: int | None = None,
+        hits_after: int | None = None,
+    ) -> dict[str, Any]:
+        """Shift stored BVM02 samples strictly older than before_ms by offset_ms, deduplicate, and persist.
+
+        Samples at or after before_ms stay untouched and win on minute-bucket collisions so already-UTC
+        readings are never overwritten by shifted legacy flash rows.
+        """
+        if not self._bvm02_samples or offset_ms == 0 or before_ms < MIN_VALID_EPOCH_MS:
+            return {"shifted": 0, "total": len(self._bvm02_samples), "stat_samples": []}
+
+        by_minute: dict[int, dict[str, Any]] = {}
+        shifted = 0
+        stat_samples: list[dict[str, Any]] = []
+
+        # First insert shifted legacy rows, then overlay untouched (>= before_ms) rows so true-UTC wins collisions.
+        unshifted_rows: list[dict[str, Any]] = []
+        for row in self._bvm02_samples:
+            t_ms = int(row.get("t") or 0)
+            if t_ms < MIN_VALID_EPOCH_MS:
+                continue
+            if t_ms < before_ms:
+                new_t = t_ms + offset_ms
+                if new_t < MIN_VALID_EPOCH_MS:
+                    continue
+                new_row = dict(row)
+                new_row["t"] = new_t
+                by_minute[new_t // 60_000] = new_row
+                shifted += 1
+                stat_row: dict[str, Any] = {"timestamp_ms": new_t, "bvm02_voltage_v": new_row["v"]}
+                if "temp_c" in new_row:
+                    stat_row["bvm02_temp_c"] = new_row["temp_c"]
+                stat_samples.append(stat_row)
+            else:
+                unshifted_rows.append(row)
+
+        if shifted == 0:
+            return {"shifted": 0, "total": len(self._bvm02_samples), "stat_samples": []}
+
+        for row in unshifted_rows:
+            t_ms = int(row.get("t") or 0)
+            by_minute[t_ms // 60_000] = row
+
+        merged = sorted(by_minute.values(), key=lambda r: int(r["t"]))
+        if merged:
+            cutoff_ms = max(int(time.time() * 1000), int(merged[-1]["t"])) - BVM02_RETENTION_MS
+            merged = [r for r in merged if int(r["t"]) >= cutoff_ms]
+        if len(merged) > MAX_BVM02_SAMPLES:
+            merged = merged[-MAX_BVM02_SAMPLES:]
+        self._bvm02_samples = merged
+
+        meta = dict(self._bvm02_meta)
+        info: dict[str, Any] = {
+            "before_ms": int(before_ms),
+            "offset_hours": round(offset_ms / 3_600_000.0, 2),
+            "shifted": shifted,
+            "reason": reason,
+            "at": int(time.time()),
+        }
+        if hits_before is not None and hits_after is not None:
+            info["hits_before"] = int(hits_before)
+            info["hits_after"] = int(hits_after)
+        if mark_utc_realigned:
+            meta["utc_gap_realigned"] = info
+        meta["last_clock_shift"] = info
+        meta["updated_at"] = int(time.time())
+        self._bvm02_meta = meta
+        self._save_bvm02()
+
+        return {
+            "shifted": shifted,
+            "total": len(self._bvm02_samples),
+            "stat_samples": stat_samples,
+        }
+
     def list_sessions(self, kind: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
         items = self._index
         if kind:

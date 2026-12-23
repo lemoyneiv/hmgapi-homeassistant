@@ -1089,8 +1089,10 @@ class Gen5wAnalyticsCard extends HTMLElement {
             ? `Range ${Number(bvm.drive_charge_v_min).toFixed(2)}–${Number(bvm.drive_charge_v_max).toFixed(2)}V`
             : "ICCU/LDC while driving",
         cls:
-          bvm.drive_charge_v_median != null && bvm.drive_charge_v_median < (bvm.is_24v ? 26.6 : 13.3)
+          bvm.drive_charge_v_median != null && bvm.drive_charge_v_median < (bvm.is_24v ? 24.9 : 12.45)
             ? "danger"
+            : bvm.drive_charge_v_median != null && bvm.drive_charge_v_median < (bvm.is_24v ? 25.3 : 12.65)
+            ? "warn"
             : "",
       });
       tiles.push({

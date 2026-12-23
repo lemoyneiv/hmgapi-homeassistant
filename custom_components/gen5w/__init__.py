@@ -94,6 +94,17 @@ async def _async_register_panel_once(hass: HomeAssistant) -> None:
         panel_file = Path(panel_dir) / "gen5w-panel.js"
         panel_ver = f"{VERSION}-{int(panel_file.stat().st_mtime)}" if panel_file.is_file() else VERSION
 
+        analytics_file = Path(panel_dir) / "gen5w-analytics-card.js"
+        analytics_ver = (
+            f"{VERSION}-{int(analytics_file.stat().st_mtime)}" if analytics_file.is_file() else VERSION
+        )
+        try:
+            from homeassistant.components.frontend import add_extra_js_url
+
+            add_extra_js_url(hass, f"/gen5w_static/gen5w-analytics-card.js?v={analytics_ver}")
+        except Exception:
+            pass
+
         try:
             await panel_custom.async_register_panel(
                 hass,
@@ -297,14 +308,34 @@ def _async_register_services_once(hass: HomeAssistant) -> None:
         _LOGGER.info("Gen5W ADB (%s) `%s` (rc=%d) -> %s", coord.vehicle_id, cmd, rc, out.strip()[:400])
         return {"ok": rc == 0, "exit_code": rc, "output": out}
 
+    async def _handle_shift_bvm02_history(call: ServiceCall) -> dict[str, Any]:
+        from datetime import datetime, timezone
+
+        coord = _resolve_target_coordinator(hass, call)
+        before_iso = str(call.data.get("before_iso") or "").strip()
+        if not before_iso:
+            raise RuntimeError("before_iso is required (e.g. 2026-12-22T22:00:00Z)")
+        parsed = datetime.fromisoformat(before_iso.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        before_ms = int(parsed.timestamp() * 1000)
+        offset_hours = float(call.data["offset_hours"])
+        if abs(offset_hours) > 14.0 or offset_hours == 0.0:
+            raise RuntimeError("offset_hours must be non-zero and within [-14, 14]")
+        return await coord.async_shift_bvm02_history(before_ms, offset_hours)
+
     hass.services.async_register(DOMAIN, "send_command", _handle_send_command)
     hass.services.async_register(DOMAIN, "schedule_wake", _handle_schedule_wake)
     if opt_response is not None:
         hass.services.async_register(DOMAIN, "adb_bootstrap", _handle_adb_bootstrap, supports_response=opt_response)
         hass.services.async_register(DOMAIN, "adb_install_zip", _handle_adb_install_zip, supports_response=opt_response)
         hass.services.async_register(DOMAIN, "adb_command", _handle_adb_command, supports_response=opt_response)
+        hass.services.async_register(
+            DOMAIN, "shift_bvm02_history", _handle_shift_bvm02_history, supports_response=opt_response
+        )
     else:
         hass.services.async_register(DOMAIN, "adb_bootstrap", _handle_adb_bootstrap)
         hass.services.async_register(DOMAIN, "adb_install_zip", _handle_adb_install_zip)
         hass.services.async_register(DOMAIN, "adb_command", _handle_adb_command)
+        hass.services.async_register(DOMAIN, "shift_bvm02_history", _handle_shift_bvm02_history)
     domain_data["services_registered"] = True
