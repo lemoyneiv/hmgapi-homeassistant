@@ -1,12 +1,12 @@
 {
   "id": "hmgapi-homeassistant",
   "name": "Home Assistant Bridge",
-  "version": "0.1.15",
+  "version": "0.1.16",
   "hmgapi": ">=1.1.0",
   "authors": ["lemoyneiv"],
   "license": "MIT",
   "repo": "https://github.com/lemoyneiv/hmgapi-homeassistant",
-  "description": "Local Home Wi-Fi bridge to Home Assistant for Gen5W head units: sub-second WebSocket state & command queue, 1 Hz GPS & EV driving telemetry backfill, 12V-safe Dark Standby, climate/EV/lock actuation, CONNECT button quick-actions, and Wireless ADB OTA.",
+  "description": "Local Home Wi-Fi bridge to Home Assistant for Gen5W head units: sub-second WebSocket state & command queue, 1 Hz GPS & EV driving telemetry backfill, 12V IBS + BVM02 battery health telemetry, 12V-safe Dark Standby, climate/EV/lock actuation, CONNECT button quick-actions, and Wireless ADB OTA.",
   "live": true,
   "wifi": {
     "home": true
@@ -47,6 +47,9 @@
       "conditioning.state",
       "charging",
       "battery12v.soc",
+      "battery12v.sensor_state",
+      "battery12v.sensor_invalid",
+      "battery12v.sensor_error",
       "battery12v.saver",
       "odometer",
       "outside_temp",

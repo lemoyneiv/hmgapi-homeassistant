@@ -34,6 +34,9 @@ public final class VehicleController {
         "conditioning.state",
         "charging",
         "battery12v.soc",
+        "battery12v.sensor_state",
+        "battery12v.sensor_invalid",
+        "battery12v.sensor_error",
         "battery12v.saver",
         "odometer",
         "outside_temp",
@@ -132,6 +135,9 @@ public final class VehicleController {
         String condState = hmgReadings.get("conditioning.state");
         if (condState != null && !"-".equals(condState)) v.put("conditioning_state", condState);
         putIntFromRaw(v, "soc_12v", hmgReadings.get("battery12v.soc"));
+        putIntFromRaw(v, "b12_sensor_state", hmgReadings.get("battery12v.sensor_state"));
+        putIntFromRaw(v, "b12_sensor_invalid", hmgReadings.get("battery12v.sensor_invalid"));
+        putIntFromRaw(v, "b12_sensor_error", hmgReadings.get("battery12v.sensor_error"));
         putBoolFromRaw(v, "saver_12v", hmgReadings.get("battery12v.saver"));
         putFloatFromRaw(v, "odometer", hmgReadings.get("odometer"));
         putFloatFromRaw(v, "outside_temp_c", hmgReadings.get("outside_temp"));
@@ -161,6 +167,18 @@ public final class VehicleController {
             if (!v.has("odometer") && daemonSnap.has("odometer")) v.put("odometer", daemonSnap.optDouble("odometer"));
             if (daemonSnap.has("remain_charge_min")) v.put("remain_charge_min", daemonSnap.optLong("remain_charge_min"));
             if (!v.has("soc_12v") && daemonSnap.has("soc_12v")) v.put("soc_12v", daemonSnap.optInt("soc_12v"));
+            if (!v.has("b12_sensor_state") && daemonSnap.has("b12_sensor_state")) {
+                v.put("b12_sensor_state", daemonSnap.optInt("b12_sensor_state"));
+            }
+            if (!v.has("b12_sensor_invalid") && daemonSnap.has("b12_sensor_invalid")) {
+                v.put("b12_sensor_invalid", daemonSnap.optInt("b12_sensor_invalid"));
+            }
+            if (!v.has("b12_sensor_error") && daemonSnap.has("b12_sensor_error")) {
+                v.put("b12_sensor_error", daemonSnap.optInt("b12_sensor_error"));
+            }
+            if (!v.has("saver_12v") && daemonSnap.has("saver_12v")) {
+                v.put("saver_12v", daemonSnap.optBoolean("saver_12v"));
+            }
             if (daemonSnap.has("plugged_in")) v.put("plugged_in", daemonSnap.optBoolean("plugged_in"));
             if (daemonSnap.has("charging")) v.put("charging", daemonSnap.optBoolean("charging"));
             if (daemonSnap.has("doors_locked")) v.put("doors_locked", daemonSnap.optBoolean("doors_locked"));
@@ -172,6 +190,19 @@ public final class VehicleController {
             v.put("power_mode", daemonSnap.optString("power_mode", "checkin"));
             v.put("pwrkeep_held", daemonSnap.optBoolean("pwrkeep_held", false));
             v.put("spool_count", daemonSnap.optInt("spool_count", 0));
+
+            // Optional BVM02 BLE terminal voltage sensor overlay (omitted cleanly on vehicles without BVM02)
+            if (daemonSnap.has("bvm02_voltage_v")) v.put("bvm02_voltage_v", daemonSnap.optDouble("bvm02_voltage_v"));
+            if (daemonSnap.has("bvm02_soc_pct")) v.put("bvm02_soc_pct", daemonSnap.optInt("bvm02_soc_pct"));
+            if (daemonSnap.has("bvm02_status")) v.put("bvm02_status", daemonSnap.optString("bvm02_status"));
+            if (daemonSnap.has("bvm02_temp_c")) v.put("bvm02_temp_c", daemonSnap.optInt("bvm02_temp_c"));
+            if (daemonSnap.has("bvm02_reading_at_ms")) v.put("bvm02_reading_at_ms", daemonSnap.optLong("bvm02_reading_at_ms"));
+            if (daemonSnap.has("bvm02_synced_at_ms")) v.put("bvm02_synced_at_ms", daemonSnap.optLong("bvm02_synced_at_ms"));
+            if (daemonSnap.has("bvm02_fw")) v.put("bvm02_fw", daemonSnap.optDouble("bvm02_fw"));
+            if (daemonSnap.has("bvm02_mac")) v.put("bvm02_mac", daemonSnap.optString("bvm02_mac"));
+            if (daemonSnap.has("bvm02_name")) v.put("bvm02_name", daemonSnap.optString("bvm02_name"));
+            if (daemonSnap.has("bvm02_history_count")) v.put("bvm02_history_count", daemonSnap.optInt("bvm02_history_count"));
+            if (daemonSnap.has("bvm02_is_24v")) v.put("bvm02_is_24v", daemonSnap.optBoolean("bvm02_is_24v"));
 
             if (!(policy != null && policy.valetPause)
                     && daemonSnap.has("gps_lat") && daemonSnap.has("gps_lon")) {

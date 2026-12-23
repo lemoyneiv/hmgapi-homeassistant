@@ -53,6 +53,7 @@ from .adb_manager import (
     install_mod_zips_batch_over_adb,
 )
 from .analytics import compute_rollup_metrics
+from .battery_12v import analyze_12v_health
 from .statistics import async_backfill_trip_statistics
 from .store import Gen5wTelemetryStore
 
@@ -164,12 +165,15 @@ class Gen5wVehicleCoordinator:
         self._listeners: list[Callable[[], None]] = []
         self._adb_lock = asyncio.Lock()
         self._last_auto_stage_attempt: float = 0.0
+        self._battery_12v_cache: dict[str, Any] | None = None
+        self._battery_12v_cache_ts: float = 0.0
 
         if not defer_io:
             self._load_from_disk_sync()
 
     def _load_from_disk_sync(self) -> None:
         self.store.load_from_disk_sync()
+        self.store.ensure_12v_features_backfilled_sync()
         loaded_state = self._load_json(self._state_file, {})
         self.state = loaded_state if isinstance(loaded_state, dict) else {}
         loaded_queue = self._load_json(self._queue_file, [])
@@ -180,6 +184,7 @@ class Gen5wVehicleCoordinator:
         saved_until = float(self.state.get("_keep_awake_until_ts") or 0.0)
         self.keep_awake_until_ts = saved_until if saved_until > time.time() else 0.0
         self.staged_packages = self.list_staged_packages_sync()
+        self._battery_12v_cache = None
 
     async def async_initialize(self) -> None:
         """Load persisted state, command queue, and archive index on an executor thread."""
@@ -286,6 +291,27 @@ class Gen5wVehicleCoordinator:
             delivery_cents=self.electricity_delivery_cents,
             current_supply_cents=cur_supply,
         )
+
+    def invalidate_battery_12v_cache(self) -> None:
+        self._battery_12v_cache = None
+        self._battery_12v_cache_ts = 0.0
+
+    def battery_12v_summary(self, *, now_ts: float | None = None) -> dict[str, Any]:
+        """Compute cached IBS + optional BVM02 12V battery health summary for native HA entities."""
+        now = time.time() if now_ts is None else float(now_ts)
+        if now_ts is None and self._battery_12v_cache is not None and (now - self._battery_12v_cache_ts) < 60.0:
+            return self._battery_12v_cache
+        summary = analyze_12v_health(
+            self.store.list_sessions(limit=500),
+            self.state,
+            bvm02_samples=self.store.get_bvm02_samples(),
+            bvm02_meta=self.store.get_bvm02_meta(),
+            now_ts=now,
+        )
+        if now_ts is None:
+            self._battery_12v_cache = summary
+            self._battery_12v_cache_ts = now
+        return summary
 
     @property
     def quick_actions(self) -> list[dict[str, str]]:
@@ -513,6 +539,7 @@ class Gen5wVehicleCoordinator:
             if self.keep_awake_until_ts > self.last_seen_ts:
                 payload["_keep_awake_until_ts"] = self.keep_awake_until_ts
             self.state = payload
+            self.invalidate_battery_12v_cache()
             await self._save_json_async(self._state_file, self.state)
             self.notify_listeners()
             self._maybe_schedule_auto_staged_install(payload)
@@ -778,12 +805,73 @@ class Gen5wVehicleCoordinator:
             detail=f"{crashes} crash(es) • {filename}" if crashes else filename,
             notify=False,
         )
+        self.invalidate_battery_12v_cache()
         self.hass.bus.async_fire(
             EVENT_TRIP_UPLOADED,
             {"vehicle_id": self.vehicle_id, "vehicle_name": self.vehicle_name, **rec},
         )
         self.notify_listeners()
         return rec
+
+    async def handle_bvm02_history(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Ingest incremental BVM02 24/7 voltage samples from car, backfill LTS, and update live sensors."""
+        samples = payload.get("samples")
+        if not isinstance(samples, list):
+            samples = []
+        latest = payload.get("latest")
+        meta = latest if isinstance(latest, dict) else None
+
+        if self.hass is not None:
+            ingested = await self.hass.async_add_executor_job(
+                self.store.ingest_bvm02_history, samples, meta
+            )
+        else:
+            ingested = self.store.ingest_bvm02_history(samples, meta)
+
+        stat_samples = ingested.get("stat_samples") or []
+        if stat_samples and self.hass is not None:
+            await async_backfill_trip_statistics(
+                self.hass, self.vehicle_id, self.vehicle_name, stat_samples
+            )
+
+        # Mirror latest BVM02 snapshot fields into live vehicle state so entities update immediately
+        if meta:
+            veh = self.state.setdefault("vehicle", {})
+            if isinstance(veh, dict):
+                volts = meta.get("volts")
+                if not isinstance(volts, (int, float)) and isinstance(meta.get("centivolts"), (int, float)):
+                    volts = round(float(meta["centivolts"]) / 100.0, 2)
+                if isinstance(volts, (int, float)) and 6.0 <= float(volts) <= 36.0:
+                    veh["bvm02_voltage_v"] = round(float(volts), 2)
+                if meta.get("has_temp") and isinstance(meta.get("temp_c"), (int, float)):
+                    veh["bvm02_temp_c"] = int(round(float(meta["temp_c"])))
+                if isinstance(meta.get("soc_pct"), (int, float)):
+                    veh["bvm02_soc_pct"] = int(round(float(meta["soc_pct"])))
+                if meta.get("status"):
+                    veh["bvm02_status"] = str(meta["status"])
+                if meta.get("mac"):
+                    veh["bvm02_mac"] = str(meta["mac"])
+                if meta.get("fw_version") is not None:
+                    veh["bvm02_fw"] = meta["fw_version"]
+                if meta.get("synced_at_ms"):
+                    veh["bvm02_synced_at_ms"] = int(meta["synced_at_ms"])
+                if meta.get("is_24v") is not None:
+                    veh["bvm02_is_24v"] = bool(meta["is_24v"])
+                await self._save_json_async(self._state_file, self.state)
+
+        self.invalidate_battery_12v_cache()
+        if ingested.get("added", 0) > 0:
+            await self.async_log_activity(
+                "car",
+                "Car",
+                "bvm02_history_uploaded",
+                f"Uploaded {ingested['added']} BVM02 24/7 voltage sample(s)",
+                status="info",
+                detail=f"{ingested['total']} total stored",
+                notify=False,
+            )
+        self.notify_listeners()
+        return {"added": int(ingested.get("added") or 0), "total": int(ingested.get("total") or 0)}
 
     async def async_request_short_keep_awake(self, minutes: int = 10) -> None:
         """Best-effort live keep-awake bump before large ADB installs so the car stays awake mid-transfer."""

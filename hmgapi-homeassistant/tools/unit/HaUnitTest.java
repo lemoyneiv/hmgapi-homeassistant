@@ -59,6 +59,7 @@ public final class HaUnitTest {
         testBinderClassResolverAndGen3Decoders();
         testKeepAwakePeerLeaseAndServiceWakeThrottle();
         testTelemetryShutdownFlushAndColdBootRecovery();
+        testBvm02HandoffReaderAndWatermarking();
 
         System.out.println("HaUnitTest: " + passed + " passed, " + failed + " failed");
         if (failed > 0) {
@@ -926,6 +927,71 @@ public final class HaUnitTest {
             return out.toByteArray();
         } finally {
             fis.close();
+        }
+    }
+
+    private static void testBvm02HandoffReaderAndWatermarking() throws Exception {
+        File tmp = createTempDir("bvm02");
+        try {
+            // 1. Vehicle without BVM02 (e.g. Luna): absent directory leaves snapshot completely untouched
+            File missingDir = new File(tmp, "absent-handoff");
+            File wmFile = new File(tmp, "bvm02_uploaded_ms.txt");
+            JSONObject snapAbsent = new JSONObject();
+            snapAbsent.put("soc_12v", 88);
+            check("absent BVM02 returns false",
+                    !Bvm02HandoffReader.attachLatestToSnapshot(snapAbsent, missingDir));
+            check("absent BVM02 omits bvm02_voltage_v", !snapAbsent.has("bvm02_voltage_v"));
+            JSONObject emptyBatch = Bvm02HandoffReader.readHistoryBatch(missingDir, wmFile, -1L, 100);
+            check("absent BVM02 batch ok", emptyBatch.optBoolean("ok", false));
+            checkEq("absent BVM02 sample count 0", Integer.valueOf(0), Integer.valueOf(emptyBatch.optJSONArray("samples").length()));
+
+            // 2. Vehicle with BVM02: latest.json overlay + deduplicated, sorted, watermarked batching
+            File handoffDir = new File(tmp, "handoff");
+            handoffDir.mkdirs();
+            long t0 = 1797940000_000L;
+            writeUtf8(new File(handoffDir, "latest.json"),
+                    "{\"schema\":\"bvm02-handoff-v1\",\"mac\":\"AA:BB:CC:DD:EE:FF\",\"name\":\"BVM02-BA71\","
+                    + "\"fw_version\":1.14,\"hw_version\":2,\"centivolts\":1264,\"volts\":12.64,\"soc_pct\":97,"
+                    + "\"status\":\"HEALTHY\",\"has_temp\":true,\"temp_c\":18,\"is_24v\":false,"
+                    + "\"reading_at_ms\":" + t0 + ",\"synced_at_ms\":" + (t0 + 2000L)
+                    + ",\"history_samples_total\":3}\n");
+            writeUtf8(new File(handoffDir, "history.ndjson"),
+                    "{\"t\":" + (t0 + 240_000L) + ",\"cv\":1442,\"v\":14.42,\"eng\":1}\n"
+                    + "{\"t\":" + t0 + ",\"cv\":1252,\"v\":12.52}\n"
+                    + "{\"t\":" + (t0 + 10_000L) + ",\"cv\":1254,\"v\":12.54,\"temp_c\":17}\n" // same minute -> overwrites t0
+                    + "{\"t\":1000,\"cv\":1250,\"v\":12.50}\n" // pre-2020 -> filtered
+                    + "{\"t\":" + (t0 + 120_000L) + ",\"cv\":1260,\"v\":12.60}\n");
+
+            JSONObject snap = new JSONObject();
+            check("present BVM02 attaches cleanly",
+                    Bvm02HandoffReader.attachLatestToSnapshot(snap, handoffDir));
+            checkEq("bvm02_voltage_v = 12.64", Double.valueOf(12.64), Double.valueOf(snap.optDouble("bvm02_voltage_v", -1.0)));
+            checkEq("bvm02_temp_c = 18", Integer.valueOf(18), Integer.valueOf(snap.optInt("bvm02_temp_c", -99)));
+            checkEq("bvm02_status = HEALTHY", "HEALTHY", snap.optString("bvm02_status", ""));
+            checkEq("bvm02_mac", "AA:BB:CC:DD:EE:FF", snap.optString("bvm02_mac", ""));
+
+            // Batch 1 with limit=2 -> returns first 2 sorted deduplicated samples, has_more=true
+            JSONObject b1 = Bvm02HandoffReader.readHistoryBatch(handoffDir, wmFile, -1L, 2);
+            check("b1 ok", b1.optBoolean("ok", false));
+            check("b1 has_more=true", b1.optBoolean("has_more", false));
+            JSONArray s1 = b1.optJSONArray("samples");
+            checkEq("b1 count=2", Integer.valueOf(2), Integer.valueOf(s1.length()));
+            checkEq("b1[0] deduped minute kept temp=17", Integer.valueOf(17), Integer.valueOf(s1.optJSONObject(0).optInt("temp_c", -1)));
+            checkEq("b1[1] cv=1260", Integer.valueOf(1260), Integer.valueOf(s1.optJSONObject(1).optInt("cv", -1)));
+
+            // Save watermark from batch 1 -> batch 2 returns only remaining 1 sample (14.42V, eng=1)
+            long wm1 = b1.optLong("batch_max_ms", 0L);
+            check("save watermark ok", Bvm02HandoffReader.saveUploadedWatermark(wmFile, wm1));
+            checkEq("read watermark matches", Long.valueOf(wm1), Long.valueOf(Bvm02HandoffReader.readUploadedWatermark(wmFile)));
+
+            JSONObject b2 = Bvm02HandoffReader.readHistoryBatch(handoffDir, wmFile, -1L, 10);
+            check("b2 has_more=false", !b2.optBoolean("has_more", true));
+            JSONArray s2 = b2.optJSONArray("samples");
+            checkEq("b2 count=1", Integer.valueOf(1), Integer.valueOf(s2.length()));
+            checkEq("b2[0] cv=1442", Integer.valueOf(1442), Integer.valueOf(s2.optJSONObject(0).optInt("cv", -1)));
+            checkEq("b2[0] eng=1", Integer.valueOf(1), Integer.valueOf(s2.optJSONObject(0).optInt("eng", 0)));
+        } finally {
+            deleteRec(tmp);
         }
     }
 

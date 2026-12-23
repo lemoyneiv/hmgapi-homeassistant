@@ -13,12 +13,14 @@ _LOGGER = logging.getLogger(__name__)
 
 
 def bucket_hourly_statistics(stat_samples: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
-    """Aggregate raw driving/charging samples into hourly mean/min/max buckets."""
+    """Aggregate raw driving/charging/BVM02 samples into hourly mean/min/max buckets."""
     buckets: dict[str, dict[int, list[float]]] = {
         "hv_soc": {},
         "soc_12v": {},
         "pack_temp_c": {},
         "odometer_km": {},
+        "bvm02_voltage_v": {},
+        "bvm02_temp_c": {},
     }
     for sample in stat_samples:
         ts_ms = int(sample.get("timestamp_ms") or 0)
@@ -27,7 +29,7 @@ def bucket_hourly_statistics(stat_samples: list[dict[str, Any]]) -> dict[str, li
         hour_epoch = (ts_ms // 1000 // 3600) * 3600
         for key in buckets:
             val = sample.get(key)
-            if isinstance(val, (int, float)):
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
                 buckets[key].setdefault(hour_epoch, []).append(float(val))
 
     out: dict[str, list[dict[str, Any]]] = {}
@@ -106,7 +108,7 @@ async def async_backfill_trip_statistics(
     vehicle_name: str,
     stat_samples: list[dict[str, Any]],
 ) -> None:
-    """Import offline trip time-series into Home Assistant's external Long-Term Statistics."""
+    """Import offline trip and BVM02 time-series into Home Assistant's external Long-Term Statistics."""
     if not stat_samples:
         return
     bucketed = bucket_hourly_statistics(stat_samples)
@@ -134,6 +136,8 @@ async def async_backfill_trip_statistics(
         "hv_soc": (f"{vehicle_name} HV Battery History", "%", None),
         "soc_12v": (f"{vehicle_name} 12V Battery History", "%", None),
         "pack_temp_c": (f"{vehicle_name} HV Pack Min Temp History", "°C", "temperature"),
+        "bvm02_voltage_v": (f"{vehicle_name} 12V Terminal Voltage (BVM02)", "V", "voltage"),
+        "bvm02_temp_c": (f"{vehicle_name} 12V Sensor Temperature (BVM02)", "°C", "temperature"),
     }
 
     for key, (label, unit, unit_class) in specs.items():

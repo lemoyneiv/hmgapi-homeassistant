@@ -395,6 +395,7 @@ public final class HaService extends Service {
             if (listResp == null || !listResp.optBoolean("ok", false)) return;
             JSONArray files = listResp.optJSONArray("files");
             if (files == null || files.length() == 0) {
+                drainBvm02HistoryOverHttp(ws, cfg);
                 HaDaemon.callLoopback(new JSONObject().put("op", "mark_sync_done"), 1500);
                 return;
             }
@@ -428,6 +429,7 @@ public final class HaService extends Service {
                 lastStatusText = "Uploaded " + uploaded + " telemetry archive(s) to Home Assistant";
                 Log.i(TAG, "[hmgapi-homeassistant] uploaded " + uploaded + " archive(s) to Home Assistant");
             }
+            drainBvm02HistoryOverHttp(ws, cfg);
             JSONObject postCheck = HaDaemon.callLoopback(new JSONObject().put("op", "list_spool"), 2000);
             JSONArray rem = postCheck != null ? postCheck.optJSONArray("files") : null;
             if (rem != null && rem.length() == 0) {
@@ -435,6 +437,45 @@ public final class HaService extends Service {
             }
         } catch (Throwable t) {
             Log.w(TAG, "[hmgapi-homeassistant] spool drain error: " + t.getMessage());
+        }
+    }
+
+    private void drainBvm02HistoryOverHttp(HaWebSocketClient ws, HaConfig cfg) {
+        try {
+            int totalSamples = 0;
+            for (int batch = 0; batch < 8; batch++) {
+                JSONObject resp = HaDaemon.callLoopback(
+                        new JSONObject().put("op", "read_bvm02_history").put("limit", 500), 4000);
+                if (resp == null || !resp.optBoolean("ok", false)) return;
+                JSONArray samples = resp.optJSONArray("samples");
+                if (samples == null || samples.length() == 0) break;
+
+                JSONObject payload = new JSONObject();
+                payload.put("vehicle_id", cfg.vehicleId);
+                payload.put("samples", samples);
+                if (resp.has("latest")) {
+                    payload.put("latest", resp.optJSONObject("latest"));
+                }
+                TlsHttpClient.HttpResponse httpResp = ws.uploadBvm02History(payload);
+                if (httpResp.statusCode >= 200 && httpResp.statusCode < 300) {
+                    long maxMs = resp.optLong("batch_max_ms", 0L);
+                    if (maxMs > 0L) {
+                        HaDaemon.callLoopback(
+                                new JSONObject().put("op", "ack_bvm02_watermark").put("watermark_ms", maxMs), 2500);
+                    }
+                    totalSamples += samples.length();
+                    lastSyncWallMs = System.currentTimeMillis();
+                    if (!resp.optBoolean("has_more", false)) break;
+                } else {
+                    Log.w(TAG, "[hmgapi-homeassistant] BVM02 history upload HTTP " + httpResp.statusCode);
+                    break;
+                }
+            }
+            if (totalSamples > 0) {
+                Log.i(TAG, "[hmgapi-homeassistant] uploaded " + totalSamples + " BVM02 24/7 sample(s) to Home Assistant");
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "[hmgapi-homeassistant] BVM02 history drain error: " + t.getMessage());
         }
     }
 

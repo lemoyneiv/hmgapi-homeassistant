@@ -310,6 +310,25 @@ public final class HaWebSocketClient {
                 bindOptions);
     }
 
+    public TlsHttpClient.HttpResponse uploadBvm02History(JSONObject payload) throws IOException {
+        HaConfig.ParsedEndpoint ep = config.parseEndpoint();
+        if (ep == null) throw new IOException("Invalid Home Assistant URL");
+        Map<String, String> hdrs = new LinkedHashMap<String, String>();
+        hdrs.put("Authorization", "Bearer " + config.scopedToken);
+        hdrs.put("Content-Type", "application/json; charset=utf-8");
+        hdrs.put("X-Gen5W-Vehicle", config.vehicleId);
+        return httpClient.execute(
+                ep.useTls,
+                "POST",
+                ep.host,
+                ep.port,
+                ep.host,
+                ep.apiPath("/api/gen5w/bvm02/history"),
+                hdrs,
+                payload.toString().getBytes("UTF-8"),
+                bindOptions);
+    }
+
     public static String computeAcceptKey(String secWebSocketKey) {
         try {
             MessageDigest sha1 = MessageDigest.getInstance("SHA-1");

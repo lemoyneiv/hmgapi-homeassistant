@@ -14,6 +14,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     PERCENTAGE,
     SIGNAL_STRENGTH_DECIBELS_MILLIWATT,
+    UnitOfElectricPotential,
     UnitOfEnergy,
     UnitOfLength,
     UnitOfPower,
@@ -256,6 +257,69 @@ SENSOR_SPECS: tuple[Gen5wSensorSpec, ...] = (
         lambda c: c.rollup_metrics().get("min_12v_7d_pct"),
         precision=0,
     ),
+    Gen5wSensorSpec(
+        "battery_12v_health",
+        "12V Battery Health",
+        "mdi:car-battery",
+        None,
+        None,
+        None,
+        lambda c: c.battery_12v_summary().get("verdict"),
+    ),
+    Gen5wSensorSpec(
+        "battery_12v_parked_drain",
+        "12V Parked Drain Rate",
+        "mdi:battery-arrow-down-outline",
+        "%/day",
+        None,
+        SensorStateClass.MEASUREMENT,
+        lambda c: (c.battery_12v_summary().get("ibs") or {}).get("parked_drain_7d_pct_day"),
+        precision=1,
+    ),
+    Gen5wSensorSpec(
+        "battery_12v_topups_7d",
+        "12V Parked Top-Ups (7d)",
+        "mdi:battery-charging-high",
+        "top-ups",
+        None,
+        SensorStateClass.MEASUREMENT,
+        lambda c: (
+            (c.battery_12v_summary().get("bvm02") or {}).get("topups_7d")
+            if c.battery_12v_summary().get("bvm02_available")
+            else None
+        ),
+        precision=0,
+    ),
+    Gen5wSensorSpec(
+        "bvm02_voltage",
+        "12V Terminal Voltage (BVM02)",
+        "mdi:flash-triangle",
+        UnitOfElectricPotential.VOLT,
+        SensorDeviceClass.VOLTAGE,
+        SensorStateClass.MEASUREMENT,
+        lambda c: (c.battery_12v_summary().get("bvm02") or {}).get("live_voltage_v"),
+        precision=2,
+    ),
+    Gen5wSensorSpec(
+        "bvm02_temp_c",
+        "12V Sensor Temperature (BVM02)",
+        "mdi:thermometer",
+        UnitOfTemperature.CELSIUS,
+        SensorDeviceClass.TEMPERATURE,
+        SensorStateClass.MEASUREMENT,
+        lambda c: (c.battery_12v_summary().get("bvm02") or {}).get("live_temp_c"),
+        precision=0,
+    ),
+    Gen5wSensorSpec(
+        "bvm02_resting_ocv",
+        "12V Resting OCV (BVM02 7d)",
+        "mdi:car-battery",
+        UnitOfElectricPotential.VOLT,
+        SensorDeviceClass.VOLTAGE,
+        SensorStateClass.MEASUREMENT,
+        lambda c: (c.battery_12v_summary().get("bvm02") or {}).get("resting_ocv_7d_v"),
+        precision=2,
+    ),
 )
 
 
@@ -313,5 +377,53 @@ class Gen5wSensorEntity(Gen5wBaseEntity, SensorEntity):
                 "trip_count_30d": rm.get("trip_count_30d"),
                 "distance_30d_mi": rm.get("distance_30d_mi"),
                 "energy_used_30d_kwh": rm.get("energy_used_30d_kwh"),
+            }
+        if self._key == "battery_12v_health":
+            b12 = self.coordinator.battery_12v_summary()
+            ibs = b12.get("ibs") or {}
+            bvm = b12.get("bvm02") or {}
+            attrs: dict[str, Any] = {
+                "reasons": b12.get("reasons") or [],
+                "provisional": bool(b12.get("provisional")),
+                "ibs_fault": bool(b12.get("ibs_fault")),
+                "span_days": ibs.get("span_days"),
+                "drive_count": ibs.get("drive_count"),
+                "acceptance_7d_pts_10m": ibs.get("acceptance_7d_pts_10m"),
+                "acceptance_baseline_pts_10m": ibs.get("acceptance_baseline_pts_10m"),
+                "ceiling_7d_pct": ibs.get("ceiling_7d_pct"),
+                "ceiling_baseline_pct": ibs.get("ceiling_baseline_pct"),
+                "parked_drain_7d_pct_day": ibs.get("parked_drain_7d_pct_day"),
+                "parked_drain_baseline_pct_day": ibs.get("parked_drain_baseline_pct_day"),
+                "non_recovery_drives_7d": ibs.get("non_recovery_drives_7d"),
+                "collapses_30d": ibs.get("collapses_30d"),
+                "bvm02_available": bool(b12.get("bvm02_available")),
+                "attribution": b12.get("attribution"),
+            }
+            if b12.get("bvm02_available"):
+                attrs.update(
+                    {
+                        "bvm02_voltage_v": bvm.get("live_voltage_v"),
+                        "resting_ocv_7d_v": bvm.get("resting_ocv_7d_v"),
+                        "resting_ocv_min_7d_v": bvm.get("resting_ocv_min_7d_v"),
+                        "topups_24h": bvm.get("topups_24h"),
+                        "topups_7d": bvm.get("topups_7d"),
+                        "topups_per_day_7d": bvm.get("topups_per_day_7d"),
+                        "ibs_vs_ocv_drift_pts": bvm.get("ibs_vs_ocv_drift_pts"),
+                        "drive_charge_v_median": bvm.get("drive_charge_v_median"),
+                    }
+                )
+            return attrs
+        if self._key == "bvm02_voltage":
+            bvm = (self.coordinator.battery_12v_summary().get("bvm02") or {})
+            if not bvm.get("available"):
+                return None
+            return {
+                "status": bvm.get("live_status"),
+                "mac": bvm.get("mac"),
+                "fw_version": bvm.get("fw_version"),
+                "synced_at_ms": bvm.get("synced_at_ms"),
+                "sample_count": bvm.get("sample_count"),
+                "resting_ocv_7d_v": bvm.get("resting_ocv_7d_v"),
+                "topups_24h": bvm.get("topups_24h"),
             }
         return None

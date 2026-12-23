@@ -15,7 +15,7 @@ import unittest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from custom_components.gen5w import adb_manager, coordinator, scrub, statistics, store  # noqa: E402
+from custom_components.gen5w import adb_manager, analytics, battery_12v, coordinator, scrub, statistics, store  # noqa: E402
 from custom_components.gen5w.const import (  # noqa: E402
     CONF_HA_URL,
     CONF_QUICK_ACTIONS,
@@ -2151,6 +2151,287 @@ class TestAdbModManagerTier1And2(unittest.TestCase):
             with self.assertRaises(asyncio.TimeoutError):
                 asyncio.run(c._run_stream(b"shell:cat big\x00", timeout=0.22))
         self.assertTrue(closed_wall)
+
+    def test_battery_12v_ibs_heuristics(self) -> None:
+        base_day_ms = 1_795_000_000_000  # late 2026
+        day_ms = 86_400_000
+
+        def _make_drive_rec(
+            day_offset: float,
+            dur_min: int,
+            soc_seq: list[tuple[int, int]],
+            *,
+            hv_soc: float = 70.0,
+            sensor_error: bool = False,
+            sensor_invalid: bool = False,
+        ) -> dict:
+            s_ms = int(base_day_ms + day_offset * day_ms)
+            e_ms = s_ms + dur_min * 60_000
+            samples_1m = [[s_ms + m * 60_000, pct] for m, pct in soc_seq]
+            socs = [pct for _, pct in soc_seq]
+            jumps = sum(1 for a, b in zip(socs, socs[1:]) if abs(b - a) >= 8)
+            return {
+                "id": f"drv-{day_offset:.2f}",
+                "kind": "drive",
+                "started_ms": s_ms,
+                "ended_ms": e_ms,
+                "duration_sec": dur_min * 60,
+                "distance_km": 18.0,
+                "distance_mi": 11.2,
+                "hv_soc_start": hv_soc,
+                "hv_soc_end": max(10.0, hv_soc - 5.0),
+                "min_12v_soc": min(socs),
+                "avg_outside_temp_c": 18.0,
+                "b12": {
+                    "b12_v": 1,
+                    "soc_12v_start": socs[0],
+                    "soc_12v_end": socs[-1],
+                    "soc_12v_min": min(socs),
+                    "soc_12v_max": max(socs),
+                    "soc_12v_jumps": jumps,
+                    "b12_sensor_error": sensor_error,
+                    "b12_sensor_invalid": sensor_invalid,
+                    "b12_sensor_state": 0,
+                    "samples_1m": samples_1m,
+                },
+            }
+
+        # 1. Healthy 21-day baseline + normal recent week (IBS-only vehicle like Luna)
+        healthy_recs = []
+        for d in range(22):
+            # 35-min daily drive: starts 84%, rises quickly over first 15m (+6 pts), tops at 94%
+            seq = [(0, 84), (3, 86), (6, 88), (10, 90), (15, 92), (25, 94), (35, 93)]
+            healthy_recs.append(_make_drive_rec(float(d), 35, seq))
+        res_ok = battery_12v.analyze_12v_health(
+            healthy_recs,
+            {"vehicle": {"soc_12v": 90, "b12_sensor_error": 0, "b12_sensor_invalid": 0}},
+            now_ts=(base_day_ms + 22 * day_ms) / 1000.0,
+        )
+        self.assertEqual(res_ok["verdict"], "Normal")
+        self.assertFalse(res_ok["alert"])
+        self.assertFalse(res_ok["ibs_fault"])
+        self.assertFalse(res_ok["provisional"])
+        self.assertFalse(res_ok["bvm02_available"])
+        self.assertGreater(res_ok["ibs"]["acceptance_7d_pts_10m"], 4.0)
+        self.assertEqual(res_ok["ibs"]["ceiling_7d_pct"], 94.0)
+        self.assertIn("zpoon/gen5w-BatteryWatchdog", res_ok["attribution"])
+
+        # 2. Brief stop (< 10 min) merges two segments into one logical drive
+        seg_a = _make_drive_rec(1.0, 10, [(0, 82), (5, 85), (10, 88)])
+        seg_b = _make_drive_rec(1.0 + (15.0 / 1440.0), 25, [(0, 88), (10, 92), (25, 94)])  # 5m gap
+        drives_merged, _ = battery_12v._build_ibs_drives_and_parks([seg_a, seg_b])
+        self.assertEqual(len(drives_merged), 1)
+        self.assertEqual(drives_merged[0]["ceiling"], 94.0)
+
+        # 3. Degraded week: slow acceptance + ceiling drop >= 6 pts + ICCU non-recovery + parked recharge rate
+        degraded_recs = list(healthy_recs[:15])  # 15-day healthy baseline
+        for d in range(16, 22):
+            # Starts much lower (70%), barely recovers or loses SoC over 35m (ceiling 70% vs 94% baseline)
+            seq = [(0, 70), (3, 70), (6, 69), (10, 69), (15, 68), (25, 68), (35, 67)]
+            degraded_recs.append(_make_drive_rec(float(d), 35, seq))
+        res_bad = battery_12v.analyze_12v_health(
+            degraded_recs,
+            {"vehicle": {"soc_12v": 67}},
+            now_ts=(base_day_ms + 22 * day_ms) / 1000.0,
+        )
+        self.assertEqual(res_bad["verdict"], "Check battery")
+        self.assertTrue(res_bad["alert"])
+        joined = " | ".join(res_bad["reasons"]).lower()
+        self.assertIn("ended lower than they started", joined)
+        self.assertIn("recovers much more slowly", joined)
+        self.assertIn("tops out", joined)
+        self.assertIn("recharging the 12v more often while parked", joined)
+
+        # 3b. High parked drain week: drives finish at 93%, next morning start at 71% (+22%/day vs usual 9%/day)
+        drain_recs = list(healthy_recs[:15])
+        for d in range(16, 22):
+            seq = [(0, 71), (3, 75), (6, 80), (10, 85), (15, 90), (25, 93), (35, 93)]
+            drain_recs.append(_make_drive_rec(float(d), 35, seq))
+        res_drain = battery_12v.analyze_12v_health(
+            drain_recs,
+            {"vehicle": {"soc_12v": 90}},
+            now_ts=(base_day_ms + 22 * day_ms) / 1000.0,
+        )
+        self.assertEqual(res_drain["verdict"], "Check battery")
+        self.assertIn("parked drain is high", " | ".join(res_drain["reasons"]).lower())
+
+        # 4. Parks with HV SoC < 20% are excluded from parked drain calculation
+        low_hv_recs = list(healthy_recs[:15])
+        for d in range(16, 22):
+            # Same healthy drive recovery, but huge overnight drop while HV < 20%
+            seq = [(0, 62), (3, 66), (6, 70), (10, 75), (15, 80), (25, 92), (35, 94)]
+            low_hv_recs.append(_make_drive_rec(float(d), 35, seq, hv_soc=15.0))
+        res_low_hv = battery_12v.analyze_12v_health(
+            low_hv_recs,
+            {"vehicle": {"soc_12v": 90}},
+            now_ts=(base_day_ms + 22 * day_ms) / 1000.0,
+        )
+        self.assertIsNone(res_low_hv["ibs"]["parked_drain_7d_pct_day"])
+
+        # 5. IBS jump >= 8 pts excludes drive from non-recovery count & emits note; IBS error escalates fault
+        jump_recs = list(healthy_recs[:15])
+        jump_recs.append(_make_drive_rec(18.0, 25, [(0, 90), (5, 76), (15, 78), (25, 80)]))  # 14-pt jump
+        jump_recs.append(_make_drive_rec(19.0, 25, [(0, 90), (5, 76), (15, 78), (25, 80)]))  # 14-pt jump
+        res_jump = battery_12v.analyze_12v_health(
+            jump_recs,
+            {"vehicle": {"soc_12v": 80, "b12_sensor_error": 1, "b12_sensor_invalid": 0}},
+            now_ts=(base_day_ms + 20 * day_ms) / 1000.0,
+        )
+        self.assertEqual(res_jump["ibs"]["non_recovery_drives_7d"], 0)
+        self.assertGreaterEqual(res_jump["ibs"]["jumps_7d"], 2)
+        self.assertTrue(res_jump["ibs_fault"])
+        self.assertEqual(res_jump["verdict"], "Check battery")
+
+        # 6. Parked collapse (< 20% SoC) in last 30d triggers Check battery
+        collapse_recs = list(healthy_recs[:15])
+        collapse_recs.append(_make_drive_rec(18.0, 25, [(0, 18), (5, 24), (15, 32), (25, 45)]))
+        res_col = battery_12v.analyze_12v_health(
+            collapse_recs,
+            {"vehicle": {"soc_12v": 45}},
+            now_ts=(base_day_ms + 19 * day_ms) / 1000.0,
+        )
+        self.assertEqual(res_col["ibs"]["collapses_30d"], 1)
+        self.assertEqual(res_col["verdict"], "Check battery")
+
+    def test_battery_12v_bvm02_combined_and_store_backfill(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Legacy archive backfill: ingest archive, strip "b12", verify lazy backfill restores it
+            st = store.Gen5wTelemetryStore(Path(tmp), "ioniq5")
+            st.ingest_archive("2026-12-12__drive.tar.gz", "drive", _make_sample_drive_tar_gz())
+            self.assertIn("b12", st._index[0])
+            self.assertEqual(st._index[0]["b12"]["soc_12v_start"], 92)
+            self.assertEqual(st._index[0]["b12"]["soc_12v_end"], 90)
+            del st._index[0]["b12"]
+            st._save_index()
+
+            st_reloaded = store.Gen5wTelemetryStore(Path(tmp), "ioniq5")
+            self.assertNotIn("b12", st_reloaded._index[0])
+            backfilled = st_reloaded.ensure_12v_features_backfilled_sync()
+            self.assertEqual(backfilled, 1)
+            self.assertEqual(st_reloaded._index[0]["b12"]["b12_v"], 1)
+            self.assertEqual(st_reloaded._index[0]["b12"]["soc_12v_start"], 92)
+
+            # 2. BVM02 store persistence, dedup by minute, temp enrichment, and LTS bucketing
+            t0 = 1_797_900_000_000  # anchor timestamp
+            drive_start = t0 + 12 * 3_600_000
+            drive_end = drive_start + 30 * 60_000
+            bvm_samples = []
+            # 12 hours parked before drive with low 12.05V resting floor + 4 discrete parked ICCU top-up pulses (>= 13.8V)
+            for m in range(0, 720, 2):
+                ts = t0 + m * 60_000
+                v = 12.05
+                # 4 parked ICCU top-up pulses at h=2, 4, 6, 8 (each 10 min @ 14.42V)
+                if any(p <= m < p + 10 for p in (120, 240, 360, 480)):
+                    v = 14.42
+                bvm_samples.append({"t": ts, "v": v, "temp_c": 18})
+            # During the 30-min drive (14.50V) -> MUST NOT count as parked top-up!
+            for m in range(0, 30, 2):
+                bvm_samples.append({"t": drive_start + m * 60_000, "v": 14.50, "eng": 1, "temp_c": 21})
+            # Cold-soak overnight drop to 11.75V starting 2h after drive ends
+            for m in range(120, 360, 2):
+                bvm_samples.append({"t": drive_end + m * 60_000, "v": 11.75 if m >= 240 else 12.05, "temp_c": 12})
+
+            ing = st_reloaded.ingest_bvm02_history(
+                bvm_samples,
+                meta={"mac": "AA:BB:CC:DD:EE:FF", "volts": 11.75, "has_temp": True, "temp_c": 12, "fw_version": 1.14},
+            )
+            self.assertEqual(ing["added"], len(bvm_samples))
+            self.assertEqual(ing["total"], len(bvm_samples))
+
+            # Verify LTS hourly buckets include bvm02_voltage_v & bvm02_temp_c
+            lts = statistics.bucket_hourly_statistics(ing["stat_samples"])
+            self.assertIn("bvm02_voltage_v", lts)
+            self.assertIn("bvm02_temp_c", lts)
+
+            # Re-ingesting duplicates adds 0
+            ing_dup = st_reloaded.ingest_bvm02_history(bvm_samples[:10])
+            self.assertEqual(ing_dup["added"], 0)
+
+            # 3. Combined analysis detects 4 parked top-ups (ignoring drive window), low resting OCV 11.75V, IBS drift
+            drive_rec = {
+                "id": "drv-bvm",
+                "kind": "drive",
+                "started_ms": drive_start,
+                "ended_ms": drive_end,
+                "duration_sec": 1800,
+                "min_12v_soc": 88,
+                "b12": {
+                    "b12_v": 1,
+                    "soc_12v_start": 88,
+                    "soc_12v_end": 92,
+                    "samples_1m": [[drive_start, 88], [drive_end, 92]],
+                },
+            }
+            now_after_ms = drive_end + 360 * 60_000
+            res = battery_12v.analyze_12v_health(
+                [drive_rec],
+                {"vehicle": {"soc_12v": 88, "bvm02_voltage_v": 11.75, "bvm02_temp_c": 12}},
+                bvm02_samples=st_reloaded.get_bvm02_samples(),
+                bvm02_meta=st_reloaded.get_bvm02_meta(),
+                now_ts=now_after_ms / 1000.0,
+                range_days=7,
+            )
+            self.assertTrue(res["bvm02_available"])
+            bvm = res["bvm02"]
+            self.assertEqual(bvm["topups_24h"], 4)
+            self.assertEqual(bvm["topups_7d"], 4)
+            self.assertEqual(bvm["resting_ocv_min_7d_v"], 11.75)
+            self.assertEqual(bvm["drive_charge_v_median"], 14.50)
+            self.assertEqual(res["verdict"], "Check battery")
+            self.assertTrue(res["alert"])
+            # IBS says 88% while 7d resting OCV (~12.05V -> ~47.5%) is much lower -> drift warning present
+            self.assertIsNotNone(bvm["ibs_vs_ocv_drift_pts"])
+            self.assertGreaterEqual(abs(bvm["ibs_vs_ocv_drift_pts"]), 15.0)
+            # Min/max downsampling keeps <= 450 points AND preserves both 14.50V peak and 11.75V trough
+            vs = bvm["voltage_series"]
+            self.assertLessEqual(len(vs), 450)
+            self.assertGreaterEqual(max(p["v"] for p in vs), 14.42)
+            self.assertLessEqual(min(p["v"] for p in vs), 11.75)
+
+            # 4. Coordinator handle_bvm02_history + async_build_analytics_payload end-to-end
+            async def _run_coord() -> None:
+                entry = _FakeEntry(
+                    {
+                        CONF_VEHICLE_ID: "ioniq5-bvm",
+                        CONF_VEHICLE_NAME: "Ioniq 5",
+                        CONF_HA_URL: "http://ha.local:8123",
+                        CONF_SCOPED_TOKEN: "tok-bvm",
+                    }
+                )
+                coord = coordinator.Gen5wVehicleCoordinator(None, entry, Path(tmp), defer_io=False)
+                r = await coord.handle_bvm02_history(
+                    {
+                        "samples": bvm_samples[:50],
+                        "latest": {"volts": 12.56, "has_temp": True, "temp_c": 18, "status": "HEALTHY"},
+                    }
+                )
+                self.assertEqual(r["added"], 50)
+                self.assertEqual(coord.state["vehicle"]["bvm02_voltage_v"], 12.56)
+                self.assertEqual(coord.state["vehicle"]["bvm02_temp_c"], 18)
+                summary = coord.battery_12v_summary(now_ts=(t0 + 200 * 60_000) / 1000.0)
+                self.assertTrue(summary["bvm02_available"])
+
+                payload = await analytics.async_build_analytics_payload(
+                    None, coord, range_key="7d"
+                )
+                self.assertIn("battery_12v", payload)
+                self.assertTrue(payload["battery_12v"]["bvm02_available"])
+                self.assertEqual(payload["kpis"]["bvm02_voltage_v"], 12.56)
+
+            asyncio.run(_run_coord())
+
+        card_js = (
+            REPO_ROOT / "custom_components" / "gen5w" / "panel" / "gen5w-analytics-card.js"
+        ).read_text(encoding="utf-8")
+        for needle in (
+            "12V Battery Health &amp; Diagnostics",
+            "_render12vHealthCard(",
+            "_renderBvm02VoltageSvg(",
+            "data-b12mode",
+            "Parked ICCU Top-Ups",
+            "Resting OCV (BVM02 7d)",
+        ):
+            self.assertIn(needle, card_js)
 
 
 if __name__ == "__main__":

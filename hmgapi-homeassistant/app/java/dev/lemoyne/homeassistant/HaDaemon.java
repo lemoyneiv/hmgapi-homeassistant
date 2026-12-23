@@ -49,12 +49,13 @@ import java.util.TimeZone;
 public final class HaDaemon {
 
     public static final String TAG = "HmgHa";
-    public static final String VERSION = "0.1.15";
+    public static final String VERSION = "0.1.16";
     public static final int LOOPBACK_PORT = 45821;
 
     public static final File DATA_DIR = new File("/data/hmgapi/mods-data/hmgapi-homeassistant");
     public static final File CONFIG_VAULT_FILE = new File(DATA_DIR, "config.json");
     public static final File TELEMETRY_DIR = new File(DATA_DIR, "telemetry");
+    public static final File BVM02_WATERMARK_FILE = new File(DATA_DIR, Bvm02HandoffReader.WATERMARK_FILENAME);
     public static final File STATE_JSON_FILE = new File("/data/hmgapi/public/state.json");
     public static final File HMG_KEEPAWAKE_FILE = new File("/data/hmgapi/public/keepawake.json");
     public static final File PEER_KEEPAWAKE_FILE = new File("/data/hmgapi/public/openlink-keepawake.json");
@@ -81,6 +82,10 @@ public final class HaDaemon {
     private static volatile boolean livePluggedIn = false;
     private static volatile boolean liveCharging = false;
     private static volatile int liveSoc12v = -1;
+    private static volatile int liveB12State = -1;
+    private static volatile int liveB12Invalid = -1;
+    private static volatile int liveB12Error = -1;
+    private static volatile int liveSaver12v = -1;
     private static volatile float liveHvSoc = Float.NaN;
     private static volatile int liveHvSoh = -1;
     private static volatile float liveBatKwh = Float.NaN;
@@ -488,6 +493,14 @@ public final class HaDaemon {
             hscanRemMin = invokeLong(hs, "remainChargeTime", -1L);
             int s12 = invokeInt(hs, "getBatSoc", -1);
             if (s12 > 0 && s12 <= 100) liveSoc12v = s12;
+            int b12St = invokeInt(hs, "getBATSNSRState", -1);
+            if (b12St >= 0 && b12St < 0x7F) liveB12State = b12St;
+            int b12Inv = invokeInt(hs, "getBATSNSRInvalid", -1);
+            if (b12Inv >= 0 && b12Inv < 0x7F) liveB12Invalid = b12Inv;
+            int b12Err = invokeInt(hs, "getBATSNSRError", -1);
+            if (b12Err >= 0 && b12Err < 0x7F) liveB12Error = b12Err;
+            int auxSav = invokeInt(hs, "get_BAT_AuxBattOpt", -1);
+            if (auxSav >= 0 && auxSav < 0x7F) liveSaver12v = auxSav;
             int hvac = invokeInt(hs, "getAirConOnOffStatus", -1);
             if (hvac >= 0) liveHvacOn = hvac;
             int setT = invokeInt(hs, "getSettingAirConTemperature", -1);
@@ -695,6 +708,10 @@ public final class HaDaemon {
         e.dteNoAcKm = invokeFloat(hs, "ableDistanceCaseAirConOff", Float.NaN);
         e.remainChgMin = liveRemainChgMin;
         e.soc12v = liveSoc12v;
+        e.b12State = liveB12State;
+        e.b12Invalid = liveB12Invalid;
+        e.b12Error = liveB12Error;
+        e.saver12v = liveSaver12v;
         e.outTempC = liveOutTempC;
         if (!Float.isNaN(liveOutTempC)) {
             e.outTempF = (liveOutTempC * 9.0f / 5.0f) + 32.0f;
@@ -896,6 +913,20 @@ public final class HaDaemon {
             if ("inspect_hscan".equals(op)) {
                 return inspectHscanServiceJson().toString();
             }
+            if ("read_bvm02_history".equals(op)) {
+                long afterMs = req.has("after_ms") ? req.optLong("after_ms", -1L) : -1L;
+                int limit = req.optInt("limit", Bvm02HandoffReader.DEFAULT_BATCH_LIMIT);
+                return Bvm02HandoffReader.readHistoryBatch(
+                        Bvm02HandoffReader.DEFAULT_HANDOFF_DIR,
+                        BVM02_WATERMARK_FILE,
+                        afterMs,
+                        limit).toString();
+            }
+            if ("ack_bvm02_watermark".equals(op)) {
+                long wm = req.optLong("watermark_ms", 0L);
+                boolean ok = Bvm02HandoffReader.saveUploadedWatermark(BVM02_WATERMARK_FILE, wm);
+                return new JSONObject().put("ok", ok).put("watermark_ms", wm).toString();
+            }
             return "{\"ok\":false,\"err\":\"unknown_op\"}";
         } catch (Throwable t) {
             try {
@@ -920,12 +951,16 @@ public final class HaDaemon {
         o.put("plugged_in", livePluggedIn);
         o.put("charging", liveCharging);
         if (liveSoc12v >= 0) o.put("soc_12v", liveSoc12v);
+        if (liveB12State >= 0) o.put("b12_sensor_state", liveB12State);
+        if (liveB12Invalid >= 0) o.put("b12_sensor_invalid", liveB12Invalid);
+        if (liveB12Error >= 0) o.put("b12_sensor_error", liveB12Error);
+        if (liveSaver12v >= 0) o.put("saver_12v", liveSaver12v > 0);
         if (!Float.isNaN(liveHvSoc)) o.put("hv_soc", Math.round(liveHvSoc * 10.0) / 10.0);
         if (liveHvSoh > 0) o.put("hv_soh", liveHvSoh);
         if (!Float.isNaN(liveBatKwh)) o.put("hv_energy_kwh", Math.round(liveBatKwh * 100.0) / 100.0);
         if (!Float.isNaN(liveBatCapaKwh)) o.put("hv_capacity_kwh", Math.round(liveBatCapaKwh * 100.0) / 100.0);
         if (!Float.isNaN(liveAcChargeKw)) o.put("ac_charge_kw", Math.round(liveAcChargeKw * 10.0) / 10.0);
-        if (!Float.isNaN(liveDrivetrainKw)) o.put("drivetrain_kw", Math.round(liveDrivetrainKw * 100.0) / 100.0);
+        if (!Float.isNaN(liveDrivetrainKw)) o.put("drivetrain_kw", Math.round(liveDrivetrainKw * 10.0) / 10.0);
         if (liveClimatePowerW >= 0) o.put("climate_power_w", liveClimatePowerW);
         if (liveBatteryCarePowerW >= 0) o.put("battery_care_power_w", liveBatteryCarePowerW);
         if (liveAuxPowerW >= 0) o.put("aux_power_w", liveAuxPowerW);
@@ -948,6 +983,7 @@ public final class HaDaemon {
             if (!Double.isNaN(latestGpsHeading)) o.put("gps_heading", Math.round(latestGpsHeading));
             o.put("gps_updated_ms", latestGpsWallMs);
         }
+        Bvm02HandoffReader.attachLatestToSnapshot(o, Bvm02HandoffReader.DEFAULT_HANDOFF_DIR);
         int spoolCount = (recorder != null) ? recorder.listPendingArchives().size() : 0;
         o.put("spool_count", spoolCount);
         return o;

@@ -157,6 +157,35 @@ class Gen5wCarEventView(HomeAssistantView):
         return web.json_response({"ok": True})
 
 
+class Gen5wCarBvm02HistoryView(HomeAssistantView):
+    """Scoped-token HTTP POST endpoint (/api/gen5w/bvm02/history) for 24/7 BVM02 voltage history."""
+
+    url = "/api/gen5w/bvm02/history"
+    name = "api:gen5w:bvm02_history"
+    requires_auth = False
+
+    async def post(self, request: web.Request) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        coord = _resolve_car_coordinator(hass, request)
+        if coord is None:
+            return web.json_response({"ok": False, "error": "invalid_scoped_token"}, status=401)
+        body = await request.read()
+        if not body or len(body) > 2 * 1024 * 1024:
+            return web.json_response({"ok": False, "error": "invalid_payload_size"}, status=400)
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except ValueError:
+            return web.json_response({"ok": False, "error": "invalid_json"}, status=400)
+        if not isinstance(payload, dict):
+            return web.json_response({"ok": False, "error": "expected_json_object"}, status=400)
+        try:
+            res = await coord.handle_bvm02_history(payload)
+            return web.json_response({"ok": True, **res})
+        except Exception as err:
+            _LOGGER.warning("Gen5W BVM02 history ingest error: %s", err)
+            return web.json_response({"ok": False, "error": str(err)}, status=400)
+
+
 class Gen5wAdminVehiclesView(HomeAssistantView):
     """HA-authenticated endpoint returning all configured Gen5W vehicles & live state for the sidebar panel."""
 
@@ -1109,6 +1138,7 @@ def async_register_http_views(hass: HomeAssistant) -> None:
         Gen5wCarWebSocketView(),
         Gen5wCarUploadView(),
         Gen5wCarEventView(),
+        Gen5wCarBvm02HistoryView(),
         Gen5wAdminVehiclesView(),
         Gen5wAdminSessionDetailView(),
         Gen5wAdminSessionDownloadView(),

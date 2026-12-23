@@ -7,6 +7,7 @@ import logging
 import time
 from typing import Any
 
+from .battery_12v import analyze_12v_health
 from .store import KM_TO_MI, parse_telemetry_archive
 
 _LOGGER = logging.getLogger(__name__)
@@ -669,6 +670,21 @@ async def async_build_analytics_payload(
             if t["avg_outside_temp_c"] is not None and t["mi_per_kwh"] is not None
         ]
 
+        # Ensure pre-existing drive archives have compact 12V IBS features backfilled once
+        if hasattr(coord.store, "ensure_12v_features_backfilled_sync"):
+            coord.store.ensure_12v_features_backfilled_sync()
+        bvm02_samples = coord.store.get_bvm02_samples() if hasattr(coord.store, "get_bvm02_samples") else []
+        bvm02_meta = coord.store.get_bvm02_meta() if hasattr(coord.store, "get_bvm02_meta") else {}
+        battery_12v = analyze_12v_health(
+            coord.store.list_sessions(limit=500),
+            coord.state,
+            bvm02_samples=bvm02_samples,
+            bvm02_meta=bvm02_meta,
+            now_ts=now_ts,
+            range_days=days,
+        )
+        bvm_info = battery_12v.get("bvm02") or {}
+
         return {
             "ok": True,
             "vehicle_id": coord.vehicle_id,
@@ -704,7 +720,12 @@ async def async_build_analytics_payload(
                 "pack_temp_max_c": round(max(pk_period), 1) if pk_period else veh.get("hv_pack_temp_min_c"),
                 "current_12v_soc": veh.get("soc_12v"),
                 "min_12v_soc": min(s12_period) if s12_period else None,
+                "battery_12v_verdict": battery_12v.get("verdict"),
+                "bvm02_voltage_v": bvm_info.get("live_voltage_v"),
+                "bvm02_resting_ocv_v": bvm_info.get("resting_ocv_7d_v"),
+                "bvm02_topups_7d": bvm_info.get("topups_7d") if battery_12v.get("bvm02_available") else None,
             },
+            "battery_12v": battery_12v,
             "trips": list(reversed(trips)),
             "charges": list(reversed(charges)),
             "temp_scatter": temp_scatter,

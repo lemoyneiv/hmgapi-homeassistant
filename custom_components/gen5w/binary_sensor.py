@@ -98,6 +98,20 @@ BINARY_SPECS: tuple[Gen5wBinarySpec, ...] = (
         None,
         lambda c: bool(c.state.get("valet_paused")),
     ),
+    Gen5wBinarySpec(
+        "battery_12v_alert",
+        "12V Battery Health Alert",
+        "mdi:battery-alert",
+        BinarySensorDeviceClass.PROBLEM,
+        lambda c: bool(c.battery_12v_summary().get("alert")),
+    ),
+    Gen5wBinarySpec(
+        "battery_12v_ibs_fault",
+        "12V IBS Sensor Fault",
+        "mdi:alert-circle-outline",
+        BinarySensorDeviceClass.PROBLEM,
+        lambda c: bool(c.battery_12v_summary().get("ibs_fault")),
+    ),
 )
 
 

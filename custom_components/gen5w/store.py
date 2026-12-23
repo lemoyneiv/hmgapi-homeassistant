@@ -10,9 +10,13 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .battery_12v import B12_FEATURE_VERSION, MIN_VALID_EPOCH_MS, extract_archive_12v_features
+
 KM_TO_MI = 0.621371192
 DEFAULT_MAX_SESSIONS = 400
 DEFAULT_MAX_TOTAL_BYTES = 256 * 1024 * 1024  # 256 MB per vehicle cap
+MAX_BVM02_SAMPLES = 65_000  # ~90 days @ 2-minute resolution
+BVM02_RETENTION_MS = 90 * 86_400_000
 
 
 def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -92,16 +96,20 @@ class Gen5wTelemetryStore:
         self.vehicle_dir = base_dir / vehicle_id
         self.archives_dir = self.vehicle_dir / "archives"
         self.index_path = self.vehicle_dir / "index.json"
+        self.bvm02_path = self.vehicle_dir / "bvm02_history.json"
         self.max_sessions = max(1, int(max_sessions))
         self.max_total_bytes = max(1024, int(max_total_bytes))
         self._index: list[dict[str, Any]] = []
+        self._bvm02_meta: dict[str, Any] = {}
+        self._bvm02_samples: list[dict[str, Any]] = []
         if not defer_io:
             self.load_from_disk_sync()
 
     def load_from_disk_sync(self) -> None:
-        """Initialize directories and load index off the asyncio event loop."""
+        """Initialize directories and load index + BVM02 history off the asyncio event loop."""
         self.archives_dir.mkdir(parents=True, exist_ok=True)
         self._index = self._load_index()
+        self._load_bvm02()
         self._prune_retention_and_orphans()
 
     def _load_index(self) -> list[dict[str, Any]]:
@@ -118,6 +126,31 @@ class Gen5wTelemetryStore:
         tmp = self.index_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self._index, indent=2), encoding="utf-8")
         tmp.replace(self.index_path)
+
+    def _load_bvm02(self) -> None:
+        if not self.bvm02_path.is_file():
+            self._bvm02_meta = {}
+            self._bvm02_samples = []
+            return
+        try:
+            raw = json.loads(self.bvm02_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                self._bvm02_meta = raw.get("meta") if isinstance(raw.get("meta"), dict) else {}
+                s = raw.get("samples")
+                self._bvm02_samples = s if isinstance(s, list) else []
+            else:
+                self._bvm02_meta = {}
+                self._bvm02_samples = []
+        except Exception:
+            self._bvm02_meta = {}
+            self._bvm02_samples = []
+
+    def _save_bvm02(self) -> None:
+        self.vehicle_dir.mkdir(parents=True, exist_ok=True)
+        tmp = self.bvm02_path.with_suffix(".tmp")
+        payload = {"schema": "gen5w-bvm02-v1", "meta": self._bvm02_meta, "samples": self._bvm02_samples}
+        tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+        tmp.replace(self.bvm02_path)
 
     def _prune_retention_and_orphans(self) -> None:
         """Evict oldest sessions exceeding count or byte limits and delete their .tar.gz files from disk."""
@@ -216,6 +249,7 @@ class Gen5wTelemetryStore:
             "max_charge_kw": parsed["max_charge_kw"],
             "mi_per_kwh": parsed["mi_per_kwh"],
             "min_12v_soc": parsed["min_12v_soc"],
+            "b12": parsed["b12"],
             "pack_temp_min_c": parsed["pack_temp_min_c"],
             "avg_outside_temp_c": parsed["avg_outside_temp_c"],
             "gps_points": len(parsed["gps_track"]),
@@ -234,6 +268,141 @@ class Gen5wTelemetryStore:
             "stat_samples": parsed["stat_samples"],
             "last_gps": parsed["gps_track"][-1] if parsed["gps_track"] else None,
         }
+
+    def ensure_12v_features_backfilled_sync(self) -> int:
+        """Lazily backfill compact 12V IBS features from pre-existing drive .tar.gz archives once."""
+        updated = 0
+        for rec in self._index:
+            if rec.get("kind") != "drive":
+                continue
+            b12 = rec.get("b12")
+            if isinstance(b12, dict) and b12.get("b12_v") == B12_FEATURE_VERSION:
+                continue
+            rel = str(rec.get("rel_path") or "")
+            if not rel:
+                rec["b12"] = {"b12_v": B12_FEATURE_VERSION, "samples_1m": []}
+                updated += 1
+                continue
+            path = self.archives_dir / rel
+            if not path.is_file():
+                rec["b12"] = {"b12_v": B12_FEATURE_VERSION, "samples_1m": []}
+                updated += 1
+                continue
+            try:
+                parsed = parse_telemetry_archive(path.read_bytes(), include_full_logs=False)
+                rec["b12"] = parsed["b12"]
+            except Exception:
+                rec["b12"] = {"b12_v": B12_FEATURE_VERSION, "samples_1m": []}
+            updated += 1
+        if updated > 0:
+            self._save_index()
+        return updated
+
+    def ingest_bvm02_history(
+        self,
+        samples: list[dict[str, Any]],
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Deduplicate, merge, bound (90d / 65k samples), and persist BVM02 24/7 voltage samples."""
+        by_minute: dict[int, dict[str, Any]] = {}
+        for row in self._bvm02_samples:
+            t_ms = int(row.get("t") or 0)
+            if t_ms >= MIN_VALID_EPOCH_MS:
+                by_minute[t_ms // 60_000] = row
+
+        added = 0
+        changed = False
+        stat_samples: list[dict[str, Any]] = []
+        for raw in samples or []:
+            if not isinstance(raw, dict):
+                continue
+            try:
+                t_ms = int(raw.get("t") or 0)
+            except (TypeError, ValueError):
+                continue
+            if t_ms < MIN_VALID_EPOCH_MS:
+                continue
+            v_raw = raw.get("v")
+            cv_raw = raw.get("cv")
+            v: float | None = None
+            if isinstance(v_raw, (int, float)) and not isinstance(v_raw, bool):
+                v = round(float(v_raw), 2)
+            elif isinstance(cv_raw, (int, float)) and not isinstance(cv_raw, bool) and cv_raw > 0:
+                v = round(float(cv_raw) / 100.0, 2)
+            if v is None or v < 6.0 or v > 36.0:
+                continue
+
+            entry: dict[str, Any] = {"t": t_ms, "v": v}
+            eng = raw.get("eng")
+            if eng is True or (isinstance(eng, (int, float)) and int(eng) != 0):
+                entry["eng"] = 1
+            temp_c = raw.get("temp_c")
+            if isinstance(temp_c, (int, float)) and not isinstance(temp_c, bool):
+                entry["temp_c"] = int(round(float(temp_c)))
+
+            mk = t_ms // 60_000
+            prev = by_minute.get(mk)
+            if prev is None:
+                by_minute[mk] = entry
+                added += 1
+                changed = True
+                stat_row: dict[str, Any] = {"timestamp_ms": t_ms, "bvm02_voltage_v": v}
+                if "temp_c" in entry:
+                    stat_row["bvm02_temp_c"] = entry["temp_c"]
+                stat_samples.append(stat_row)
+            elif "temp_c" in entry and "temp_c" not in prev:
+                prev["temp_c"] = entry["temp_c"]
+                changed = True
+                stat_samples.append({"timestamp_ms": t_ms, "bvm02_temp_c": entry["temp_c"]})
+
+        if isinstance(meta, dict) and meta:
+            merged_meta = dict(self._bvm02_meta)
+            for k in (
+                "mac",
+                "name",
+                "fw_version",
+                "hw_version",
+                "volts",
+                "centivolts",
+                "soc_pct",
+                "status",
+                "has_temp",
+                "temp_c",
+                "is_24v",
+                "reading_at_ms",
+                "synced_at_ms",
+                "history_samples_total",
+            ):
+                if k in meta and meta[k] is not None:
+                    merged_meta[k] = meta[k]
+            merged_meta["updated_at"] = int(time.time())
+            if merged_meta != self._bvm02_meta:
+                self._bvm02_meta = merged_meta
+                changed = True
+
+        if changed:
+            merged = sorted(by_minute.values(), key=lambda r: int(r["t"]))
+            if merged:
+                cutoff_ms = max(int(time.time() * 1000), int(merged[-1]["t"])) - BVM02_RETENTION_MS
+                merged = [r for r in merged if int(r["t"]) >= cutoff_ms]
+            if len(merged) > MAX_BVM02_SAMPLES:
+                merged = merged[-MAX_BVM02_SAMPLES:]
+            self._bvm02_samples = merged
+            self._save_bvm02()
+
+        return {
+            "added": added,
+            "total": len(self._bvm02_samples),
+            "stat_samples": stat_samples,
+        }
+
+    def get_bvm02_samples(self, since_ms: int = 0) -> list[dict[str, Any]]:
+        if since_ms <= 0:
+            return list(self._bvm02_samples)
+        return [s for s in self._bvm02_samples if int(s.get("t") or 0) >= since_ms]
+
+    def get_bvm02_meta(self) -> dict[str, Any]:
+        return dict(self._bvm02_meta)
 
     def list_sessions(self, kind: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
         items = self._index
@@ -521,6 +690,7 @@ def parse_telemetry_archive(tar_gz_bytes: bytes, include_full_logs: bool = False
         "is_charge_session": is_charge_session,
         "mi_per_kwh": mi_per_kwh,
         "min_12v_soc": min(soc12s) if soc12s else None,
+        "b12": extract_archive_12v_features(driving_rows, started_ms, ended_ms),
         "pack_temp_min_c": round(min(pack_temps), 1) if pack_temps else None,
         "avg_outside_temp_c": round(sum(outside_temps) / len(outside_temps), 1) if outside_temps else None,
         "gps_track": gps_track,

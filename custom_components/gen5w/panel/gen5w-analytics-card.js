@@ -13,6 +13,7 @@ class Gen5wAnalyticsCard extends HTMLElement {
     this._selectedVid = this._readSaved("gen5w_analytics_vid", "");
     this._range = this._readSaved("gen5w_analytics_range", "30d");
     this._unitOverride = this._readSaved("gen5w_unit_override", "auto");
+    this._b12ChartMode = this._readSaved("gen5w_b12_chart_mode", "auto");
     this._includeShort = false;
     this._data = null;
     this._loading = false;
@@ -468,6 +469,70 @@ class Gen5wAnalyticsCard extends HTMLElement {
           border-radius: 12px;
           font-size: 13px;
         }
+        .b12-pill {
+          display: inline-flex;
+          align-items: center;
+          gap: 5px;
+          padding: 2.5px 9px;
+          border-radius: 999px;
+          font-size: 11px;
+          font-weight: 700;
+          letter-spacing: 0.02em;
+        }
+        .b12-pill.good { background: rgba(34,197,94,0.16); color: var(--success-color, #4ade80); border: 1px solid rgba(74,222,128,0.34); }
+        .b12-pill.warn { background: rgba(245,158,11,0.16); color: var(--warning-color, #fbbf24); border: 1px solid rgba(251,191,36,0.36); }
+        .b12-pill.danger { background: rgba(239,68,68,0.18); color: var(--error-color, #f87171); border: 1px solid rgba(248,113,113,0.42); }
+        .b12-pill.muted { background: rgba(148,163,184,0.14); color: var(--secondary-text-color, #94a3b8); border: 1px solid rgba(148,163,184,0.24); }
+        .b12-grid {
+          display: grid;
+          grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+          gap: 10px;
+          margin-top: 10px;
+        }
+        .b12-tile {
+          background: var(--gen5w-well-bg, var(--secondary-background-color, #16191f));
+          border: 1px solid var(--divider-color, rgba(148,163,184,0.13));
+          border-radius: 11px;
+          padding: 9px 11px;
+        }
+        .b12-t-lbl {
+          font-size: 10px;
+          font-weight: 650;
+          text-transform: uppercase;
+          letter-spacing: 0.05em;
+          color: var(--secondary-text-color, #8ba0bc);
+        }
+        .b12-t-val {
+          font-size: 16px;
+          font-weight: 700;
+          margin-top: 3px;
+          font-variant-numeric: tabular-nums;
+          color: var(--primary-text-color, #f8fafc);
+        }
+        .b12-t-sub {
+          font-size: 11px;
+          color: var(--secondary-text-color, #94a3b8);
+          margin-top: 2px;
+          font-variant-numeric: tabular-nums;
+        }
+        .b12-reasons {
+          margin: 8px 0 0;
+          padding-left: 18px;
+          font-size: 12.5px;
+          color: var(--primary-text-color, #dbe3ee);
+          display: flex;
+          flex-direction: column;
+          gap: 3px;
+        }
+        .b12-foot {
+          margin-top: 8px;
+          font-size: 11px;
+          color: var(--secondary-text-color, #64748b);
+          display: flex;
+          flex-wrap: wrap;
+          justify-content: space-between;
+          gap: 8px;
+        }
         @media (prefers-reduced-motion: reduce) {
           *, *::before, *::after { animation: none !important; transition: none !important; }
         }
@@ -596,12 +661,23 @@ class Gen5wAnalyticsCard extends HTMLElement {
           <div class="kpi-bar"><span style="width:${Math.max(0, Math.min(100, Number(k.hv_soc) || 0))}%;background:linear-gradient(90deg,#0d9488,#2dd4bf);"></span></div>
         </div>
         <div class="card kpi-card" style="--kpi-accent:linear-gradient(90deg,#f59e0b,rgba(245,158,11,0.12));">
-          <div class="kpi-label">12V Auxiliary Battery</div>
-          <div class="kpi-val ${s12Class}">${k.current_12v_soc != null ? `${k.current_12v_soc}%` : "—"}</div>
-          <div class="kpi-sub">Period low: <b class="${s12Class}">${k.min_12v_soc != null ? `${k.min_12v_soc}%` : "—"}</b> (watch &lt;75%)</div>
+          <div class="kpi-label" style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+            <span>12V Auxiliary Battery</span>
+            ${this._render12vVerdictBadge(d.battery_12v)}
+          </div>
+          <div class="kpi-val ${s12Class}">
+            ${k.current_12v_soc != null ? `${k.current_12v_soc}%` : "—"}
+            ${k.bvm02_voltage_v != null ? `<span style="font-size:15px;font-weight:650;color:#38bdf8;margin-left:6px;">${Number(k.bvm02_voltage_v).toFixed(2)}V</span>` : ""}
+          </div>
+          <div class="kpi-sub">
+            Period low: <b class="${s12Class}">${k.min_12v_soc != null ? `${k.min_12v_soc}%` : "—"}</b>
+            ${k.bvm02_resting_ocv_v != null ? ` • OCV ${Number(k.bvm02_resting_ocv_v).toFixed(2)}V` : " (watch <75%)"}
+          </div>
           <div class="kpi-bar"><span style="width:${Math.max(0, Math.min(100, Number(k.current_12v_soc) || 0))}%;background:${k.min_12v_soc != null && k.min_12v_soc < 75 ? "#f87171" : "linear-gradient(90deg,#d97706,#fbbf24)"};"></span></div>
         </div>
       </div>
+
+      ${this._render12vHealthCard(d.battery_12v)}
 
       <div class="two-col">
         <div class="card">
@@ -636,17 +712,7 @@ class Gen5wAnalyticsCard extends HTMLElement {
 
       <div class="two-col">
         <div class="card">
-          <div class="card-head">
-            <div class="card-title">12V Auxiliary Min SoC Trend</div>
-            <div class="legend">
-              <span><span class="lg-dot" style="background:#f59e0b;"></span>Session Min 12V %</span>
-              <span><span class="lg-dot" style="background:#f87171;"></span>75% Watch Line</span>
-            </div>
-          </div>
-          <div class="chart-well">
-            <div class="chart-tip"></div>
-            ${this._render12vTrendSvg(d.health_series || [])}
-          </div>
+          ${this._render12vChartSection(d)}
         </div>
 
         <div class="card">
@@ -720,6 +786,13 @@ class Gen5wAnalyticsCard extends HTMLElement {
         this._range = btn.dataset.range;
         this._writeSaved("gen5w_analytics_range", this._range);
         this._loadAnalytics();
+      };
+    });
+    root.querySelectorAll("[data-b12mode]").forEach((btn) => {
+      btn.onclick = () => {
+        this._b12ChartMode = btn.dataset.b12mode;
+        this._writeSaved("gen5w_b12_chart_mode", this._b12ChartMode);
+        this._updateView();
       };
     });
     const unitBtn = root.querySelector("#btn-units");
@@ -902,6 +975,292 @@ class Gen5wAnalyticsCard extends HTMLElement {
         <text x="${padL}" y="194" fill="#94a3b8" font-size="10">${minX.toFixed(0)}${tUnit}</text>
         <text x="${padL + w / 2}" y="194" fill="#94a3b8" font-size="10" text-anchor="middle">${((minX + maxX) / 2).toFixed(0)}${tUnit}</text>
         <text x="${520 - padR}" y="194" fill="#94a3b8" font-size="10" text-anchor="end">${maxX.toFixed(0)}${tUnit}</text>
+      </svg>`;
+  }
+
+  _render12vVerdictBadge(b12) {
+    if (!b12 || !b12.verdict) return "";
+    const v = String(b12.verdict);
+    const cls =
+      v === "Check battery" ? "danger" : v === "Watch" ? "warn" : v === "Normal" ? "good" : "muted";
+    return `<span class="b12-pill ${cls}">${this._esc(v)}</span>`;
+  }
+
+  _render12vHealthCard(b12) {
+    if (!b12) return "";
+    const ibs = b12.ibs || {};
+    const bvm = b12.bvm02 || {};
+    const hasBvm = !!b12.bvm02_available;
+    const verdict = String(b12.verdict || "No data");
+    const vCls =
+      verdict === "Check battery" ? "danger" : verdict === "Watch" ? "warn" : verdict === "Normal" ? "good" : "muted";
+
+    const ibsStatusBadge = b12.ibs_fault
+      ? `<span class="b12-pill danger">IBS Fault</span>`
+      : `<span class="b12-pill good">IBS OK</span>`;
+    const bvmBadge = hasBvm
+      ? `<span class="b12-pill good">BVM02 24/7 Active (${bvm.sample_count || 0} pts)</span>`
+      : `<span class="b12-pill muted">IBS Only</span>`;
+    const provBadge =
+      b12.provisional && (ibs.drive_count || 0) > 0
+        ? `<span class="b12-pill muted">Provisional (${ibs.span_days || 0}d / ${ibs.baseline_days || 14}d baseline)</span>`
+        : "";
+
+    const fmtPair = (val, base, suffix, signed = false) => {
+      if (val == null) return "—";
+      const s = signed && Number(val) > 0 ? `+${Number(val).toFixed(2)}` : Number(val).toFixed(suffix === "%" ? 0 : 1);
+      return `${s}${suffix}`;
+    };
+    const fmtBase = (base, suffix, signed = false) => {
+      if (base == null) return "Learning baseline";
+      const s = signed && Number(base) > 0 ? `+${Number(base).toFixed(2)}` : Number(base).toFixed(suffix === "%" ? 0 : 1);
+      return `Usual: ${s}${suffix}`;
+    };
+
+    const tiles = [
+      {
+        lbl: "Parked Drain (7d)",
+        val: fmtPair(ibs.parked_drain_7d_pct_day, ibs.parked_drain_baseline_pct_day, "%/day"),
+        sub: fmtBase(ibs.parked_drain_baseline_pct_day, "%/day"),
+        cls: ibs.parked_drain_7d_pct_day != null && ibs.parked_drain_7d_pct_day > 5 ? "warn" : "",
+      },
+      {
+        lbl: "Charge Acceptance (7d)",
+        val:
+          ibs.acceptance_7d_pts_10m != null
+            ? `${Number(ibs.acceptance_7d_pts_10m) >= 0 ? "+" : ""}${Number(ibs.acceptance_7d_pts_10m).toFixed(2)} pts/10m`
+            : "—",
+        sub: fmtBase(ibs.acceptance_baseline_pts_10m, " pts/10m", true),
+        cls: "",
+      },
+      {
+        lbl: "Long-Drive Ceiling",
+        val: ibs.ceiling_7d_pct != null ? `${Number(ibs.ceiling_7d_pct).toFixed(0)}%` : "—",
+        sub: fmtBase(ibs.ceiling_baseline_pct, "%"),
+        cls: "",
+      },
+      {
+        lbl: "ICCU / Collapses",
+        val: `${ibs.non_recovery_drives_7d || 0} / ${ibs.collapses_30d || 0}`,
+        sub: `Non-recovery (7d) • Collapses (30d)`,
+        cls: (ibs.non_recovery_drives_7d || 0) >= 2 || (ibs.collapses_30d || 0) >= 1 ? "danger" : "",
+      },
+    ];
+
+    if (hasBvm) {
+      const ocvCls =
+        bvm.resting_ocv_min_7d_v != null && bvm.resting_ocv_min_7d_v < (bvm.is_24v ? 23.6 : 11.8)
+          ? "danger"
+          : bvm.resting_ocv_min_7d_v != null && bvm.resting_ocv_min_7d_v < (bvm.is_24v ? 24.2 : 12.1)
+          ? "warn"
+          : "good";
+      const driftTxt =
+        bvm.ibs_vs_ocv_drift_pts != null
+          ? ` • IBS ${bvm.ibs_vs_ocv_drift_pts >= 0 ? "+" : ""}${Number(bvm.ibs_vs_ocv_drift_pts).toFixed(0)} pts`
+          : "";
+      tiles.push({
+        lbl: "Resting OCV (BVM02 7d)",
+        val: bvm.resting_ocv_7d_v != null ? `${Number(bvm.resting_ocv_7d_v).toFixed(2)} V` : "—",
+        sub:
+          (bvm.resting_ocv_min_7d_v != null ? `Min ${Number(bvm.resting_ocv_min_7d_v).toFixed(2)}V` : "Cold-soak ≥1h") +
+          driftTxt,
+        cls: ocvCls,
+      });
+      const topupCls =
+        (bvm.topups_24h || 0) >= 6 || (bvm.topups_per_day_7d || 0) >= 4
+          ? "danger"
+          : (bvm.topups_24h || 0) >= 3 || (bvm.topups_per_day_7d || 0) >= 2
+          ? "warn"
+          : "";
+      tiles.push({
+        lbl: "Parked ICCU Top-Ups",
+        val: `${bvm.topups_24h || 0} (24h) / ${bvm.topups_7d || 0} (7d)`,
+        sub:
+          bvm.topups_per_day_7d != null
+            ? `${Number(bvm.topups_per_day_7d).toFixed(1)} pulses/day ≥${bvm.is_24v ? "27.6" : "13.8"}V`
+            : `Pulses ≥${bvm.is_24v ? "27.6" : "13.8"}V while parked`,
+        cls: topupCls,
+      });
+      tiles.push({
+        lbl: "Drive Charging Voltage",
+        val: bvm.drive_charge_v_median != null ? `${Number(bvm.drive_charge_v_median).toFixed(2)} V` : "—",
+        sub:
+          bvm.drive_charge_v_min != null && bvm.drive_charge_v_max != null
+            ? `Range ${Number(bvm.drive_charge_v_min).toFixed(2)}–${Number(bvm.drive_charge_v_max).toFixed(2)}V`
+            : "ICCU/LDC while driving",
+        cls:
+          bvm.drive_charge_v_median != null && bvm.drive_charge_v_median < (bvm.is_24v ? 26.6 : 13.3)
+            ? "danger"
+            : "",
+      });
+      tiles.push({
+        lbl: "BVM02 Live / Sync",
+        val:
+          (bvm.live_voltage_v != null ? `${Number(bvm.live_voltage_v).toFixed(2)} V` : "—") +
+          (bvm.live_temp_c != null ? ` • ${this._fmtTemp(bvm.live_temp_c, 0)}` : ""),
+        sub: bvm.synced_at_ms ? `Synced ${this._fmtDateTime(bvm.synced_at_ms)}` : "Waiting for sync",
+        cls: "",
+      });
+    }
+
+    const reasonsHtml = (b12.reasons || [])
+      .map((r) => `<li>${this._esc(r)}</li>`)
+      .join("");
+
+    return `
+      <div class="card">
+        <div class="card-head">
+          <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
+            <div class="card-title">12V Battery Health &amp; Diagnostics</div>
+            <span class="b12-pill ${vCls}">${this._esc(verdict)}</span>
+            ${ibsStatusBadge}
+            ${bvmBadge}
+            ${provBadge}
+          </div>
+          <div class="sub">${ibs.drive_count || 0} drives • ${ibs.park_count || 0} parks analyzed</div>
+        </div>
+        ${reasonsHtml ? `<ul class="b12-reasons">${reasonsHtml}</ul>` : ""}
+        <div class="b12-grid">
+          ${tiles
+            .map(
+              (t) => `
+            <div class="b12-tile">
+              <div class="b12-t-lbl">${this._esc(t.lbl)}</div>
+              <div class="b12-t-val ${t.cls}">${this._esc(t.val)}</div>
+              <div class="b12-t-sub">${this._esc(t.sub)}</div>
+            </div>`
+            )
+            .join("")}
+        </div>
+        <div class="b12-foot">
+          <span>${this._esc(b12.attribution || "")}</span>
+          ${ibs.saver_12v != null ? `<span>Aux Battery Saver+: <b>${ibs.saver_12v ? "Enabled" : "Disabled"}</b></span>` : ""}
+        </div>
+      </div>`;
+  }
+
+  _render12vChartSection(d) {
+    const b12 = d.battery_12v || {};
+    const bvm = b12.bvm02 || {};
+    const hasBvmSeries = !!(b12.bvm02_available && bvm.voltage_series && bvm.voltage_series.length >= 2);
+    const activeMode =
+      hasBvmSeries && (this._b12ChartMode === "bvm02" || this._b12ChartMode === "auto") ? "bvm02" : "ibs";
+
+    const toggleHtml = hasBvmSeries
+      ? `<div class="seg-track">
+           <button class="pill-btn ${activeMode === "bvm02" ? "active" : ""}" data-b12mode="bvm02">24/7 Voltage (BVM02)</button>
+           <button class="pill-btn ${activeMode === "ibs" ? "active" : ""}" data-b12mode="ibs">IBS Min SoC %</button>
+         </div>`
+      : "";
+
+    if (activeMode === "bvm02") {
+      const threshTopup = bvm.is_24v ? "27.6V" : "13.8V";
+      const threshLow = bvm.is_24v ? "24.2V" : "12.1V";
+      return `
+        <div class="card-head">
+          <div class="card-title">24/7 12V Terminal Voltage (BVM02)</div>
+          <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;">
+            ${toggleHtml}
+            <div class="legend">
+              <span><span class="lg-dot" style="background:#38bdf8;"></span>Voltage</span>
+              <span><span class="lg-dot" style="background:#fbbf24;"></span>ICCU Top-Up (≥${threshTopup})</span>
+              <span><span class="lg-dot" style="background:#f87171;"></span>Low Rest (${threshLow})</span>
+            </div>
+          </div>
+        </div>
+        <div class="chart-well">
+          <div class="chart-tip"></div>
+          ${this._renderBvm02VoltageSvg(bvm)}
+        </div>`;
+    }
+
+    return `
+      <div class="card-head">
+        <div class="card-title">12V Auxiliary Min SoC Trend</div>
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;">
+          ${toggleHtml}
+          <div class="legend">
+            <span><span class="lg-dot" style="background:#f59e0b;"></span>Session Min 12V %</span>
+            <span><span class="lg-dot" style="background:#f87171;"></span>75% Watch Line</span>
+          </div>
+        </div>
+      </div>
+      <div class="chart-well">
+        <div class="chart-tip"></div>
+        ${this._render12vTrendSvg(d.health_series || [])}
+      </div>`;
+  }
+
+  _renderBvm02VoltageSvg(bvm) {
+    const pts = (bvm && bvm.voltage_series) || [];
+    if (pts.length < 2) {
+      return `<svg class="chart" viewBox="0 0 520 200"><text x="260" y="105" fill="#64748b" font-size="13" text-anchor="middle">Waiting for 24/7 BVM02 history samples</text></svg>`;
+    }
+    const scale = bvm.is_24v ? 2.0 : 1.0;
+    const vals = pts.map((p) => Number(p.v));
+    const tMin = Number(pts[0].t);
+    const tMax = Math.max(tMin + 60_000, Number(pts[pts.length - 1].t));
+    const minY = Math.min(11.4 * scale, Math.floor((Math.min(...vals) - 0.2 * scale) * 5) / 5);
+    const maxY = Math.max(14.8 * scale, Math.ceil((Math.max(...vals) + 0.2 * scale) * 5) / 5);
+
+    const padL = 42, padR = 14, padT = 16, padB = 26;
+    const w = 520 - padL - padR;
+    const h = 200 - padT - padB;
+    const xFor = (t) => padL + ((Number(t) - tMin) / (tMax - tMin)) * w;
+    const yFor = (v) => padT + h - ((Math.max(minY, Math.min(maxY, Number(v))) - minY) / (maxY - minY)) * h;
+
+    const topupY = yFor(13.8 * scale).toFixed(1);
+    const lowY = yFor(12.1 * scale).toFixed(1);
+    const midV = (12.6 * scale);
+    const midY = yFor(midV).toFixed(1);
+
+    const poly = pts.map((p) => `${xFor(p.t).toFixed(1)},${yFor(p.v).toFixed(1)}`).join(" ");
+    const area = `${xFor(pts[0].t).toFixed(1)},${(padT + h).toFixed(1)} ${poly} ${xFor(pts[pts.length - 1].t).toFixed(1)},${(padT + h).toFixed(1)}`;
+
+    // Highlight discrete parked ICCU top-up pulses
+    const topupMarkers = ((bvm.topup_events || [])).map((ev) => {
+      const cx = xFor(ev.start_ms);
+      if (cx < padL || cx > 520 - padR) return "";
+      const cy = yFor(ev.peak_v);
+      const tip = `${this._fmtDateTime(ev.start_ms)} • Parked ICCU Top-Up • Peak ${Number(ev.peak_v).toFixed(2)}V (~${ev.duration_min}m)`;
+      return `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="4.3" fill="#fbbf24" stroke="#070b12" stroke-width="1.2" data-tip="${this._esc(tip)}"></circle>`;
+    }).join("");
+
+    // Interactive hover points (cap visual circles to keep SVG crisp)
+    const stride = Math.max(1, Math.floor(pts.length / 90));
+    const hoverDots = pts
+      .filter((_, idx) => idx % stride === 0 || idx === pts.length - 1)
+      .map((p) => {
+        const mode = p.topup ? "Parked Top-Up" : p.parked ? "Parked" : "Driving/Charging";
+        const tStr = p.temp_c != null ? ` • ${this._fmtTemp(p.temp_c, 0)}` : "";
+        const tip = `${this._fmtDateTime(p.t)} • ${Number(p.v).toFixed(2)}V (${mode})${tStr}`;
+        return `<circle cx="${xFor(p.t).toFixed(1)}" cy="${yFor(p.v).toFixed(1)}" r="3.2" fill="#38bdf8" fill-opacity="0.01" data-tip="${this._esc(tip)}"></circle>`;
+      })
+      .join("");
+
+    const firstLbl = new Date(tMin).toLocaleDateString(undefined, { month: "numeric", day: "numeric" });
+    const lastLbl = new Date(tMax).toLocaleDateString(undefined, { month: "numeric", day: "numeric" });
+
+    return `
+      <svg class="chart" viewBox="0 0 520 200">
+        <defs>
+          <linearGradient id="bvm02-v-grad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.24" />
+            <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.01" />
+          </linearGradient>
+        </defs>
+        <line x1="${padL}" y1="${topupY}" x2="${520 - padR}" y2="${topupY}" stroke="#fbbf24" stroke-width="1.1" stroke-dasharray="4 3" />
+        <line x1="${padL}" y1="${midY}" x2="${520 - padR}" y2="${midY}" stroke="rgba(148,163,184,0.14)" />
+        <line x1="${padL}" y1="${lowY}" x2="${520 - padR}" y2="${lowY}" stroke="#f87171" stroke-width="1.2" stroke-dasharray="4 3" />
+        <text x="${padL - 5}" y="${Number(topupY) + 4}" fill="#fbbf24" font-size="9.5" text-anchor="end">${(13.8 * scale).toFixed(1)}V</text>
+        <text x="${padL - 5}" y="${Number(midY) + 4}" fill="#94a3b8" font-size="9.5" text-anchor="end">${midV.toFixed(1)}V</text>
+        <text x="${padL - 5}" y="${Number(lowY) + 4}" fill="#f87171" font-size="9.5" text-anchor="end">${(12.1 * scale).toFixed(1)}V</text>
+        <polygon fill="url(#bvm02-v-grad)" points="${area}" />
+        <polyline fill="none" stroke="#38bdf8" stroke-width="1.8" stroke-linejoin="round" points="${poly}" />
+        ${hoverDots}
+        ${topupMarkers}
+        <text x="${padL}" y="194" fill="#94a3b8" font-size="10">${firstLbl}</text>
+        <text x="${520 - padR}" y="194" fill="#94a3b8" font-size="10" text-anchor="end">${lastLbl}</text>
       </svg>`;
   }
 
