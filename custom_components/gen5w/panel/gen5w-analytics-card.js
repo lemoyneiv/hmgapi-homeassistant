@@ -14,6 +14,8 @@ class Gen5wAnalyticsCard extends HTMLElement {
     this._range = this._readSaved("gen5w_analytics_range", "30d");
     this._unitOverride = this._readSaved("gen5w_unit_override", "auto");
     this._b12ChartMode = this._readSaved("gen5w_b12_chart_mode", "auto");
+    this._chartDefaults = this._readChartDefaults();
+    this._overviewOverrides = { bvm02: {}, analytics: {} };
     this._includeShort = false;
     this._data = null;
     this._loading = false;
@@ -77,6 +79,117 @@ class Gen5wAnalyticsCard extends HTMLElement {
     try {
       window.localStorage.setItem(key, val);
     } catch (_) {}
+  }
+
+  _readChartDefaults() {
+    try {
+      const raw = window.localStorage.getItem("gen5w_chart_default_ranges");
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  _saveChartDefaults() {
+    try {
+      window.localStorage.setItem("gen5w_chart_default_ranges", JSON.stringify(this._chartDefaults || {}));
+    } catch (_) {}
+  }
+
+  _chartDefaultKey(kind, b12Mode) {
+    if (kind === "battery_12v") {
+      return b12Mode === "ibs" ? "battery_12v_ibs" : "battery_12v_bvm02";
+    }
+    return kind;
+  }
+
+  _getChartDefault(kind, b12Mode) {
+    const k = this._chartDefaultKey(kind, b12Mode);
+    return (this._chartDefaults && this._chartDefaults[k]) || "";
+  }
+
+  _setChartDefault(kind, b12Mode, rangeKey) {
+    const k = this._chartDefaultKey(kind, b12Mode);
+    if (!this._chartDefaults) this._chartDefaults = {};
+    if (rangeKey) {
+      this._chartDefaults[k] = String(rangeKey).toLowerCase();
+    } else {
+      delete this._chartDefaults[k];
+    }
+    this._saveChartDefaults();
+  }
+
+  _dataForOverviewChart(kind) {
+    const defRange = this._getChartDefault(kind, kind === "battery_12v" ? "ibs" : "");
+    if (defRange && defRange !== this._range && this._overviewOverrides.analytics[defRange]) {
+      return this._overviewOverrides.analytics[defRange];
+    }
+    return this._data;
+  }
+
+  async _loadOverviewOverrides() {
+    if (!this._selectedVid || !this._data) return;
+    const vid = this._selectedVid;
+    const defs = this._chartDefaults || {};
+    const neededAnalytics = new Set();
+    for (const [k, rk] of Object.entries(defs)) {
+      if (!rk || k === "battery_12v_bvm02") continue;
+      if (rk !== this._range && !this._overviewOverrides.analytics[rk]) {
+        neededAnalytics.add(rk);
+      }
+    }
+
+    const tasks = [];
+    for (const rk of neededAnalytics) {
+      tasks.push(
+        (async () => {
+          try {
+            const q = `range=${encodeURIComponent(rk)}&include_short=${this._includeShort ? "1" : "0"}`;
+            const res = await this._apiFetch(`/api/gen5w/admin/analytics/${encodeURIComponent(vid)}?${q}`);
+            const json = await res.json();
+            if (this._selectedVid === vid && res.ok && json && json.ok) {
+              this._overviewOverrides.analytics[rk] = json;
+            }
+          } catch (_) {}
+        })()
+      );
+    }
+
+    const bvmDef = defs.battery_12v_bvm02;
+    const b12 = this._data.battery_12v || {};
+    if (bvmDef && b12.bvm02_available && !this._overviewOverrides.bvm02[bvmDef]) {
+      tasks.push(
+        (async () => {
+          try {
+            const params = new URLSearchParams();
+            params.set("max_points", "480");
+            const span = this._rangeToMs(bvmDef);
+            if (span != null) {
+              const refEnd = (b12.bvm02 && b12.bvm02.synced_at_ms) || Date.now();
+              const endMs = Math.max(Date.now(), refEnd);
+              params.set("start_ms", String(Math.round(endMs - span)));
+              params.set("end_ms", String(Math.round(endMs)));
+            }
+            const res = await this._apiFetch(
+              `/api/gen5w/admin/analytics/${encodeURIComponent(vid)}/bvm02?${params.toString()}`
+            );
+            const json = await res.json();
+            if (this._selectedVid === vid && res.ok && json && json.ok) {
+              this._overviewOverrides.bvm02[bvmDef] = json;
+            }
+          } catch (_) {}
+        })()
+      );
+    }
+
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
+      if (this._selectedVid === vid) {
+        this._updateView();
+      }
+    }
   }
 
   _useImperial() {
@@ -192,11 +305,13 @@ class Gen5wAnalyticsCard extends HTMLElement {
         throw new Error((json && json.error) || `HTTP ${res.status}`);
       }
       this._data = json;
+      this._overviewOverrides.analytics[this._range] = json;
     } catch (err) {
       this._error = String(err);
     } finally {
       this._loading = false;
       this._updateView();
+      this._loadOverviewOverrides();
     }
   }
 
@@ -805,8 +920,17 @@ class Gen5wAnalyticsCard extends HTMLElement {
           : `${Math.round(k.avg_wh_per_mi * 0.621371192)} Wh/km`
         : "—";
 
-    const dailyTotalKwh = (d.daily_charging || []).reduce((acc, r) => acc + (Number(r.total_kwh) || 0), 0);
-    const dailyTotalCost = (d.daily_charging || []).reduce((acc, r) => acc + (Number(r.est_cost_usd) || 0), 0);
+    const effDef = this._getChartDefault("eff_trend");
+    const effData = this._dataForOverviewChart("eff_trend") || d;
+    const scatDef = this._getChartDefault("temp_scatter");
+    const scatData = this._dataForOverviewChart("temp_scatter") || d;
+    const packDef = this._getChartDefault("pack_temp");
+    const packData = this._dataForOverviewChart("pack_temp") || d;
+    const chgDef = this._getChartDefault("daily_charging");
+    const chgData = this._dataForOverviewChart("daily_charging") || d;
+
+    const dailyTotalKwh = (chgData.daily_charging || []).reduce((acc, r) => acc + (Number(r.total_kwh) || 0), 0);
+    const dailyTotalCost = (chgData.daily_charging || []).reduce((acc, r) => acc + (Number(r.est_cost_usd) || 0), 0);
 
     root.innerHTML = `
       <div class="topbar">
@@ -881,7 +1005,7 @@ class Gen5wAnalyticsCard extends HTMLElement {
       <div class="two-col">
         <div class="card">
           <div class="card-head">
-            <div class="card-title">Efficiency Over Time (Per Stitched Trip)</div>
+            <div class="card-title">Efficiency Over Time (Per Stitched Trip)${effDef ? `<span class="badge" title="Pinned card default">${this._esc(effDef.toUpperCase())}</span>` : ""}</div>
             <div class="card-head-right">
               <div class="legend">
                 <span><span class="lg-dot" style="background:#38bdf8;"></span>Trip ${isImp ? "mi/kWh" : "km/kWh"}</span>
@@ -892,13 +1016,13 @@ class Gen5wAnalyticsCard extends HTMLElement {
           </div>
           <div class="chart-well expandable" data-expand-chart="eff_trend" title="Click to open interactive chart">
             <div class="chart-tip"></div>
-            ${this._renderEfficiencyTrendSvg(d.trips || [])}
+            ${this._renderEfficiencyTrendSvg(effData.trips || [])}
           </div>
         </div>
 
         <div class="card">
           <div class="card-head">
-            <div class="card-title">Efficiency vs. Outside Temperature</div>
+            <div class="card-title">Efficiency vs. Outside Temperature${scatDef ? `<span class="badge" title="Pinned card default">${this._esc(scatDef.toUpperCase())}</span>` : ""}</div>
             <div class="card-head-right">
               <div class="legend">
                 <span><span class="lg-dot" style="background:#38bdf8;"></span>Highway (≥55 mph)</span>
@@ -910,7 +1034,7 @@ class Gen5wAnalyticsCard extends HTMLElement {
           </div>
           <div class="chart-well expandable" data-expand-chart="temp_scatter" title="Click to open interactive chart">
             <div class="chart-tip"></div>
-            ${this._renderTempScatterSvg(d.temp_scatter || [])}
+            ${this._renderTempScatterSvg(scatData.temp_scatter || [])}
           </div>
         </div>
       </div>
@@ -922,7 +1046,7 @@ class Gen5wAnalyticsCard extends HTMLElement {
 
         <div class="card">
           <div class="card-head">
-            <div class="card-title">HV Pack Min Temp vs. Outside Temp</div>
+            <div class="card-title">HV Pack Min Temp vs. Outside Temp${packDef ? `<span class="badge" title="Pinned card default">${this._esc(packDef.toUpperCase())}</span>` : ""}</div>
             <div class="card-head-right">
               <div class="legend">
                 <span><span class="lg-dot" style="background:#38bdf8;"></span>Pack Min (${isF ? "°F" : "°C"})</span>
@@ -933,7 +1057,7 @@ class Gen5wAnalyticsCard extends HTMLElement {
           </div>
           <div class="chart-well expandable" data-expand-chart="pack_temp" title="Click to open interactive chart">
             <div class="chart-tip"></div>
-            ${this._renderTempHealthSvg(d.health_series || [])}
+            ${this._renderTempHealthSvg(packData.health_series || [])}
           </div>
         </div>
       </div>
@@ -941,7 +1065,7 @@ class Gen5wAnalyticsCard extends HTMLElement {
       <div class="two-col">
         <div class="card">
           <div class="card-head">
-            <div class="card-title">Household EV Charging (Emporia Wall kWh)</div>
+            <div class="card-title">Household EV Charging (Emporia Wall kWh)${chgDef ? `<span class="badge" title="Pinned card default">${this._esc(chgDef.toUpperCase())}</span>` : ""}</div>
             <div class="card-head-right">
               <div class="legend">
                 <span><span class="lg-dot" style="background:#38bdf8;"></span>Black EV</span>
@@ -953,7 +1077,7 @@ class Gen5wAnalyticsCard extends HTMLElement {
           </div>
           <div class="chart-well expandable" data-expand-chart="daily_charging" title="Click to open interactive chart">
             <div class="chart-tip"></div>
-            ${this._renderDailyChargingSvg(d.daily_charging || [])}
+            ${this._renderDailyChargingSvg(chgData.daily_charging || [])}
           </div>
         </div>
 
@@ -991,6 +1115,7 @@ class Gen5wAnalyticsCard extends HTMLElement {
         this._writeSaved("gen5w_analytics_vid", this._selectedVid);
         this._modal.analyticsCache = {};
         this._modal.bvmSlice = null;
+        this._overviewOverrides = { bvm02: {}, analytics: {} };
         this._loadAnalytics();
       };
     });
@@ -1011,13 +1136,20 @@ class Gen5wAnalyticsCard extends HTMLElement {
     const unitBtn = root.querySelector("#btn-units");
     if (unitBtn) unitBtn.onclick = () => this._cycleUnits();
     const refBtn = root.querySelector("#btn-refresh");
-    if (refBtn) refBtn.onclick = () => this._loadAll();
+    if (refBtn) {
+      refBtn.onclick = () => {
+        this._overviewOverrides = { bvm02: {}, analytics: {} };
+        this._loadAll();
+      };
+    }
     const garBtn = root.querySelector("#btn-garage");
     if (garBtn) garBtn.onclick = () => this._openInGarage("");
     const chkShort = root.querySelector("#chk-short");
     if (chkShort) {
       chkShort.onchange = (e) => {
         this._includeShort = !!e.target.checked;
+        this._overviewOverrides.analytics = {};
+        this._modal.analyticsCache = {};
         this._loadAnalytics();
       };
     }
@@ -1376,11 +1508,16 @@ class Gen5wAnalyticsCard extends HTMLElement {
       : "";
 
     if (activeMode === "bvm02") {
-      const threshTopup = bvm.is_24v ? "27.6V" : "13.8V";
-      const threshLow = bvm.is_24v ? "24.2V" : "12.1V";
+      const bvmDef = this._getChartDefault("battery_12v", "bvm02");
+      const bvmSrc =
+        bvmDef && this._overviewOverrides.bvm02[bvmDef]
+          ? { ...bvm, ...this._overviewOverrides.bvm02[bvmDef] }
+          : bvm;
+      const threshTopup = bvmSrc.is_24v ? "27.6V" : "13.8V";
+      const threshLow = bvmSrc.is_24v ? "24.2V" : "12.1V";
       return `
         <div class="card-head">
-          <div class="card-title">24/7 12V Terminal Voltage (BVM02)</div>
+          <div class="card-title">24/7 12V Terminal Voltage (BVM02)${bvmDef ? `<span class="badge" title="Pinned card default">${this._esc(bvmDef.toUpperCase())}</span>` : ""}</div>
           <div class="card-head-right">
             ${toggleHtml}
             <div class="legend">
@@ -1393,13 +1530,15 @@ class Gen5wAnalyticsCard extends HTMLElement {
         </div>
         <div class="chart-well expandable" data-expand-chart="battery_12v" title="Click to open interactive chart">
           <div class="chart-tip"></div>
-          ${this._renderBvm02VoltageSvg(bvm)}
+          ${this._renderBvm02VoltageSvg(bvmSrc)}
         </div>`;
     }
 
+    const ibsDef = this._getChartDefault("battery_12v", "ibs");
+    const ibsData = this._dataForOverviewChart("battery_12v") || d;
     return `
       <div class="card-head">
-        <div class="card-title">12V Auxiliary Min SoC Trend</div>
+        <div class="card-title">12V Auxiliary Min SoC Trend${ibsDef ? `<span class="badge" title="Pinned card default">${this._esc(ibsDef.toUpperCase())}</span>` : ""}</div>
         <div class="card-head-right">
           ${toggleHtml}
           <div class="legend">
@@ -1411,7 +1550,7 @@ class Gen5wAnalyticsCard extends HTMLElement {
       </div>
       <div class="chart-well expandable" data-expand-chart="battery_12v" title="Click to open interactive chart">
         <div class="chart-tip"></div>
-        ${this._render12vTrendSvg(d.health_series || [])}
+        ${this._render12vTrendSvg(ibsData.health_series || [])}
       </div>`;
   }
 
@@ -1462,8 +1601,9 @@ class Gen5wAnalyticsCard extends HTMLElement {
       })
       .join("");
 
-    const firstLbl = new Date(tMin).toLocaleDateString(undefined, { month: "numeric", day: "numeric" });
-    const lastLbl = new Date(tMax).toLocaleDateString(undefined, { month: "numeric", day: "numeric" });
+    const spanMs = tMax - tMin;
+    const firstLbl = this._fmtAxisTime(tMin, spanMs);
+    const lastLbl = this._fmtAxisTime(tMax, spanMs);
 
     return `
       <svg class="chart" viewBox="0 0 520 200">
@@ -1755,10 +1895,11 @@ class Gen5wAnalyticsCard extends HTMLElement {
       hasBvm && (this._b12ChartMode === "bvm02" || this._b12ChartMode === "auto") ? "bvm02" : "ibs";
 
     const m = this._modal;
+    const savedDef = this._getChartDefault(kind, activeB12Mode);
     m.open = true;
     m.kind = kind;
     m.b12Mode = activeB12Mode;
-    m.range = this._range || "30d";
+    m.range = savedDef || this._range || "30d";
     m.yMode = "auto";
     m.yMin = "";
     m.yMax = "";
@@ -1766,7 +1907,7 @@ class Gen5wAnalyticsCard extends HTMLElement {
     m.zoomEnd = null;
     m.scatterFilter = "all";
     m.error = "";
-    m.analyticsCache = { [this._range]: this._data };
+    m.analyticsCache = { ...this._overviewOverrides.analytics, [this._range]: this._data };
     m.bvmSlice = null;
 
     this._renderModal();
@@ -1844,6 +1985,10 @@ class Gen5wAnalyticsCard extends HTMLElement {
           throw new Error((json && json.error) || `HTTP ${res.status}`);
         }
         m.bvmSlice = json;
+        if (m.zoomStart == null && m.zoomEnd == null && this._getChartDefault("battery_12v", "bvm02") === m.range) {
+          this._overviewOverrides.bvm02[m.range] = json;
+          this._updateView();
+        }
       } catch (err) {
         if (seq !== m.reqSeq) return;
         m.error = String(err);
@@ -2069,6 +2214,10 @@ class Gen5wAnalyticsCard extends HTMLElement {
         <div class="cm-grp">
           <span class="cm-lbl">Timeframe</span>
           <div class="seg-track">${rangePills}</div>
+          <label class="chk" style="margin-left:4px;opacity:${isZoomed ? "0.55" : "1"};" title="Save ${this._esc(m.range.toUpperCase())} as the default timeframe displayed on this card on the EV Analytics overview">
+            <input type="checkbox" id="cm-chk-default" ${!isZoomed && this._getChartDefault(m.kind, m.b12Mode) === m.range ? "checked" : ""} ${isZoomed ? "disabled" : ""} />
+            Default on overview (${this._esc(m.range.toUpperCase())})
+          </label>
         </div>
         <div class="cm-grp">
           <span class="cm-lbl">Y-Scale</span>
@@ -2135,10 +2284,37 @@ class Gen5wAnalyticsCard extends HTMLElement {
         m.yMax = "";
         m.zoomStart = null;
         m.zoomEnd = null;
-        if (m.b12Mode === "ibs" && m.range === "6h") m.range = "7d";
+        const subDef = this._getChartDefault(m.kind, m.b12Mode);
+        if (subDef) {
+          m.range = subDef;
+        } else if (m.b12Mode === "ibs" && m.range === "6h") {
+          m.range = "7d";
+        }
         this._loadModalData();
       };
     });
+
+    const chkDefault = dlg.querySelector("#cm-chk-default");
+    if (chkDefault) {
+      chkDefault.onchange = (e) => {
+        const checked = !!e.target.checked;
+        if (checked) {
+          this._setChartDefault(m.kind, m.b12Mode, m.range);
+          if (m.kind === "battery_12v" && m.b12Mode === "bvm02" && m.bvmSlice) {
+            this._overviewOverrides.bvm02[m.range] = m.bvmSlice;
+          } else if (m.analyticsCache[m.range]) {
+            this._overviewOverrides.analytics[m.range] = m.analyticsCache[m.range];
+          }
+        } else {
+          this._setChartDefault(m.kind, m.b12Mode, "");
+        }
+        this._updateView();
+        this._renderModal();
+        if (checked) {
+          this._loadOverviewOverrides();
+        }
+      };
+    }
 
     dlg.querySelectorAll("[data-mscat]").forEach((btn) => {
       btn.onclick = () => {

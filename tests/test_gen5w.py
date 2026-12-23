@@ -2665,6 +2665,7 @@ class TestAdbModManagerTier1And2(unittest.TestCase):
         self.assertIn("id=\"chart-modal\"", js)
         self.assertIn("/bvm02?", js)
         self.assertIn("data-expand-chart=\"battery_12v\"", js)
+        self.assertIn("id=\"cm-chk-default\"", js)
 
 
 if __name__ == "__main__":
