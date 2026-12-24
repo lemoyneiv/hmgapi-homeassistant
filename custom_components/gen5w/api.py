@@ -40,6 +40,7 @@ from .adb_manager import (
 )
 from .analytics import async_build_analytics_payload
 from .battery_12v import slice_bvm02_window
+from .deep_analytics import async_build_deep_analytics_payload, load_stitched_trip_telemetry_sync
 from .const import DOMAIN, MAX_MOD_UPLOAD_BYTES, MOD_ID
 from .coordinator import Gen5wVehicleCoordinator
 from .github_upload import (
@@ -1057,6 +1058,55 @@ class Gen5wAdminBvm02SeriesView(HomeAssistantView):
         return web.json_response(payload)
 
 
+class Gen5wAdminDeepAnalyticsView(HomeAssistantView):
+    """HA-authenticated endpoint returning rich ECharts datasets for the EV Lab tab."""
+
+    url = "/api/gen5w/admin/deep_analytics/{vehicle_id}"
+    name = "api:gen5w:admin_deep_analytics"
+    requires_auth = True
+
+    async def get(self, request: web.Request, vehicle_id: str) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        coord = _get_coordinator_by_vid(hass, vehicle_id)
+        if coord is None:
+            return web.json_response({"ok": False, "error": "unknown_vehicle"}, status=404)
+        range_key = str(request.query.get("range") or "30d").strip().lower()
+        bvm_range = str(request.query.get("bvm_range") or "7d").strip().lower()
+        include_short = str(request.query.get("include_short") or "0").strip().lower() in ("1", "true", "yes")
+        payload = await async_build_deep_analytics_payload(
+            hass,
+            coord,
+            range_key=range_key,
+            bvm_range_key=bvm_range,
+            include_short=include_short,
+        )
+        return web.json_response(payload)
+
+
+class Gen5wAdminTripTelemetryView(HomeAssistantView):
+    """HA-authenticated endpoint returning stitched 1 Hz trip waveforms for the ECharts oscilloscope."""
+
+    url = "/api/gen5w/admin/trip_telemetry/{vehicle_id}/{session_id}"
+    name = "api:gen5w:admin_trip_telemetry"
+    requires_auth = True
+
+    async def get(self, request: web.Request, vehicle_id: str, session_id: str) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        coord = _get_coordinator_by_vid(hass, vehicle_id)
+        if coord is None:
+            return web.json_response({"ok": False, "error": "unknown_vehicle"}, status=404)
+        try:
+            max_points = int(request.query.get("max_points") or 1200)
+        except (TypeError, ValueError):
+            max_points = 1200
+        res = await hass.async_add_executor_job(
+            lambda: load_stitched_trip_telemetry_sync(coord.store, session_id, max_points=max_points)
+        )
+        if res is None:
+            return web.json_response({"ok": False, "error": "trip_telemetry_not_found"}, status=404)
+        return web.json_response(res)
+
+
 class Gen5wAdminGithubUploadView(HomeAssistantView):
     """HA-authenticated endpoint packaging telemetry & optional ADB logs and uploading to GitHub."""
 
@@ -1196,6 +1246,8 @@ def async_register_http_views(hass: HomeAssistant) -> None:
         Gen5wAdminAdbScreenshotView(),
         Gen5wAdminAnalyticsView(),
         Gen5wAdminBvm02SeriesView(),
+        Gen5wAdminDeepAnalyticsView(),
+        Gen5wAdminTripTelemetryView(),
         Gen5wAdminGithubUploadView(),
     ):
         hass.http.register_view(view)

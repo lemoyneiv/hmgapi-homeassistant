@@ -17,8 +17,10 @@ from .adb_manager import (
     fetch_latest_github_release_sync,
 )
 from .const import (
+    BATTERY_12V_TYPES,
     CONF_ADB_PORT,
     CONF_AUTO_INSTALL_STAGED,
+    CONF_BATTERY_12V_TYPE,
     CONF_CAR_IP,
     CONF_DISABLE_OPENLINK_ON_BOOTSTRAP,
     CONF_ELECTRICITY_DELIVERY_CENTS,
@@ -39,6 +41,7 @@ from .const import (
     CONF_VEHICLE_ID,
     CONF_VEHICLE_NAME,
     DEFAULT_ADB_PORT,
+    DEFAULT_BATTERY_12V_TYPE,
     DEFAULT_ELECTRICITY_DELIVERY_CENTS,
     DEFAULT_EVSE_ENERGY_ENTITY,
     DEFAULT_GITHUB_LOGS_BRANCH,
@@ -229,6 +232,8 @@ class Gen5wOptionsFlow(config_entries.OptionsFlow):
             merged[CONF_SECONDARY_EVSE_ENERGY_ENTITY] = str(
                 merged.get(CONF_SECONDARY_EVSE_ENERGY_ENTITY) or ""
             ).strip()
+            b12_type = str(merged.get(CONF_BATTERY_12V_TYPE) or DEFAULT_BATTERY_12V_TYPE).strip().lower()
+            merged[CONF_BATTERY_12V_TYPE] = b12_type if b12_type in BATTERY_12V_TYPES else DEFAULT_BATTERY_12V_TYPE
             return self.async_create_entry(title="", data=merged)
 
         schema = vol.Schema(
@@ -274,6 +279,16 @@ class Gen5wOptionsFlow(config_entries.OptionsFlow):
                         cur.get(CONF_SECONDARY_EVSE_ENERGY_ENTITY, DEFAULT_SECONDARY_EVSE_ENERGY_ENTITY)
                     ),
                 ): str,
+                vol.Optional(
+                    CONF_BATTERY_12V_TYPE,
+                    default=str(cur.get(CONF_BATTERY_12V_TYPE, DEFAULT_BATTERY_12V_TYPE)),
+                ): vol.In(
+                    {
+                        "flooded": "Flooded Lead-Acid (OEM Stock)",
+                        "agm": "AGM (Absorbent Glass Mat)",
+                        "lifepo4": "LiFePO4 (Lithium Iron Phosphate)",
+                    }
+                ),
             }
         )
         return self.async_show_form(step_id="init", data_schema=schema)

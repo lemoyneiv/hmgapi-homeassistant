@@ -688,6 +688,7 @@ async def async_build_analytics_payload(
             bvm02_meta=bvm02_meta,
             now_ts=now_ts,
             range_days=days,
+            battery_type=getattr(coord, "battery_12v_type", "flooded"),
         )
         bvm_info = battery_12v.get("bvm02") or {}
 

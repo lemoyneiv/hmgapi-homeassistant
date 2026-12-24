@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 DOMAIN = "gen5w"
-VERSION = "0.1.28"
+VERSION = "0.1.29"
 GITHUB_REPO = "lemoyneiv/hmgapi-homeassistant"
 MOD_ID = "hmgapi-homeassistant"
 LEGACY_OPENLINK_MOD_ID = "hmgapi-openlink"
@@ -29,6 +29,7 @@ CONF_ELECTRICITY_DELIVERY_CENTS = "electricity_delivery_cents"
 CONF_PRICE_ENTITY = "price_entity"
 CONF_EVSE_ENERGY_ENTITY = "evse_energy_entity"
 CONF_SECONDARY_EVSE_ENERGY_ENTITY = "secondary_evse_energy_entity"
+CONF_BATTERY_12V_TYPE = "battery_12v_type"
 
 DEFAULT_ADB_PORT = 5555
 DEFAULT_VEHICLE_NAME = "Ioniq 5"
@@ -38,6 +39,8 @@ DEFAULT_ELECTRICITY_DELIVERY_CENTS = 7.5
 DEFAULT_PRICE_ENTITY = "sensor.comed_current_hour_average_price"
 DEFAULT_EVSE_ENERGY_ENTITY = "sensor.front_room_black_energy_today"
 DEFAULT_SECONDARY_EVSE_ENERGY_ENTITY = "sensor.front_room_white_energy_today"
+DEFAULT_BATTERY_12V_TYPE = "flooded"
+BATTERY_12V_TYPES: tuple[str, ...] = ("flooded", "agm", "lifepo4")
 COMMAND_QUEUE_TTL_SEC = 12 * 3600
 MAX_QUEUED_COMMANDS = 25
 MAX_MOD_UPLOAD_BYTES = 128 * 1024 * 1024

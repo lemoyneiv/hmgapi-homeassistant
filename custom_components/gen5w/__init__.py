@@ -55,6 +55,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
     coord: Gen5wVehicleCoordinator | None = hass.data.get(DOMAIN, {}).get("coordinators", {}).get(entry.entry_id)
     if coord is not None:
+        coord.invalidate_battery_12v_cache()
         await coord.push_quick_actions_update()
         coord.notify_listeners()
 
@@ -98,10 +99,16 @@ async def _async_register_panel_once(hass: HomeAssistant) -> None:
         analytics_ver = (
             f"{VERSION}-{int(analytics_file.stat().st_mtime)}" if analytics_file.is_file() else VERSION
         )
+        echarts_card_file = Path(panel_dir) / "gen5w-echarts-card.js"
+        echarts_card_ver = (
+            f"{VERSION}-{int(echarts_card_file.stat().st_mtime)}" if echarts_card_file.is_file() else VERSION
+        )
         try:
             from homeassistant.components.frontend import add_extra_js_url
 
             add_extra_js_url(hass, f"/gen5w_static/gen5w-analytics-card.js?v={analytics_ver}")
+            if echarts_card_file.is_file():
+                add_extra_js_url(hass, f"/gen5w_static/gen5w-echarts-card.js?v={echarts_card_ver}")
         except Exception:
             pass
 

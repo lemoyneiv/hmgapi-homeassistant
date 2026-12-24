@@ -54,8 +54,8 @@ BVM02_DRIFT_WARN_PTS = 15.0
 MIN_VALID_EPOCH_MS = 1_577_836_800_000  # 2020-01-01T00:00:00Z
 B12_FEATURE_VERSION = 1
 
-# Piecewise 12V lead-acid/AGM resting OCV -> SoC% curve (matches Bvm02Protocol)
-_OCV_CURVE_12V: tuple[tuple[float, float], ...] = (
+# Piecewise 12V resting OCV -> SoC% curves by battery chemistry
+_OCV_CURVE_FLOODED: tuple[tuple[float, float], ...] = (
     (10.50, 0.0),
     (11.30, 10.0),
     (11.60, 20.0),
@@ -68,16 +68,64 @@ _OCV_CURVE_12V: tuple[tuple[float, float], ...] = (
     (12.60, 95.0),
     (12.70, 100.0),
 )
+_OCV_CURVE_AGM: tuple[tuple[float, float], ...] = (
+    (10.80, 0.0),
+    (11.50, 10.0),
+    (11.80, 20.0),
+    (12.05, 40.0),
+    (12.20, 50.0),
+    (12.32, 60.0),
+    (12.44, 70.0),
+    (12.56, 80.0),
+    (12.70, 90.0),
+    (12.78, 95.0),
+    (12.86, 100.0),
+)
+_OCV_CURVE_LIFEPO4: tuple[tuple[float, float], ...] = (
+    (10.00, 0.0),
+    (12.00, 10.0),
+    (12.80, 20.0),
+    (13.00, 30.0),
+    (13.10, 40.0),
+    (13.15, 50.0),
+    (13.20, 70.0),
+    (13.30, 90.0),
+    (13.40, 99.0),
+    (13.60, 100.0),
+)
+_OCV_CURVE_12V = _OCV_CURVE_FLOODED
+_OCV_CURVES_12V: dict[str, tuple[tuple[float, float], ...]] = {
+    "flooded": _OCV_CURVE_FLOODED,
+    "agm": _OCV_CURVE_AGM,
+    "lifepo4": _OCV_CURVE_LIFEPO4,
+}
+# (min_watch_v, min_check_v, med_watch_v, med_check_v, rest_max_v)
+_REST_THRESHOLDS_12V: dict[str, tuple[float, float, float, float, float]] = {
+    "flooded": (BVM02_REST_WATCH_V, BVM02_REST_CHECK_V, BVM02_REST_MED_WATCH_V, BVM02_REST_MED_CHECK_V, BVM02_REST_MAX_VOLTS),
+    "agm": (12.20, 11.90, 12.30, 12.05, 13.25),
+    "lifepo4": (12.90, 12.60, 13.00, 12.75, 13.65),
+}
 
 
-def estimate_soc_from_ocv(volts: float, *, is_24v: bool = False) -> float:
-    """Estimate lead-acid/AGM SoC% from resting open-circuit terminal voltage."""
+def normalize_battery_12v_type(battery_type: str | None) -> str:
+    raw = str(battery_type or "flooded").strip().lower()
+    return raw if raw in _OCV_CURVES_12V else "flooded"
+
+
+def estimate_soc_from_ocv(
+    volts: float,
+    *,
+    is_24v: bool = False,
+    battery_type: str = "flooded",
+) -> float:
+    """Estimate 12V SoC% from resting open-circuit terminal voltage for the configured chemistry."""
+    curve = _OCV_CURVES_12V.get(normalize_battery_12v_type(battery_type), _OCV_CURVE_FLOODED)
     v = float(volts) / 2.0 if is_24v else float(volts)
-    if v <= _OCV_CURVE_12V[0][0]:
+    if v <= curve[0][0]:
         return 0.0
-    if v >= _OCV_CURVE_12V[-1][0]:
+    if v >= curve[-1][0]:
         return 100.0
-    for (v0, p0), (v1, p1) in zip(_OCV_CURVE_12V, _OCV_CURVE_12V[1:]):
+    for (v0, p0), (v1, p1) in zip(curve, curve[1:]):
         if v0 <= v <= v1:
             frac = (v - v0) / (v1 - v0)
             return round(p0 + frac * (p1 - p0), 1)
@@ -454,8 +502,11 @@ def _analyze_bvm02_layer(
     now_ms: int,
     range_days: int | None,
     ibs_ref_soc: float | None,
+    battery_type: str = "flooded",
 ) -> dict[str, Any]:
     """Analyze 24/7 BVM02 2-minute voltage history for top-up pulses, resting OCV, and drive charging."""
+    chem = normalize_battery_12v_type(battery_type)
+    rest_watch_v, rest_check_v, rest_med_watch_v, rest_med_check_v, rest_max_v = _REST_THRESHOLDS_12V[chem]
     meta = bvm02_meta if isinstance(bvm02_meta, dict) else {}
     is_24v = bool(meta.get("is_24v") or live_veh.get("bvm02_is_24v"))
     scale = 2.0 if is_24v else 1.0
@@ -517,6 +568,9 @@ def _analyze_bvm02_layer(
         return {
             "available": False,
             "is_24v": False,
+            "battery_type": chem,
+            "rest_watch_v": round(rest_watch_v * scale, 2),
+            "rest_check_v": round(rest_check_v * scale, 2),
             "sample_count": 0,
             "live_voltage_v": None,
             "live_temp_c": None,
@@ -573,7 +627,7 @@ def _analyze_bvm02_layer(
 
     resting_all: list[dict[str, Any]] = []
     for s in norm:
-        if not s["parked"] or s["v"] >= (BVM02_REST_MAX_VOLTS * scale):
+        if not s["parked"] or s["v"] >= (rest_max_v * scale):
             continue
         if _in_any_window(s["t"], cooldown_windows):
             continue
@@ -590,7 +644,9 @@ def _analyze_bvm02_layer(
     resting_ocv_baseline_v = round(statistics.median(resting_base), 2) if len(resting_base) >= 3 else None
 
     ocv_for_soc = resting_ocv_7d_v if resting_ocv_7d_v is not None else resting_ocv_latest_v
-    ocv_est_soc_pct = estimate_soc_from_ocv(ocv_for_soc, is_24v=is_24v) if ocv_for_soc is not None else None
+    ocv_est_soc_pct = (
+        estimate_soc_from_ocv(ocv_for_soc, is_24v=is_24v, battery_type=chem) if ocv_for_soc is not None else None
+    )
     ibs_vs_ocv_drift_pts = (
         round(ibs_ref_soc - ocv_est_soc_pct, 1)
         if (ibs_ref_soc is not None and ocv_est_soc_pct is not None)
@@ -626,7 +682,7 @@ def _analyze_bvm02_layer(
             )
         )
 
-    if resting_ocv_min_7d_v is not None and resting_ocv_min_7d_v < (BVM02_REST_CHECK_V * scale):
+    if resting_ocv_min_7d_v is not None and resting_ocv_min_7d_v < (rest_check_v * scale):
         findings.append(
             (
                 2,
@@ -634,10 +690,10 @@ def _analyze_bvm02_layer(
                 + (f" (7d median {resting_ocv_7d_v:.2f}V)" if resting_ocv_7d_v is not None else ""),
             )
         )
-    elif resting_ocv_7d_v is not None and resting_ocv_7d_v < (BVM02_REST_MED_CHECK_V * scale):
+    elif resting_ocv_7d_v is not None and resting_ocv_7d_v < (rest_med_check_v * scale):
         findings.append((2, f"7-day median resting voltage is critically low ({resting_ocv_7d_v:.2f}V)"))
-    elif (resting_ocv_min_7d_v is not None and resting_ocv_min_7d_v < (BVM02_REST_WATCH_V * scale)) or (
-        resting_ocv_7d_v is not None and resting_ocv_7d_v < (BVM02_REST_MED_WATCH_V * scale)
+    elif (resting_ocv_min_7d_v is not None and resting_ocv_min_7d_v < (rest_watch_v * scale)) or (
+        resting_ocv_7d_v is not None and resting_ocv_7d_v < (rest_med_watch_v * scale)
     ):
         findings.append(
             (
@@ -691,6 +747,9 @@ def _analyze_bvm02_layer(
     return {
         "available": True,
         "is_24v": is_24v,
+        "battery_type": chem,
+        "rest_watch_v": round(rest_watch_v * scale, 2),
+        "rest_check_v": round(rest_check_v * scale, 2),
         "sample_count": len(norm),
         "observed_days_7d": round(obs_days_7d, 2),
         "live_voltage_v": round(live_v, 2) if live_v is not None else None,
@@ -980,8 +1039,10 @@ def analyze_12v_health(
     bvm02_meta: dict[str, Any] | None = None,
     now_ts: float | None = None,
     range_days: int | None = None,
+    battery_type: str = "flooded",
 ) -> dict[str, Any]:
     """Compute unified 12V battery health verdict and diagnostics from IBS archives + optional BVM02."""
+    chem = normalize_battery_12v_type(battery_type)
     eff_now = time.time() if now_ts is None else float(now_ts)
     now_ms = int(eff_now * 1000)
     veh = (live_state or {}).get("vehicle") if isinstance(live_state, dict) else {}
@@ -1000,9 +1061,11 @@ def analyze_12v_health(
     if drives:
         recent_anchor = drives[-1]["start_s"] - 7 * 86400.0
         rec_starts = [d["v_start"] for d in drives if d["start_s"] >= recent_anchor]
-        if rec_starts:
+        if len(rec_starts) >= 3:
             recent_start_soc_ref = statistics.median(rec_starts)
-    ibs_ref_soc = live_soc_12v if live_soc_12v is not None else recent_start_soc_ref
+    # Compare 7d median parked-start IBS against 7d median resting OCV (apples-to-apples),
+    # falling back to live IBS when fewer than 3 drives exist in the last 7d.
+    ibs_ref_soc = recent_start_soc_ref if recent_start_soc_ref is not None else live_soc_12v
 
     bvm = _analyze_bvm02_layer(
         bvm02_samples or [],
@@ -1013,6 +1076,7 @@ def analyze_12v_health(
         now_ms=now_ms,
         range_days=range_days,
         ibs_ref_soc=ibs_ref_soc,
+        battery_type=chem,
     )
 
     reasons: list[str] = []
@@ -1230,6 +1294,7 @@ def analyze_12v_health(
         "alert": level >= 1,
         "ibs_fault": ibs_fault,
         "provisional": provisional,
+        "battery_type": chem,
         "reasons": all_reasons,
         "ibs": ibs_metrics,
         "bvm02_available": bvm_out["available"],

@@ -17,6 +17,7 @@ from .const import (
     COMMAND_QUEUE_TTL_SEC,
     CONF_ADB_PORT,
     CONF_AUTO_INSTALL_STAGED,
+    CONF_BATTERY_12V_TYPE,
     CONF_CAR_IP,
     CONF_ELECTRICITY_DELIVERY_CENTS,
     CONF_ENABLE_DEV_ADB,
@@ -36,6 +37,7 @@ from .const import (
     CONF_VEHICLE_ID,
     CONF_VEHICLE_NAME,
     DEFAULT_ADB_PORT,
+    DEFAULT_BATTERY_12V_TYPE,
     DEFAULT_ELECTRICITY_DELIVERY_CENTS,
     DEFAULT_EVSE_ENERGY_ENTITY,
     DEFAULT_GITHUB_LOGS_BRANCH,
@@ -278,6 +280,11 @@ class Gen5wVehicleCoordinator:
             self.entry.options.get(CONF_SECONDARY_EVSE_ENERGY_ENTITY, DEFAULT_SECONDARY_EVSE_ENERGY_ENTITY) or ""
         ).strip()
 
+    @property
+    def battery_12v_type(self) -> str:
+        raw = str(self.entry.options.get(CONF_BATTERY_12V_TYPE, DEFAULT_BATTERY_12V_TYPE) or "").strip().lower()
+        return raw if raw in ("flooded", "agm", "lifepo4") else DEFAULT_BATTERY_12V_TYPE
+
     def rollup_metrics(self) -> dict[str, Any]:
         """Compute lightweight 30d/7d EV analytics rollups for HA rollup sensors."""
         cur_supply: float | None = None
@@ -310,6 +317,7 @@ class Gen5wVehicleCoordinator:
             bvm02_samples=self.store.get_bvm02_samples(),
             bvm02_meta=self.store.get_bvm02_meta(),
             now_ts=now,
+            battery_type=self.battery_12v_type,
         )
         if now_ts is None:
             self._battery_12v_cache = summary

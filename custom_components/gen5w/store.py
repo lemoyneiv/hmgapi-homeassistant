@@ -17,6 +17,115 @@ DEFAULT_MAX_SESSIONS = 400
 DEFAULT_MAX_TOTAL_BYTES = 256 * 1024 * 1024  # 256 MB per vehicle cap
 MAX_BVM02_SAMPLES = 65_000  # ~90 days @ 2-minute resolution
 BVM02_RETENTION_MS = 90 * 86_400_000
+SPD_EFF_FEATURE_VERSION = 2
+STEADY_CRUISE_MAX_ACCEL_KMH_S = 2.4  # ~1.5 mph/s: filters out hard on-ramp accel & exit-ramp regen
+
+_SPD_TEMP_EDGES_C: tuple[tuple[float | None, float | None], ...] = (
+    (None, -6.67),
+    (-6.67, 0.0),
+    (0.0, 7.22),
+    (7.22, 15.56),
+    (15.56, 23.89),
+    (23.89, None),
+)
+_SPD_MPH_EDGES: tuple[tuple[float | None, float | None], ...] = (
+    (None, 25.0),
+    (25.0, 40.0),
+    (40.0, 55.0),
+    (55.0, 65.0),
+    (65.0, None),
+)
+
+
+def _edge_bucket(val: float, edges: tuple[tuple[float | None, float | None], ...]) -> int:
+    for i, (lo, hi) in enumerate(edges):
+        if (lo is None or val >= lo) and (hi is None or val < hi):
+            return i
+    return len(edges) - 1
+
+
+def extract_speed_band_efficiency(
+    series: list[dict[str, Any]],
+    avg_outside_temp_c: float | None,
+    energy_used_kwh: float,
+) -> dict[str, Any]:
+    """Slice 1 Hz driving telemetry into (temp_idx, speed_idx) distance & net-energy buckets."""
+    if not series:
+        return {"v": SPD_EFF_FEATURE_VERSION, "b": []}
+
+    by_sec: dict[int, dict[str, Any]] = {}
+    for pt in series:
+        ts = int(pt.get("t") or 0)
+        if ts < MIN_VALID_EPOCH_MS:
+            continue
+        sk = ts // 1000
+        row = by_sec.setdefault(sk, {"t": sk * 1000})
+        for k in ("spd", "kw", "out_c", "ac_w", "htr_w", "aux_w"):
+            if k in pt and pt[k] is not None:
+                row[k] = pt[k]
+
+    ordered = [by_sec[k] for k in sorted(by_sec.keys())]
+    if len(ordered) < 5:
+        return {"v": SPD_EFF_FEATURE_VERSION, "b": []}
+
+    last_out = avg_outside_temp_c
+    last_hvac_kw = 0.0
+    last_aux_kw = 0.0
+    buckets: dict[tuple[int, int], list[float]] = {}
+    raw_total_kwh = 0.0
+
+    for i in range(1, len(ordered)):
+        prev = ordered[i - 1]
+        cur = ordered[i]
+        if cur.get("out_c") is not None and -39.5 < float(cur["out_c"]) <= 70.0:
+            last_out = float(cur["out_c"])
+        if cur.get("ac_w") is not None or cur.get("htr_w") is not None:
+            last_hvac_kw = (float(cur.get("ac_w") or 0.0) + float(cur.get("htr_w") or 0.0)) / 1000.0
+        if cur.get("aux_w") is not None:
+            last_aux_kw = float(cur.get("aux_w") or 0.0) / 1000.0
+
+        dt = (cur["t"] - prev["t"]) / 1000.0
+        if dt <= 0.0 or dt > 5.0:
+            continue
+
+        drv_kw = cur.get("kw")
+        if drv_kw is None:
+            continue
+        tot_kw = float(drv_kw) + last_hvac_kw + last_aux_kw
+        e_kwh = tot_kw * (dt / 3600.0)
+        raw_total_kwh += e_kwh
+
+        spd_kmh = cur.get("spd")
+        prev_spd_kmh = prev.get("spd")
+        if spd_kmh is None or prev_spd_kmh is None or float(spd_kmh) < 5.0 or last_out is None:
+            continue
+        # Steady-cruise filter: skip hard acceleration bursts & regen braking so ramp kinetic energy
+        # doesn't distort high-speed (too low) or mid-speed (too high) cells.
+        accel_kmh_s = abs(float(spd_kmh) - float(prev_spd_kmh)) / dt
+        if accel_kmh_s > STEADY_CRUISE_MAX_ACCEL_KMH_S:
+            continue
+        spd_mph = ((float(spd_kmh) + float(prev_spd_kmh)) / 2.0) * KM_TO_MI
+        dist_mi = spd_mph * (dt / 3600.0)
+        ti = _edge_bucket(last_out, _SPD_TEMP_EDGES_C)
+        si = _edge_bucket(spd_mph, _SPD_MPH_EDGES)
+        acc = buckets.setdefault((ti, si), [0.0, 0.0, 0.0])
+        acc[0] += dist_mi
+        acc[1] += e_kwh
+        acc[2] += dt
+
+    if not buckets:
+        return {"v": SPD_EFF_FEATURE_VERSION, "b": []}
+
+    cal = 1.0
+    if energy_used_kwh > 0.05 and raw_total_kwh > 0.05:
+        cal = max(0.65, min(1.50, energy_used_kwh / raw_total_kwh))
+
+    compact = [
+        [ti, si, round(v[0], 3), round(v[1] * cal, 4), int(round(v[2]))]
+        for (ti, si), v in sorted(buckets.items())
+        if v[0] >= 0.01
+    ]
+    return {"v": SPD_EFF_FEATURE_VERSION, "b": compact}
 
 
 def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -250,6 +359,7 @@ class Gen5wTelemetryStore:
             "mi_per_kwh": parsed["mi_per_kwh"],
             "min_12v_soc": parsed["min_12v_soc"],
             "b12": parsed["b12"],
+            "spd_eff": parsed["spd_eff"],
             "pack_temp_min_c": parsed["pack_temp_min_c"],
             "avg_outside_temp_c": parsed["avg_outside_temp_c"],
             "gps_points": len(parsed["gps_track"]),
@@ -291,8 +401,34 @@ class Gen5wTelemetryStore:
             try:
                 parsed = parse_telemetry_archive(path.read_bytes(), include_full_logs=False)
                 rec["b12"] = parsed["b12"]
+                rec["spd_eff"] = parsed["spd_eff"]
             except Exception:
                 rec["b12"] = {"b12_v": B12_FEATURE_VERSION, "samples_1m": []}
+            updated += 1
+        if updated > 0:
+            self._save_index()
+        return updated
+
+    def ensure_speed_efficiency_backfilled_sync(self) -> int:
+        """Lazily backfill 1 Hz per-speed-band efficiency summaries from existing drive archives once."""
+        updated = 0
+        for rec in self._index:
+            if rec.get("kind") != "drive":
+                continue
+            se = rec.get("spd_eff")
+            if isinstance(se, dict) and se.get("v") == SPD_EFF_FEATURE_VERSION:
+                continue
+            rel = str(rec.get("rel_path") or "")
+            path = (self.archives_dir / rel) if rel else None
+            if path is None or not path.is_file():
+                rec["spd_eff"] = {"v": SPD_EFF_FEATURE_VERSION, "b": []}
+                updated += 1
+                continue
+            try:
+                parsed = parse_telemetry_archive(path.read_bytes(), include_full_logs=False)
+                rec["spd_eff"] = parsed["spd_eff"]
+            except Exception:
+                rec["spd_eff"] = {"v": SPD_EFF_FEATURE_VERSION, "b": []}
             updated += 1
         if updated > 0:
             self._save_index()
@@ -773,6 +909,11 @@ def parse_telemetry_archive(tar_gz_bytes: bytes, include_full_logs: bool = False
         "mi_per_kwh": mi_per_kwh,
         "min_12v_soc": min(soc12s) if soc12s else None,
         "b12": extract_archive_12v_features(driving_rows, started_ms, ended_ms),
+        "spd_eff": extract_speed_band_efficiency(
+            series,
+            round(sum(outside_temps) / len(outside_temps), 1) if outside_temps else None,
+            energy_used_kwh,
+        ),
         "pack_temp_min_c": round(min(pack_temps), 1) if pack_temps else None,
         "avg_outside_temp_c": round(sum(outside_temps) / len(outside_temps), 1) if outside_temps else None,
         "gps_track": gps_track,

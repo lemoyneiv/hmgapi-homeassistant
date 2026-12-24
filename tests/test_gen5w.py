@@ -2702,6 +2702,62 @@ class TestAdbModManagerTier1And2(unittest.TestCase):
         sl_pad = battery_12v.slice_bvm02_window([drv_rec], blip_samples, max_points=1000)
         self.assertEqual(sl_pad["stats"]["topup_count"], 1)
 
+    def test_ev_lab_deep_analytics_and_stitched_trip_telemetry(self) -> None:
+        from custom_components.gen5w import deep_analytics
+
+        with tempfile.TemporaryDirectory() as tmp:
+            entry = _FakeEntry(
+                {
+                    CONF_VEHICLE_ID: "ioniq5-lab",
+                    CONF_VEHICLE_NAME: "Ioniq 5",
+                    CONF_HA_URL: "http://ha.local:8123",
+                    CONF_SCOPED_TOKEN: "tok-lab",
+                }
+            )
+            coord = coordinator.Gen5wVehicleCoordinator(None, entry, Path(tmp), defer_io=False)
+            ing_res = coord.store.ingest_archive("2026-12-20__drive.tar.gz", "drive", _make_sample_drive_tar_gz())
+            t_start = int(ing_res["record"]["started_ms"])
+            coord.store.ingest_bvm02_history(
+                [{"t": t_start + m * 60_000, "v": 14.35 if m < 15 else 12.64, "temp_c": 4} for m in range(60)],
+                meta={"volts": 12.64, "mac": "AA:BB:CC:DD:EE:FF"},
+            )
+
+            payload = asyncio.run(
+                deep_analytics.async_build_deep_analytics_payload(None, coord, range_key="all", bvm_range_key="all")
+            )
+            self.assertTrue(payload["ok"])
+            self.assertIn("bvm02_timeline", payload)
+            self.assertTrue(payload["bvm02_timeline"]["available"])
+            self.assertGreaterEqual(len(payload["bvm02_timeline"]["event_bands"]), 1)
+            self.assertIn("b12_longitudinal", payload)
+            self.assertIn("efficiency_matrix", payload)
+            self.assertEqual(len(payload["efficiency_matrix"]["temp_labels_f"]), 6)
+            self.assertIn("comed_charging_lab", payload)
+            self.assertEqual(len(payload["comed_charging_lab"]["hourly_profile"]), 24)
+            self.assertGreaterEqual(len(payload["scope_trips"]), 1)
+
+            trip_id = payload["scope_trips"][0]["id"]
+            telem = deep_analytics.load_stitched_trip_telemetry_sync(coord.store, trip_id)
+            self.assertIsNotNone(telem)
+            self.assertTrue(telem["ok"])
+            self.assertGreater(len(telem["points"]), 0)
+            self.assertIn("peak_drive_kw", telem["stats"])
+
+        # Verify vendored ECharts and EV Lab card exist and auto-register
+        echarts_min = REPO_ROOT / "custom_components" / "gen5w" / "panel" / "vendor" / "echarts.min.js"
+        lab_card = REPO_ROOT / "custom_components" / "gen5w" / "panel" / "gen5w-echarts-card.js"
+        self.assertTrue(echarts_min.is_file() and echarts_min.stat().st_size > 200_000)
+        self.assertTrue(lab_card.is_file())
+        self.assertIn("gen5w-echarts-card", lab_card.read_text(encoding="utf-8"))
+        self.assertIn("gen5w-echarts-card.js", (REPO_ROOT / "custom_components" / "gen5w" / "__init__.py").read_text(encoding="utf-8"))
+
+        # Verify AGM vs Flooded vs LiFePO4 12V OCV curves (12.66V -> ~98% flooded vs ~87% AGM)
+        self.assertGreaterEqual(battery_12v.estimate_soc_from_ocv(12.66, battery_type="flooded"), 97.0)
+        agm_soc = battery_12v.estimate_soc_from_ocv(12.66, battery_type="agm")
+        self.assertTrue(85.0 <= agm_soc <= 89.0, f"Expected AGM 12.66V ~87%, got {agm_soc}")
+        lfp_soc = battery_12v.estimate_soc_from_ocv(13.25, battery_type="lifepo4")
+        self.assertTrue(75.0 <= lfp_soc <= 85.0, f"Expected LiFePO4 13.25V ~80%, got {lfp_soc}")
+
 
 if __name__ == "__main__":
     unittest.main()

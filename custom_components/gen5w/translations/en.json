@@ -45,7 +45,8 @@
           "electricity_delivery_cents": "Electricity Delivery & Taxes Adder (¢/kWh added to supply rate)",
           "price_entity": "Hourly Electricity Supply Price Sensor (¢/kWh)",
           "evse_energy_entity": "Primary EVSE Daily Energy Sensor (kWh, for wall-to-pack efficiency)",
-          "secondary_evse_energy_entity": "Secondary EVSE Daily Energy Sensor (optional, for household charging chart)"
+          "secondary_evse_energy_entity": "Secondary EVSE Daily Energy Sensor (optional, for household charging chart)",
+          "battery_12v_type": "12V Auxiliary Battery Chemistry (sets resting OCV curve & low-voltage thresholds)"
         }
       }
     }
