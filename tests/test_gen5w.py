@@ -2419,10 +2419,27 @@ class TestAdbModManagerTier1And2(unittest.TestCase):
                 self.assertEqual(coord.state["vehicle"]["bvm02_protocol_label"], "Ancel BM300 Pro (BM7)")
                 self.assertEqual(coord.store.get_bvm02_meta().get("protocol"), "leagend_bm7")
                 self.assertEqual(coord.store.get_bvm02_meta().get("protocol_label"), "Ancel BM300 Pro (BM7)")
+                log_msgs = [e.get("summary", "") for e in coord.action_log]
+                self.assertTrue(
+                    any("Uploaded 50 Ancel BM300 Pro (BM7) voltage sample(s)" in m for m in log_msgs),
+                    f"Expected dynamic BLE monitor label in activity log, got: {log_msgs}",
+                )
+                self.assertFalse(
+                    any("BVM02" in m for m in log_msgs),
+                    f"Activity log should not hardcode BVM02, got: {log_msgs}",
+                )
                 summary = coord.battery_12v_summary(now_ts=(t0 + 200 * 60_000) / 1000.0)
                 self.assertTrue(summary["bvm02_available"])
                 self.assertEqual(summary["bvm02"]["protocol"], "leagend_bm7")
                 self.assertEqual(summary["bvm02"]["protocol_label"], "Ancel BM300 Pro (BM7)")
+                sl = battery_12v.slice_bvm02_window(
+                    coord.store.list_sessions(),
+                    coord.store.get_bvm02_samples(),
+                    coord.store.get_bvm02_meta(),
+                    coord.state,
+                )
+                self.assertEqual(sl["protocol"], "leagend_bm7")
+                self.assertEqual(sl["protocol_label"], "Ancel BM300 Pro (BM7)")
 
                 payload = await analytics.async_build_analytics_payload(
                     None, coord, range_key="7d"
@@ -2442,7 +2459,7 @@ class TestAdbModManagerTier1And2(unittest.TestCase):
             "_renderBvm02VoltageSvg(",
             "data-b12mode",
             "Parked ICCU Top-Ups",
-            "Resting OCV (BVM02 7d)",
+            "Resting OCV (BLE 7d)",
         ):
             self.assertIn(needle, card_js)
 

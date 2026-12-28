@@ -547,11 +547,11 @@ class Gen5wEchartsCard extends HTMLElement {
       <div class="card">
         <div class="card-head">
           <div>
-            <div class="card-title">1. 24/7 12V Terminal Voltage Timeline (BVM02 + Drive/Charge Bands)</div>
+            <div class="card-title">1. 24/7 12V Terminal Voltage Timeline (${this._esc(bvm.protocol_label || "BLE Monitor")} + Drive/Charge Bands)</div>
             <div class="card-sub">
               ${bvm.available
                 ? `${(bvm.window_samples || 0).toLocaleString()} raw samples (${bvm.returned_points || 0} plotted) • ${(bvm.event_bands || []).length} drive/charge bands • ${(bvm.stats && bvm.stats.topup_count) || 0} parked ICCU top-ups`
-                : "No BVM02 Bluetooth monitor paired on this vehicle (showing IBS longitudinal analytics below)."}
+                : "No BLE battery monitor paired on this vehicle (showing IBS longitudinal analytics below)."}
             </div>
           </div>
           ${bvm.available ? `
@@ -563,7 +563,7 @@ class Gen5wEchartsCard extends HTMLElement {
             <button class="pill-btn" data-expand="bvm" data-etitle="24/7 12V Terminal Voltage Timeline">⤢ Expand</button>
           </div>` : ""}
         </div>
-        ${bvm.available ? `<div id="ec-bvm" class="ec-box tall"></div>` : `<div class="empty">Pair a BVM02 monitor on ${this._esc(d.vehicle_name)} to unlock 24/7 1-minute voltage timelines.</div>`}
+        ${bvm.available ? `<div id="ec-bvm" class="ec-box tall"></div>` : `<div class="empty">Pair a BLE battery monitor on ${this._esc(d.vehicle_name)} to unlock 24/7 voltage timelines.</div>`}
       </div>
 
       <!-- 2. Daily 12V Health Summary & Overnight Parked Drain -->
@@ -1404,6 +1404,6 @@ if (!window.customCards.some((c) => c.type === "gen5w-echarts-card")) {
   window.customCards.push({
     type: "gen5w-echarts-card",
     name: "Gen5W EV Lab (Apache ECharts)",
-    description: "Interactive Apache ECharts workbench: 24/7 BVM02 timeline with event bands, 12V longitudinal trends, Temp x Speed efficiency matrix, ComEd charging heatmaps, and synced 1 Hz trip oscilloscope.",
+    description: "Interactive Apache ECharts workbench: 24/7 BLE 12V voltage timeline with event bands, 12V longitudinal trends, Temp x Speed efficiency matrix, ComEd charging heatmaps, and synced 1 Hz trip oscilloscope.",
   });
 }

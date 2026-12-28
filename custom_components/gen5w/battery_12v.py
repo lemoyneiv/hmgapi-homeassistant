@@ -760,7 +760,13 @@ def _analyze_bvm02_layer(
         "synced_at_ms": synced_at_ms,
         "mac": live_veh.get("bvm02_mac") or meta.get("mac") or None,
         "protocol": live_veh.get("bvm02_protocol") or meta.get("protocol") or None,
-        "protocol_label": live_veh.get("bvm02_protocol_label") or meta.get("protocol_label") or None,
+        "protocol_label": (
+            live_veh.get("bvm02_protocol_label")
+            or meta.get("protocol_label")
+            or live_veh.get("bvm02_name")
+            or meta.get("name")
+            or None
+        ),
         "fw_version": _opt_float(live_veh.get("bvm02_fw")) or _opt_float(meta.get("fw_version")),
         "topup_events": range_topups[-60:],
         "topups_24h": topups_24h,
@@ -908,6 +914,14 @@ def slice_bvm02_window(
     return {
         "ok": True,
         "is_24v": is_24v,
+        "protocol": veh.get("bvm02_protocol") or meta.get("protocol") or None,
+        "protocol_label": (
+            veh.get("bvm02_protocol_label")
+            or meta.get("protocol_label")
+            or veh.get("bvm02_name")
+            or meta.get("name")
+            or None
+        ),
         "total_samples": total_valid,
         "window_samples": len(windowed),
         "returned_points": len(series),
@@ -1275,7 +1289,7 @@ def analyze_12v_health(
     has_any_data = bool(drives or bvm["available"] or live_soc_12v is not None)
     if not has_any_data:
         verdict = "No data"
-        all_reasons = ["no 12V drive history or BVM02 voltage samples yet"]
+        all_reasons = ["no 12V drive history or BLE battery voltage samples yet"]
     else:
         verdict = ["Normal", "Watch", "Check battery"][level]
         all_reasons = list(reasons)

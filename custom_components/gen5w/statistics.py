@@ -136,8 +136,8 @@ async def async_backfill_trip_statistics(
         "hv_soc": (f"{vehicle_name} HV Battery History", "%", None),
         "soc_12v": (f"{vehicle_name} 12V Battery History", "%", None),
         "pack_temp_c": (f"{vehicle_name} HV Pack Min Temp History", "°C", "temperature"),
-        "bvm02_voltage_v": (f"{vehicle_name} 12V Terminal Voltage (BVM02)", "V", "voltage"),
-        "bvm02_temp_c": (f"{vehicle_name} 12V Sensor Temperature (BVM02)", "°C", "temperature"),
+        "bvm02_voltage_v": (f"{vehicle_name} 12V Terminal Voltage (BLE)", "V", "voltage"),
+        "bvm02_temp_c": (f"{vehicle_name} 12V Sensor Temperature (BLE)", "°C", "temperature"),
     }
 
     for key, (label, unit, unit_class) in specs.items():

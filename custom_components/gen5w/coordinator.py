@@ -824,8 +824,26 @@ class Gen5wVehicleCoordinator:
         self.notify_listeners()
         return rec
 
+    def _ble_battery_label(self, meta: dict[str, Any] | None = None) -> str:
+        """Resolve a human-friendly BLE battery monitor name for activity logs."""
+        veh = self.state.get("vehicle") if isinstance(self.state, dict) else {}
+        if not isinstance(veh, dict):
+            veh = {}
+        stored = self.store.get_bvm02_meta() if hasattr(self, "store") else {}
+        for candidate in (
+            (meta or {}).get("protocol_label"),
+            (meta or {}).get("name"),
+            veh.get("bvm02_protocol_label"),
+            veh.get("bvm02_name"),
+            stored.get("protocol_label") if isinstance(stored, dict) else None,
+            stored.get("name") if isinstance(stored, dict) else None,
+        ):
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate.strip()
+        return "BLE battery"
+
     async def handle_bvm02_history(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Ingest incremental BVM02 24/7 voltage samples from car, backfill LTS, and update live sensors."""
+        """Ingest incremental BLE 12V battery monitor voltage samples from car, backfill LTS, and update live sensors."""
         samples = payload.get("samples")
         if not isinstance(samples, list):
             samples = []
@@ -862,6 +880,8 @@ class Gen5wVehicleCoordinator:
                     veh["bvm02_status"] = str(meta["status"])
                 if meta.get("mac"):
                     veh["bvm02_mac"] = str(meta["mac"])
+                if meta.get("name"):
+                    veh["bvm02_name"] = str(meta["name"])
                 if meta.get("protocol"):
                     veh["bvm02_protocol"] = str(meta["protocol"])
                 if meta.get("protocol_label"):
@@ -876,11 +896,12 @@ class Gen5wVehicleCoordinator:
 
         self.invalidate_battery_12v_cache()
         if ingested.get("added", 0) > 0:
+            mon_label = self._ble_battery_label(meta)
             await self.async_log_activity(
                 "car",
                 "Car",
                 "bvm02_history_uploaded",
-                f"Uploaded {ingested['added']} BVM02 24/7 voltage sample(s)",
+                f"Uploaded {ingested['added']} {mon_label} voltage sample(s)",
                 status="info",
                 detail=f"{ingested['total']} total stored",
                 notify=False,
@@ -984,7 +1005,7 @@ class Gen5wVehicleCoordinator:
             "car",
             "HA",
             "bvm02_clock_realigned",
-            f"Realigned {shifted['shifted']} pre-UTC BVM02 sample(s) by {sign}{shift_h}h",
+            f"Realigned {shifted['shifted']} pre-UTC {self._ble_battery_label(meta)} sample(s) by {sign}{shift_h}h",
             status="ok",
             detail=f"Active-window matches {match['hits_before']}→{match['hits_after']} ({shifted['total']} stored)",
             notify=False,
@@ -1023,7 +1044,7 @@ class Gen5wVehicleCoordinator:
                 "car",
                 "HA",
                 "bvm02_clock_realigned",
-                f"Shifted {res['shifted']} BVM02 sample(s) by {sign}{offset_hours:g}h",
+                f"Shifted {res['shifted']} {self._ble_battery_label()} sample(s) by {sign}{offset_hours:g}h",
                 status="ok",
                 detail=f"{res['total']} total stored",
                 notify=False,

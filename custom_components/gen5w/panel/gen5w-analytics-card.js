@@ -1347,11 +1347,12 @@ class Gen5wAnalyticsCard extends HTMLElement {
     const vCls =
       verdict === "Check battery" ? "danger" : verdict === "Watch" ? "warn" : verdict === "Normal" ? "good" : "muted";
 
+    const monLabel = bvm.protocol_label || "BLE Monitor";
     const ibsStatusBadge = b12.ibs_fault
       ? `<span class="b12-pill danger">IBS Fault</span>`
       : `<span class="b12-pill good">IBS OK</span>`;
     const bvmBadge = hasBvm
-      ? `<span class="b12-pill good">BVM02 24/7 Active (${bvm.sample_count || 0} pts)</span>`
+      ? `<span class="b12-pill good">${this._esc(monLabel)} 24/7 (${bvm.sample_count || 0} pts)</span>`
       : `<span class="b12-pill muted">IBS Only</span>`;
     const provBadge =
       b12.provisional && (ibs.drive_count || 0) > 0
@@ -1411,7 +1412,7 @@ class Gen5wAnalyticsCard extends HTMLElement {
           ? ` • IBS ${bvm.ibs_vs_ocv_drift_pts >= 0 ? "+" : ""}${Number(bvm.ibs_vs_ocv_drift_pts).toFixed(0)} pts`
           : "";
       tiles.push({
-        lbl: "Resting OCV (BVM02 7d)",
+        lbl: "Resting OCV (BLE 7d)",
         val: bvm.resting_ocv_7d_v != null ? `${Number(bvm.resting_ocv_7d_v).toFixed(2)} V` : "—",
         sub:
           (bvm.resting_ocv_min_7d_v != null ? `Min ${Number(bvm.resting_ocv_min_7d_v).toFixed(2)}V` : "Cold-soak ≥1h") +
@@ -1448,7 +1449,7 @@ class Gen5wAnalyticsCard extends HTMLElement {
             : "",
       });
       tiles.push({
-        lbl: "BVM02 Live / Sync",
+        lbl: "BLE Monitor Live / Sync",
         val:
           (bvm.live_voltage_v != null ? `${Number(bvm.live_voltage_v).toFixed(2)} V` : "—") +
           (bvm.live_temp_c != null ? ` • ${this._fmtTemp(bvm.live_temp_c, 0)}` : ""),
@@ -1500,9 +1501,10 @@ class Gen5wAnalyticsCard extends HTMLElement {
     const activeMode =
       hasBvmSeries && (this._b12ChartMode === "bvm02" || this._b12ChartMode === "auto") ? "bvm02" : "ibs";
 
+    const monLabel = bvm.protocol_label || "BLE Monitor";
     const toggleHtml = hasBvmSeries
       ? `<div class="seg-track">
-           <button class="pill-btn ${activeMode === "bvm02" ? "active" : ""}" data-b12mode="bvm02">24/7 Voltage (BVM02)</button>
+           <button class="pill-btn ${activeMode === "bvm02" ? "active" : ""}" data-b12mode="bvm02">24/7 Voltage (BLE)</button>
            <button class="pill-btn ${activeMode === "ibs" ? "active" : ""}" data-b12mode="ibs">IBS Min SoC %</button>
          </div>`
       : "";
@@ -1517,7 +1519,7 @@ class Gen5wAnalyticsCard extends HTMLElement {
       const threshLow = bvmSrc.is_24v ? "24.2V" : "12.1V";
       return `
         <div class="card-head">
-          <div class="card-title">24/7 12V Terminal Voltage (BVM02)${bvmDef ? `<span class="badge" title="Pinned card default">${this._esc(bvmDef.toUpperCase())}</span>` : ""}</div>
+          <div class="card-title">24/7 12V Terminal Voltage (${this._esc(monLabel)})${bvmDef ? `<span class="badge" title="Pinned card default">${this._esc(bvmDef.toUpperCase())}</span>` : ""}</div>
           <div class="card-head-right">
             ${toggleHtml}
             <div class="legend">
@@ -1557,7 +1559,7 @@ class Gen5wAnalyticsCard extends HTMLElement {
   _renderBvm02VoltageSvg(bvm) {
     const pts = (bvm && bvm.voltage_series) || [];
     if (pts.length < 2) {
-      return `<svg class="chart" viewBox="0 0 520 200"><text x="260" y="105" fill="#64748b" font-size="13" text-anchor="middle">Waiting for 24/7 BVM02 history samples</text></svg>`;
+      return `<svg class="chart" viewBox="0 0 520 200"><text x="260" y="105" fill="#64748b" font-size="13" text-anchor="middle">Waiting for 24/7 BLE voltage history samples</text></svg>`;
     }
     const scale = bvm.is_24v ? 2.0 : 1.0;
     const vals = pts.map((p) => Number(p.v));
@@ -2134,10 +2136,11 @@ class Gen5wAnalyticsCard extends HTMLElement {
     const hasBvm = !!(b12.bvm02_available && b12.bvm02);
     const isBvm = m.kind === "battery_12v" && m.b12Mode === "bvm02";
 
+    const monLabel = (b12.bvm02 && b12.bvm02.protocol_label) || "BLE Monitor";
     const titles = {
       eff_trend: "Efficiency Over Time (Per Stitched Trip)",
       temp_scatter: "Efficiency vs. Outside Temperature",
-      battery_12v: isBvm ? "24/7 12V Terminal Voltage (BVM02)" : "12V Auxiliary Min SoC Trend (IBS)",
+      battery_12v: isBvm ? `24/7 12V Terminal Voltage (${monLabel})` : "12V Auxiliary Min SoC Trend (IBS)",
       pack_temp: "HV Pack Min Temp vs. Outside Temp",
       daily_charging: "Household EV Charging (Emporia Wall kWh)",
     };
@@ -2557,7 +2560,7 @@ class Gen5wAnalyticsCard extends HTMLElement {
 
     if (pts.length < 2) {
       return {
-        svg: `<svg class="cm-svg" viewBox="0 0 960 440"><text x="480" y="220" fill="#64748b" font-size="16" text-anchor="middle">${m.loading ? "Loading BVM02 voltage history..." : "No BVM02 samples in this window"}</text></svg>`,
+        svg: `<svg class="cm-svg" viewBox="0 0 960 440"><text x="480" y="220" fill="#64748b" font-size="16" text-anchor="middle">${m.loading ? "Loading BLE voltage history..." : "No BLE voltage samples in this window"}</text></svg>`,
         points: [],
         meta: { padL, padR, padT, padB, w, h, tMin: 0, tMax: 0, draggable: false },
         stats: [],
