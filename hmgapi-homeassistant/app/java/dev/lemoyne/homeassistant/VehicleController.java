@@ -191,7 +191,7 @@ public final class VehicleController {
             v.put("pwrkeep_held", daemonSnap.optBoolean("pwrkeep_held", false));
             v.put("spool_count", daemonSnap.optInt("spool_count", 0));
 
-            // Optional BVM02 BLE terminal voltage sensor overlay (omitted cleanly on vehicles without BVM02)
+            // Optional BLE battery monitor terminal voltage overlay (BVM02, Ancel BM300 Pro/BM7, BM6, BM2)
             if (daemonSnap.has("bvm02_voltage_v")) v.put("bvm02_voltage_v", daemonSnap.optDouble("bvm02_voltage_v"));
             if (daemonSnap.has("bvm02_soc_pct")) v.put("bvm02_soc_pct", daemonSnap.optInt("bvm02_soc_pct"));
             if (daemonSnap.has("bvm02_status")) v.put("bvm02_status", daemonSnap.optString("bvm02_status"));
@@ -201,6 +201,8 @@ public final class VehicleController {
             if (daemonSnap.has("bvm02_fw")) v.put("bvm02_fw", daemonSnap.optDouble("bvm02_fw"));
             if (daemonSnap.has("bvm02_mac")) v.put("bvm02_mac", daemonSnap.optString("bvm02_mac"));
             if (daemonSnap.has("bvm02_name")) v.put("bvm02_name", daemonSnap.optString("bvm02_name"));
+            if (daemonSnap.has("bvm02_protocol")) v.put("bvm02_protocol", daemonSnap.optString("bvm02_protocol"));
+            if (daemonSnap.has("bvm02_protocol_label")) v.put("bvm02_protocol_label", daemonSnap.optString("bvm02_protocol_label"));
             if (daemonSnap.has("bvm02_history_count")) v.put("bvm02_history_count", daemonSnap.optInt("bvm02_history_count"));
             if (daemonSnap.has("bvm02_is_24v")) v.put("bvm02_is_24v", daemonSnap.optBoolean("bvm02_is_24v"));
 

@@ -50,7 +50,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class HaDaemon {
 
     public static final String TAG = "HmgHa";
-    public static final String VERSION = "0.1.20";
+    public static final String VERSION = "0.1.21";
     public static final int LOOPBACK_PORT = 45821;
 
     public static final File DATA_DIR = new File("/data/hmgapi/mods-data/hmgapi-homeassistant");
@@ -966,7 +966,7 @@ public final class HaDaemon {
                 long afterMs = req.has("after_ms") ? req.optLong("after_ms", -1L) : -1L;
                 int limit = req.optInt("limit", Bvm02HandoffReader.DEFAULT_BATCH_LIMIT);
                 return Bvm02HandoffReader.readHistoryBatch(
-                        Bvm02HandoffReader.DEFAULT_HANDOFF_DIR,
+                        Bvm02HandoffReader.resolveDefaultHandoffDir(),
                         BVM02_WATERMARK_FILE,
                         afterMs,
                         limit).toString();
@@ -1046,7 +1046,7 @@ public final class HaDaemon {
             if (!Double.isNaN(latestGpsHeading)) o.put("gps_heading", Math.round(latestGpsHeading));
             o.put("gps_updated_ms", latestGpsWallMs);
         }
-        Bvm02HandoffReader.attachLatestToSnapshot(o, Bvm02HandoffReader.DEFAULT_HANDOFF_DIR);
+        Bvm02HandoffReader.attachLatestToSnapshot(o, Bvm02HandoffReader.resolveDefaultHandoffDir());
         int spoolCount = (recorder != null) ? recorder.listPendingArchives().size() : 0;
         o.put("spool_count", spoolCount);
         return o;

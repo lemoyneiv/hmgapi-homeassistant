@@ -1083,6 +1083,42 @@ public final class HaUnitTest {
             checkEq("big backfill batch count = 29", Integer.valueOf(29), Integer.valueOf(batchCount));
             checkEq("big backfill found out-of-order earliest sample first", Long.valueOf(earliestOutOfOrder), Long.valueOf(firstT));
             check("big backfill strictly ascending timestamps", strictAsc);
+
+            // 5. Renamed BLE-battery-monitor primary path + legacy bvm02.app fallback + protocol metadata
+            File primaryDir = new File(tmp, "blebattery-handoff");
+            File legacyDir = new File(tmp, "legacy-bvm02-handoff");
+            checkEq("neither exists -> returns primary", primaryDir,
+                    Bvm02HandoffReader.resolveActiveHandoffDir(primaryDir, legacyDir));
+
+            legacyDir.mkdirs();
+            File legacyLatest = new File(legacyDir, "latest.json");
+            writeUtf8(legacyLatest, "{\"schema\":\"bvm02-handoff-v1\",\"volts\":12.40,\"reading_at_ms\":" + t0 + "}\n");
+            checkEq("only legacy exists -> returns legacy", legacyDir,
+                    Bvm02HandoffReader.resolveActiveHandoffDir(primaryDir, legacyDir));
+
+            primaryDir.mkdirs();
+            File primaryLatest = new File(primaryDir, "latest.json");
+            writeUtf8(primaryLatest,
+                    "{\"schema\":\"ble-battery-handoff-v1\",\"mac\":\"11:22:33:44:55:66\",\"name\":\"BM300 Pro\","
+                    + "\"protocol\":\"leagend_bm7\",\"protocol_label\":\"Ancel BM300 Pro (BM7)\","
+                    + "\"centivolts\":1278,\"volts\":12.78,\"soc_pct\":100,\"status\":\"HEALTHY\","
+                    + "\"has_temp\":true,\"temp_c\":21,\"is_24v\":false,"
+                    + "\"reading_at_ms\":" + (t0 + 60_000L) + ",\"synced_at_ms\":" + (t0 + 60_000L) + "}\n");
+            legacyLatest.setLastModified(t0);
+            primaryLatest.setLastModified(t0 + 60_000L);
+            checkEq("both exist, primary newer -> returns primary", primaryDir,
+                    Bvm02HandoffReader.resolveActiveHandoffDir(primaryDir, legacyDir));
+
+            legacyLatest.setLastModified(t0 + 120_000L);
+            checkEq("both exist, legacy newer -> returns legacy", legacyDir,
+                    Bvm02HandoffReader.resolveActiveHandoffDir(primaryDir, legacyDir));
+
+            JSONObject bm7Snap = new JSONObject();
+            check("BM7 latest attaches cleanly",
+                    Bvm02HandoffReader.attachLatestToSnapshot(bm7Snap, primaryDir));
+            checkEq("BM7 bvm02_protocol", "leagend_bm7", bm7Snap.optString("bvm02_protocol", ""));
+            checkEq("BM7 bvm02_protocol_label", "Ancel BM300 Pro (BM7)", bm7Snap.optString("bvm02_protocol_label", ""));
+            checkEq("BM7 bvm02_voltage_v", Double.valueOf(12.78), Double.valueOf(bm7Snap.optDouble("bvm02_voltage_v", -1.0)));
         } finally {
             deleteRec(tmp);
         }

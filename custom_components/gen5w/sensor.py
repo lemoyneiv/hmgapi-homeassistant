@@ -292,7 +292,7 @@ SENSOR_SPECS: tuple[Gen5wSensorSpec, ...] = (
     ),
     Gen5wSensorSpec(
         "bvm02_voltage",
-        "12V Terminal Voltage (BVM02)",
+        "12V Terminal Voltage (BLE)",
         "mdi:flash-triangle",
         UnitOfElectricPotential.VOLT,
         SensorDeviceClass.VOLTAGE,
@@ -302,7 +302,7 @@ SENSOR_SPECS: tuple[Gen5wSensorSpec, ...] = (
     ),
     Gen5wSensorSpec(
         "bvm02_temp_c",
-        "12V Sensor Temperature (BVM02)",
+        "12V Sensor Temperature (BLE)",
         "mdi:thermometer",
         UnitOfTemperature.CELSIUS,
         SensorDeviceClass.TEMPERATURE,
@@ -312,7 +312,7 @@ SENSOR_SPECS: tuple[Gen5wSensorSpec, ...] = (
     ),
     Gen5wSensorSpec(
         "bvm02_resting_ocv",
-        "12V Resting OCV (BVM02 7d)",
+        "12V Resting OCV (BLE 7d)",
         "mdi:car-battery",
         UnitOfElectricPotential.VOLT,
         SensorDeviceClass.VOLTAGE,
@@ -420,6 +420,8 @@ class Gen5wSensorEntity(Gen5wBaseEntity, SensorEntity):
             return {
                 "status": bvm.get("live_status"),
                 "mac": bvm.get("mac"),
+                "protocol": bvm.get("protocol"),
+                "protocol_label": bvm.get("protocol_label"),
                 "fw_version": bvm.get("fw_version"),
                 "synced_at_ms": bvm.get("synced_at_ms"),
                 "sample_count": bvm.get("sample_count"),

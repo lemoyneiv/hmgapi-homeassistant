@@ -862,6 +862,10 @@ class Gen5wVehicleCoordinator:
                     veh["bvm02_status"] = str(meta["status"])
                 if meta.get("mac"):
                     veh["bvm02_mac"] = str(meta["mac"])
+                if meta.get("protocol"):
+                    veh["bvm02_protocol"] = str(meta["protocol"])
+                if meta.get("protocol_label"):
+                    veh["bvm02_protocol_label"] = str(meta["protocol_label"])
                 if meta.get("fw_version") is not None:
                     veh["bvm02_fw"] = meta["fw_version"]
                 if meta.get("synced_at_ms"):

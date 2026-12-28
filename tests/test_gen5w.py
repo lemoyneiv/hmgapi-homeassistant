@@ -2402,14 +2402,27 @@ class TestAdbModManagerTier1And2(unittest.TestCase):
                 r = await coord.handle_bvm02_history(
                     {
                         "samples": bvm_samples[:50],
-                        "latest": {"volts": 12.56, "has_temp": True, "temp_c": 18, "status": "HEALTHY"},
+                        "latest": {
+                            "volts": 12.56,
+                            "has_temp": True,
+                            "temp_c": 18,
+                            "status": "HEALTHY",
+                            "protocol": "leagend_bm7",
+                            "protocol_label": "Ancel BM300 Pro (BM7)",
+                        },
                     }
                 )
                 self.assertEqual(r["added"], 50)
                 self.assertEqual(coord.state["vehicle"]["bvm02_voltage_v"], 12.56)
                 self.assertEqual(coord.state["vehicle"]["bvm02_temp_c"], 18)
+                self.assertEqual(coord.state["vehicle"]["bvm02_protocol"], "leagend_bm7")
+                self.assertEqual(coord.state["vehicle"]["bvm02_protocol_label"], "Ancel BM300 Pro (BM7)")
+                self.assertEqual(coord.store.get_bvm02_meta().get("protocol"), "leagend_bm7")
+                self.assertEqual(coord.store.get_bvm02_meta().get("protocol_label"), "Ancel BM300 Pro (BM7)")
                 summary = coord.battery_12v_summary(now_ts=(t0 + 200 * 60_000) / 1000.0)
                 self.assertTrue(summary["bvm02_available"])
+                self.assertEqual(summary["bvm02"]["protocol"], "leagend_bm7")
+                self.assertEqual(summary["bvm02"]["protocol_label"], "Ancel BM300 Pro (BM7)")
 
                 payload = await analytics.async_build_analytics_payload(
                     None, coord, range_key="7d"
@@ -2454,6 +2467,8 @@ class TestAdbModManagerTier1And2(unittest.TestCase):
 
         file_specs, cmd_specs = adb_manager._diagnostic_log_specs()
         names = [n for n, _ in file_specs]
+        self.assertIn("ble_battery_latest.json", names)
+        self.assertIn("ble_battery_sync.log", names)
         self.assertIn("bvm02_latest.json", names)
         self.assertIn("bvm02_sync.log", names)
         wrapped = adb_manager._wrap_root_sh(

@@ -496,6 +496,8 @@ class Gen5wTelemetryStore:
             for k in (
                 "mac",
                 "name",
+                "protocol",
+                "protocol_label",
                 "fw_version",
                 "hw_version",
                 "volts",

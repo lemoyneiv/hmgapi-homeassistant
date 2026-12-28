@@ -12,16 +12,17 @@ import java.io.InputStreamReader;
 import java.util.TreeMap;
 
 /**
- * Pure-Java reader for the bounded shared handoff files written by {@code bvm02-gen5w}
- * ({@code /data/data/bvm02.app/files/handoff/latest.json} and {@code history.ndjson}).
+ * Pure-Java reader for the bounded shared handoff files written by {@code ble-battery-monitor}
+ * ({@code /data/data/dev.lemoyne.blebattery/files/handoff/latest.json} and {@code history.ndjson})
+ * with automatic fallback to legacy {@code bvm02-gen5w} ({@code /data/data/bvm02.app/files/handoff/}).
  *
- * <p>Silently returns empty/absent results on vehicles where {@code bvm02-gen5w} is not
- * installed so multi-vehicle deployments (e.g. one car with a BVM02 BLE sensor and one
- * without) require zero per-car configuration.</p>
+ * <p>Silently returns empty/absent results on vehicles where no BLE battery monitor mod is
+ * installed so multi-vehicle deployments require zero per-car configuration.</p>
  */
 public final class Bvm02HandoffReader {
 
-    public static final File DEFAULT_HANDOFF_DIR = new File("/data/data/bvm02.app/files/handoff");
+    public static final File DEFAULT_HANDOFF_DIR = new File("/data/data/dev.lemoyne.blebattery/files/handoff");
+    public static final File LEGACY_HANDOFF_DIR = new File("/data/data/bvm02.app/files/handoff");
     public static final String WATERMARK_FILENAME = "bvm02_uploaded_ms.txt";
     public static final String BACKFILL_ACK_FILENAME = "bvm02_backfill_ack_ms.txt";
     public static final long MIN_VALID_EPOCH_MS = 1_577_836_800_000L; // 2020-01-01T00:00:00Z
@@ -30,8 +31,41 @@ public final class Bvm02HandoffReader {
     private Bvm02HandoffReader() {}
 
     /**
-     * Reads {@code latest.json} from the BVM02 handoff directory, or returns {@code null}
-     * if BVM02 is absent or the snapshot is unreadable/malformed.
+     * Resolves the active BLE battery monitor handoff directory, preferring the renamed
+     * {@code dev.lemoyne.blebattery} path while seamlessly falling back to legacy {@code bvm02.app}
+     * (and picking the fresher {@code latest.json} if both exist on a unit during migration).
+     */
+    public static File resolveDefaultHandoffDir() {
+        return resolveActiveHandoffDir(DEFAULT_HANDOFF_DIR, LEGACY_HANDOFF_DIR);
+    }
+
+    public static File resolveActiveHandoffDir(File primaryDir, File legacyDir) {
+        boolean hasPrimary = hasHandoffFiles(primaryDir);
+        boolean hasLegacy = hasHandoffFiles(legacyDir);
+        if (hasPrimary && hasLegacy) {
+            File pLatest = new File(primaryDir, "latest.json");
+            File lLatest = new File(legacyDir, "latest.json");
+            if (lLatest.isFile() && (!pLatest.isFile() || lLatest.lastModified() > pLatest.lastModified())) {
+                return legacyDir;
+            }
+            return primaryDir;
+        }
+        if (hasPrimary) return primaryDir;
+        if (hasLegacy) return legacyDir;
+        return primaryDir != null ? primaryDir : legacyDir;
+    }
+
+    private static boolean hasHandoffFiles(File dir) {
+        if (dir == null || !dir.isDirectory()) return false;
+        File latest = new File(dir, "latest.json");
+        if (latest.isFile() && latest.canRead()) return true;
+        File hist = new File(dir, "history.ndjson");
+        return hist.isFile() && hist.canRead();
+    }
+
+    /**
+     * Reads {@code latest.json} from the BLE battery monitor handoff directory, or returns
+     * {@code null} if absent or unreadable/malformed.
      */
     public static JSONObject readLatest(File handoffDir) {
         if (handoffDir == null) return null;
@@ -47,8 +81,8 @@ public final class Bvm02HandoffReader {
     }
 
     /**
-     * Attaches live BVM02 sensor fields onto a daemon snapshot JSON object when available.
-     * Leaves {@code target} untouched when BVM02 is not present on the vehicle.
+     * Attaches live BLE battery monitor fields onto a daemon snapshot JSON object when available.
+     * Leaves {@code target} untouched when no BLE battery monitor handoff is present on the vehicle.
      */
     public static boolean attachLatestToSnapshot(JSONObject target, File handoffDir) {
         if (target == null) return false;
@@ -86,6 +120,10 @@ public final class Bvm02HandoffReader {
             if (!mac.isEmpty()) target.put("bvm02_mac", mac);
             String name = latest.optString("name", "");
             if (!name.isEmpty()) target.put("bvm02_name", name);
+            String protocol = latest.optString("protocol", "");
+            if (!protocol.isEmpty()) target.put("bvm02_protocol", protocol);
+            String protocolLabel = latest.optString("protocol_label", "");
+            if (!protocolLabel.isEmpty()) target.put("bvm02_protocol_label", protocolLabel);
             if (latest.has("history_samples_total")) {
                 target.put("bvm02_history_count", latest.optInt("history_samples_total", 0));
             }
